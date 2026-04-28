@@ -212,6 +212,23 @@ static void handle_init_assignment(Vm_Data* restrict vm)
     *vars_add_or_get(vm->sh->vars, *estrdup(&cmds->strs[0], &vm->sh->arena)) = Var_s(s);
 }
 
+void expand_str_expansion(Commands* restrict cmds, size_t p, Vars* restrict vars, Arena* restrict scratch)
+{
+    size_t index = estridx(&cmds->strs[p], '$');
+    if (index < 0)
+        goto not_str_expansion;
+
+    size_t i;
+    for (i = index + 1; i < cmds->strs[p].length && cmds->strs[p].value[i] != ' '; ++i);
+    if (i == index + 1)
+        goto not_str_expansion;
+
+    return;
+
+not_str_expansion:
+    cmds->ops[p] = OP_CONST;
+}
+
 void expand(Vm_Data* restrict vm, Arena* restrict scratch)
 {
     if (vm->state == VS_IN_LOOP_EACH_INIT) {
@@ -248,6 +265,9 @@ void expand(Vm_Data* restrict vm, Arena* restrict scratch)
             case OP_MATH_EXPR_START: {
                 expand_expr_variables(cmds, i, vm->sh->vars, scratch);
                 break;
+            }
+            case OP_STR_EXPANSION: {
+                expand_str_expansion(cmds, i, vm->sh->vars, scratch);
             }
             default:
                 break;
