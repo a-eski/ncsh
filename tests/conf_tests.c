@@ -15,18 +15,79 @@
 
 static char** envp_ptr;
 
-void conf_init_test()
+// conf_init with a temporary HOME (and no XDG_CONFIG_HOME): creates $HOME/.config/ncsh/ncshrc, never the real one
+void conf_init_creates_rc_file_test()
 {
     ARENA_TEST_SETUP;
 
+    char tmp[] = "/tmp/ncsh_conf_tests_XXXXXX";
+    eassert(mkdtemp(tmp));
+    char home_var[PATH_MAX + 32];
+    snprintf(home_var, sizeof(home_var), "HOME=%s", tmp);
+    char* envp[] = {home_var, NULL};
     Shell shell = {0};
-    shell_init(&shell, &arena, envp_ptr);
-    conf_init(&shell);
+    shell_init(&shell, &arena, envp);
 
-    eassert(shell.config.file.value);
-    eassert(shell.config.location.value);
+    enum eresult result = conf_init(&shell);
 
+    char dot_config[PATH_MAX];
+    char location[PATH_MAX];
+    char rc_file[PATH_MAX];
+    snprintf(dot_config, sizeof(dot_config), "%s/.config", tmp);
+    snprintf(location, sizeof(location), "%s/.config/ncsh", tmp);
+    snprintf(rc_file, sizeof(rc_file), "%s/.config/ncsh/" RC_FILE, tmp);
+    bool location_matches = shell.config.location.value && !strcmp(shell.config.location.value, location);
+    bool file_matches = shell.config.file.value && !strcmp(shell.config.file.value, rc_file);
+    bool created = !access(rc_file, F_OK);
+
+    unlink(rc_file);
+    rmdir(location);
+    rmdir(dot_config);
+    rmdir(tmp);
+    eassert(result == E_SUCCESS);
+    eassert(location_matches);
+    eassert(file_matches);
+    eassert(created);
+
+    alias_reset();
+    ARENA_TEST_TEARDOWN;
+}
+
+// conf_init with a temporary XDG_CONFIG_HOME: loads an existing $XDG_CONFIG_HOME/ncsh/ncshrc
+void conf_init_loads_rc_file_test()
+{
+    ARENA_TEST_SETUP;
+
+    char tmp[] = "/tmp/ncsh_conf_tests_XXXXXX";
+    eassert(mkdtemp(tmp));
+    char location[PATH_MAX];
+    char rc_file[PATH_MAX];
+    snprintf(location, sizeof(location), "%s/ncsh", tmp);
+    snprintf(rc_file, sizeof(rc_file), "%s/ncsh/" RC_FILE, tmp);
+    eassert(!mkdir(location, 0755));
+    FILE* file = fopen(rc_file, "w");
+    eassert(file);
+    fputs("ALIAS ll=ls -l\n", file);
+    fclose(file);
+
+    char xdg_var[PATH_MAX + 32];
+    snprintf(xdg_var, sizeof(xdg_var), "XDG_CONFIG_HOME=%s", tmp);
+    char home_var[] = "HOME=/nonexistent";
+    char* envp[] = {home_var, xdg_var, NULL};
+    Shell shell = {0};
+    shell_init(&shell, &arena, envp);
+
+    enum eresult result = conf_init(&shell);
+    Str alias = alias_check(Str_Lit("ll"));
+    bool loaded = alias.value && !strcmp(alias.value, "ls -l");
+
+    unlink(rc_file);
+    rmdir(location);
+    rmdir(tmp);
     alias_reset(); // conf_init loads aliases from the rc file into this test's arena
+    eassert(result == E_SUCCESS);
+    eassert(loaded);
+
     ARENA_TEST_TEARDOWN;
 }
 
@@ -171,7 +232,8 @@ void conf_tests()
 
     etest_run(conf_location_xdg_config_home_test);
     etest_run(conf_location_home_test);
-    etest_run(conf_init_test);
+    etest_run(conf_init_creates_rc_file_test);
+    etest_run(conf_init_loads_rc_file_test);
     etest_run(conf_process_alias_test);
     etest_run(conf_process_crlf_test);
     etest_run(conf_process_invalid_lines_test);
