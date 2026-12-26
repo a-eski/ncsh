@@ -1,7 +1,8 @@
 /* Copyright (c) z by Alex Eski 2024 */
 
-#define _DEFAULT_SOURCE // mkdtemp, realpath
+#define _DEFAULT_SOURCE // realpath
 
+#include <errno.h>
 #include <linux/limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,8 +47,17 @@ static Str z_test_path(char* restrict buf, const char* restrict suffix)
 
 static void z_test_dirs_create()
 {
-    char tmp[] = "/tmp/ncsh_z_tests_XXXXXX";
-    if (!mkdtemp(tmp) || !realpath(tmp, test_root)) { // realpath so paths match getcwd
+    // The name uses only digits after the prefix, not mkdtemp's random letters: z matching is fuzzy, so random
+    // letters in the path make the no match tests ("zzz", "path") match the test directories in some runs.
+    char tmp[PATH_MAX];
+    int rv = -1;
+    for (unsigned i = 0; i < 1000 && rv == -1; ++i) {
+        snprintf(tmp, sizeof(tmp), "/tmp/ncsh_z_tests_%d_%u", (int)getpid(), i);
+        rv = mkdir(tmp, 0700);
+        if (rv == -1 && errno != EEXIST)
+            break;
+    }
+    if (rv == -1 || !realpath(tmp, test_root)) { // realpath so paths match getcwd
         perror("z tests: could not create temporary directory");
         exit(EXIT_FAILURE);
     }

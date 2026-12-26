@@ -36,8 +36,9 @@ enum Lexer_State: size_t {
  * A constant array that contains all shell operations that are 2 characters long, like ">>", "||", "&&".
  * Size of the array is stored as constant expression in ops_2char_len
  * Bytecodes (opcodes) equivalents are stored in the array of enum Ops, ops_2char
+ * Only the first 2 characters are compared, the extra byte holds the NUL terminator (gcc 15 errors without it).
  */
-static constexpr char ops_2char_str[4][2] = {IF, FI, DO, IN};
+static constexpr char ops_2char_str[4][3] = {IF, FI, DO, IN};
 
 static constexpr size_t ops_2char_len = sizeof(ops_2char_str) / sizeof(ops_2char_str[0]);
 
@@ -47,8 +48,9 @@ static constexpr enum Token ops_2char[] = {T_IF, T_FI, T_DO, T_IN};
  * A constant array that contain all shell operations that are 3 characters long, like "&>>".
  * Size of the array is stored as constant expression in ops_3char_len
  * Bytecodes (opcodes) equivalents are stored in the array of enum Ops, ops_3char
+ * Only the first 3 characters are compared, the extra byte holds the NUL terminator (gcc 15 errors without it).
  */
-static constexpr char ops_3char_str[6][3] = {EQUALS,
+static constexpr char ops_3char_str[6][4] = {EQUALS,
                                              LESS_THAN,
                                              LESS_THAN_OR_EQUALS,
                                              GREATER_THAN,

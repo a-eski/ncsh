@@ -6,6 +6,12 @@
 
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+/* With _DEFAULT_SOURCE, glibc's features.h sets _POSIX_C_SOURCE to the newest POSIX version it supports
+ * (202405L on newer glibc). The source files included below define it as 200809L, which would then be a
+ * conflicting redefinition. Let features.h run first, then set it back to the value the sources use. */
+#include <limits.h>
+#undef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
 
 #ifdef NCSH_DEBUG
 #include "debug.h"
