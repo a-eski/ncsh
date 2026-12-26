@@ -72,6 +72,49 @@ obj/%.o: src/z/%.c
 obj/%.o: src/%.c
 	$(cc_with_flags) -c $< -o $@
 
+# ncsh-bash: ncsh's line editor (ghost text autocompletions), history, and z for bash
+# Use with: eval "$$(ncsh-bash init bash)" in ~/.bashrc
+bash_target = ./bin/ncsh-bash
+bash_init_header = ./obj/ncsh_bash_init.h
+bash_sources = ./src/bash/ncsh_bash.c ./src/arena.c ./src/io/ac.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/env.c ./src/alias.c ./src/vars.c ./src/eskilib/efile.c
+
+$(bash_init_header): src/bash/ncsh.bash makefile
+	@mkdir -p obj
+	{ echo '/* generated from src/bash/ncsh.bash by the makefile, do not edit */'; \
+	  echo 'static const char* const ncsh_bash_init_script[] = {'; \
+	  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n",/' src/bash/ncsh.bash; \
+	  echo 'NULL};'; } > $@
+
+$(bash_target): $(bash_sources) $(bash_init_header) src/bash/ncsh.bash
+	@mkdir -p bin
+	$(cc_with_flags) -Iobj -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) $(bash_sources) $(TTYIO_FILES) -o $(bash_target)
+
+.PHONY: ncsh_bash
+ncsh_bash: $(bash_target)
+nb:
+	make ncsh_bash
+
+# Debug build of ncsh-bash
+ncsh_bash_debug:
+	rm -f $(bash_target)
+	make ncsh_bash RELEASE=0
+nbd:
+	make ncsh_bash_debug
+
+# Run ncsh-bash unit tests (end to end tests: make acceptance_tests_bash)
+bash_test_sources = $(filter-out ./src/bash/ncsh_bash.c,$(bash_sources))
+test_ncsh_bash: $(bash_init_header)
+	$(CC) $(STD) $(test_flags) -Iobj -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) ./tests/bash/ncsh_bash_tests.c $(bash_test_sources) $(TTYIO_FILES) -o ./bin/ncsh_bash_tests
+	./bin/ncsh_bash_tests
+tnb:
+	make test_ncsh_bash
+
+# Install ncsh-bash locally to DESTDIR
+.PHONY: install_bash
+install_bash: $(bash_target)
+	strip --strip-all $(bash_target)
+	install -C $(bash_target) $(DESTDIR)
+
 # Normal release build
 release:
 	make RELEASE=1
@@ -86,7 +129,6 @@ d:
 
 # Unity/jumbo release build
 unity:
-	echo "warn: unity release builds not currently working for GCC."
 	$(CC) $(STD) $(release_flags) src/unity.c -o $(target)
 
 u:
@@ -115,9 +157,9 @@ install: $(target)
 	install -C $(target) $(DESTDIR)
 
 # Run the tests that get ran in CI
+# Run all unit tests (CI runs this). Each line stops make when its tests fail.
 .PHONY: check
 check:
-	set -e
 	make test_fzf
 	make test_str
 	make test_arena
@@ -128,6 +170,12 @@ check:
 	make test_parse
 	make test_vm_next
 	make test_vm_math
+	make test_expand
+	make test_vm
+	make test_env
+	make test_conf
+	make test_z
+	make test_ncsh_bash
 .PHONY: c
 c:
 	make check
@@ -141,16 +189,20 @@ acceptance_tests:
 at:
 	make acceptance_tests
 
-# Run all tests including user acceptance tests
+# Run ncsh-bash end to end tests (bash + ncsh-bash in a terminal, uses ttytest2 and tmux)
+.PHONY: acceptance_tests_bash
+acceptance_tests_bash:
+	rm -f $(bash_target)
+	make ncsh_bash RELEASE=0
+	ruby ./acceptance_tests/bash_acceptance_test_runner.rb
+.PHONY: atb
+atb:
+	make acceptance_tests_bash
+
+# Run all tests: unit tests and acceptance tests (ncsh and ncsh-bash)
 .PHONY: check_local
 check_local:
-	set -e
 	make check
-	make test_expand
-	make test_vm
-	make test_env
-	make test_conf
-	make test_z
 	make at
 .PHONY: l
 l:
@@ -168,7 +220,7 @@ fuzz_ac:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
 	clang-19 $(STD) $(fuzz_flags) ./tests/fuzz/ac_fuzzing.c ./src/arena.c ./src/io/ac.c -o ./bin/ac_fuzz
-	./bin/ac_fuzz AUTOCOMPLETIONS_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192
+	./bin/ac_fuzz AUTOCOMPLETIONS_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fac:
 	make fuzz_ac
 
@@ -203,7 +255,7 @@ fuzz_lex:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
 	clang-19 $(STD) $(fuzz_flags) ./tests/fuzz/lex_fuzzing.c ./src/arena.c ./src/interpreter/lex.c -o ./bin/lex_fuzz
-	./bin/lex_fuzz LEXER_CORPUS/ -detect_leaks=0 -rss_limit_mb=4096
+	./bin/lex_fuzz LEXER_CORPUS/ -detect_leaks=0 -rss_limit_mb=4096 $(FUZZ_ARGS)
 fp:
 	make fuzz_lex
 
@@ -233,8 +285,8 @@ tz:
 fuzz_z:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) -DZ_TEST ./src/arena.c ./tests/fuzz/z_fuzzing.c ./src/z/fzf.c ./src/z/z.c -o ./bin/z_fuzz
-	./bin/z_fuzz Z_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./src/arena.c ./tests/fuzz/z_fuzzing.c ./src/z/fzf.c ./src/z/z.c -o ./bin/z_fuzz
+	./bin/z_fuzz Z_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fz:
 	make fuzz_z
 
@@ -242,8 +294,8 @@ fz:
 fuzz_z_add:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) -DZ_TEST ./src/arena.c ./tests/fuzz/z_add_fuzzing.c ./src/z/fzf.c ./src/z/z.c -o ./bin/z_add_fuzz
-	./bin/z_add_fuzz Z_ADD_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./src/arena.c ./tests/fuzz/z_add_fuzzing.c ./src/z/fzf.c ./src/z/z.c -o ./bin/z_add_fuzz
+	./bin/z_add_fuzz Z_ADD_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fza:
 	make fuzz_z_add
 
@@ -327,12 +379,80 @@ test_conf:
 tc:
 	make test_conf
 
-# Test interpreter
-fuzz_interpreter:
+# Run lexer + parser fuzzer
+# (there is no interpreter fuzzer: it would execute the fuzzed input as shell commands, it reuses its corpus)
+fuzz_parse:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) -DZ_TEST -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/vars.c ./src/alias.c ./src/conf.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./src/io/bestline.c ./src/interpreter/interpreter.c ./tests/fuzz/interpreter_fuzzing.c -o ./bin/interpreter_fuzz
-	./bin/interpreter_fuzz INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/parse_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c -o ./bin/parse_fuzz
+	./bin/parse_fuzz INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fpa:
+	make fuzz_parse
+
+# Run history loading + autocompletion hints fuzzer
+fuzz_history:
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) ./tests/fuzz/history_fuzzing.c ./src/arena.c ./src/io/ac.c ./src/io/bestline.c -o ./bin/history_fuzz
+	./bin/history_fuzz HISTORY_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fh:
+	make fuzz_history
+
+# Run ncsh-bash fuzzer (prompts, hints, tab completion)
+fuzz_ncsh_bash: $(bash_init_header)
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) -Iobj -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) ./tests/fuzz/ncsh_bash_fuzzing.c $(bash_test_sources) $(TTYIO_FILES) -o ./bin/ncsh_bash_fuzz
+	./bin/ncsh_bash_fuzz $(CURDIR)/tests/fuzz/corpus/ncsh_bash/ -artifact_prefix=$(CURDIR)/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fnb:
+	make fuzz_ncsh_bash
+
+vm_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c
+
+# Run variable/home/glob/alias expansion fuzzer
+fuzz_expand:
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/expand_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c -o ./bin/expand_fuzz
+	./bin/expand_fuzz tests/fuzz/corpus/expand/ INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fex:
+	make fuzz_expand
+
+# Run math expression and condition fuzzer
+fuzz_vm_math:
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./tests/fuzz/vm_math_fuzzing.c $(vm_sources) -o ./bin/vm_math_fuzz
+	./bin/vm_math_fuzz tests/fuzz/corpus/vm_math/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fvm:
+	make fuzz_vm_math
+
+# Run rc file (ncshrc) processing fuzzer
+fuzz_conf:
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/conf_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/conf.c ./src/eskilib/efile.c -o ./bin/conf_fuzz
+	./bin/conf_fuzz tests/fuzz/corpus/conf/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+fcf:
+	make fuzz_conf
+
+# Build every fuzzer and run each one briefly, catches fuzzers that stopped building and shallow crashes.
+# FUZZ_TIME: seconds per fuzzer.
+FUZZ_TIME ?= 10
+.PHONY: fuzz_smoke
+fuzz_smoke:
+	make fuzz_ac FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_lex FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_parse FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_z FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_z_add FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_history FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_ncsh_bash FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_expand FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_vm_math FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_conf FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+fs:
+	make fuzz_smoke
 
 # Format the project
 clang_format:
@@ -359,6 +479,7 @@ dumpdot:
 # Clean-up
 .PHONY: clean
 clean:
+	rm -f $(bash_target) $(bash_init_header)
 	rm $(target) $(objects)
 .PHONY: cl
 cl :

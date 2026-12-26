@@ -3178,8 +3178,20 @@ static void bestlineEditQuit(void) {
     gotint = SIGQUIT;
 }
 
+static char nosuspendmode;
+
 static void bestlineEditSuspend(void) {
+    if (nosuspendmode)
+        return;
     raise(SIGSTOP);
+}
+
+/**
+ * Disables Ctrl-Z stopping the process while editing.
+ * Used when the line editor runs in a child that its parent waits on (ncsh-bash).
+ */
+void bestlineNoSuspendMode(char mode) {
+    nosuspendmode = mode;
 }
 
 static void bestlineEditPause(struct bestlineState *l) {

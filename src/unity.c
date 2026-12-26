@@ -31,7 +31,6 @@
 #include "interpreter/interpreter.c"
 #include "interpreter/lex.c"
 #include "interpreter/parse.c"
-#include "interpreter/stmts.c"
 
 #include "io/bestline.c"
 #include "io/ac.c"
@@ -41,11 +40,13 @@
 #include "interpreter/builtins.c"
 #include "interpreter/pipe.c"
 #include "interpreter/redirection.c"
+#include "interpreter/vm_math.c"
 #include "interpreter/vm.c"
 
 #include "alias.c"
 #include "arena.c"
 #include "conf.c"
 #include "env.c"
+#include "vars.c"
 
 #include "main.c"

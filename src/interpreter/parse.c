@@ -65,7 +65,7 @@ static Commands* cmds_alloc(Arena* restrict scratch)
 static void cmd_realloc(Commands* restrict cmds, Arena* restrict scratch)
 {
     size_t c = cmds->cap;
-    size_t new_cap = c *= 2;
+    size_t new_cap = c * 2; // was c *= 2, which also copied twice the old arrays' size (found by fuzz_expand)
     cmds->cap = new_cap;
     cmds->strs =
         arena_realloc(scratch, new_cap, Str, cmds->strs, c);
@@ -455,7 +455,12 @@ static Parser_Internal parse_while(Parser_Data* restrict data, size_t* restrict 
     consume(data->lexemes, n, T_DO);
 
     do {
+        size_t start = *n;
         rv = parse_while_stmts(data, n);
+        if (!rv.parser_errno && *n == start) {
+            // found by fuzz_vm_math: a stray ']' in the body made no progress, looping until out of memory
+            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = "unexpected token in while loop."};
+        }
         if (rv.parser_errno) {
             Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Failed parsing while statements."), data->s);
             rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
@@ -794,6 +799,12 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
     enum Token peeked;
     enum Ops const_op = OP_CONST;
 
+    // grow here: every path parses tokens through parse_token, not only the top level loop in parse
+    // (commands inside if/while/for bodies wrote past cap). 2 to spare, a token can add more than one command.
+    if (data->cur_cmds->pos + 2 >= data->cur_cmds->cap) {
+        cmd_realloc(data->cur_cmds, data->s);
+    }
+
     switch (lexemes->ops[*i]) {
     case T_PIPE: {
         if (is_in_quotes())
@@ -1110,7 +1121,8 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
     default: {
     quoted:
         if (is_in_quotes()) {
-            sb_add(&lexemes->strs[*i], data->sb, data->s);
+            if (lexemes->strs[*i].length > 1) // found by fuzz_vm_math: empty lexemes broke joining the quoted string
+                sb_add(&lexemes->strs[*i], data->sb, data->s);
             return (Parser_Internal){};
         }
         break;
@@ -1148,10 +1160,6 @@ Parser_Output parse(Lexemes* restrict lexemes, Arena* restrict scratch)
     Parser_Internal rv;
 
     for (size_t i = 0; i < lexemes->count; ++i) {
-        if (data.cur_cmds->pos >= data.cur_cmds->cap - 1) {
-            cmd_realloc(data.cur_cmds, scratch);
-        }
-
         rv = parse_token(&data, lexemes, &i);
         if (rv.parser_errno)
             return internal_to_output(&rv);

@@ -174,6 +174,39 @@ sudo usermod -s /bin/ncsh <username>
 * Pass in DESTDIR if you want to install it somewhere else.
 * History file ncsh_history, ncshrc, and z database files try to use XDG_CONFIG_HOME if available, or else use environment variable HOME. Stored at {home}/.config/ncsh
 
+## Using ncsh from bash (ncsh-bash)
+
+ncsh-bash brings ncsh's line editor (ghost text autocompletions from your history), ncsh history, and z to bash, so you can keep bash as your shell.
+
+``` sh
+make ncsh_bash
+sudo make install_bash
+
+# add to the end of ~/.bashrc
+eval "$(ncsh-bash init bash)"
+```
+
+What you get:
+* Ghost text autocompletions while typing, from ncsh history. Tab accepts the suggestion.
+* Tab completion for commands (PATH, functions, aliases, builtins) and paths when there is no suggestion.
+* Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
+* z, using the same z database as ncsh.
+
+Options:
+* `NCSH_BASH_NO_READLINE=1` (set before the eval line): only add z, keep bash's own line editor.
+* `NCSH_BASH_DISABLE=1` (at any time): switch to bash's own line editor, `unset NCSH_BASH_DISABLE` to switch back.
+
+How it works: bash's line editor can't draw ghost text, so a read/eval loop runs from `PROMPT_COMMAND`.
+Each command is read by `ncsh-bash readline` and then run by bash itself at the top level, so cd, variables, functions, aliases, jobs, and your prompt (PS1, PS2, PS0, other PROMPT_COMMANDs) behave like normal bash.
+Unfinished commands (open quotes, `if` without `fi`, heredocs) are detected with `bash -n` and continue on the next line with PS2.
+
+Limitations:
+* Requires bash 4.4+.
+* bash programmable completions (like git branch completion) aren't available, completions come from ncsh.
+* Multiline commands are kept in bash history but not in ncsh history (it stores one command per line).
+* Tools that hook bash's DEBUG trap to detect when a command starts (bash-preexec, atuin) also see the loop's own commands.
+* Background jobs that finish while a foreground command runs aren't reported.
+
 ## Running tests
 
 Please see COMPILE.md.

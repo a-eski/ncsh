@@ -1,8 +1,12 @@
 /* Copyright (c) z by Alex Eski 2024 */
 
+#define _DEFAULT_SOURCE // mkdtemp, realpath
+
+#include <linux/limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../etest.h"
@@ -15,6 +19,60 @@
 #define CWD_LENGTH 528
 
 static Str config_location = {.length = 0, .value = NULL};
+
+/* Test directories, created under a temporary directory by z_test_dirs_create so the tests don't depend on paths that
+ * only exist on one machine:
+ *   <tmp>/PersonalRepos
+ *   <tmp>/PersonalRepos/shells
+ *   <tmp>/PersonalRepos/shells/ncsh
+ *   <tmp>/PersonalRepos/ttytest2
+ * Str lengths include the null terminator.
+ */
+static char test_root[PATH_MAX];
+static char repos_buf[PATH_MAX];
+static char shells_buf[PATH_MAX];
+static char ncsh_buf[PATH_MAX];
+static char ttytest2_buf[PATH_MAX];
+static Str repos_path;
+static Str shells_path;
+static Str ncsh_path;
+static Str ttytest2_path;
+
+static Str z_test_path(char* restrict buf, const char* restrict suffix)
+{
+    snprintf(buf, PATH_MAX, "%s%s", test_root, suffix);
+    return (Str){.value = buf, .length = strlen(buf) + 1};
+}
+
+static void z_test_dirs_create()
+{
+    char tmp[] = "/tmp/ncsh_z_tests_XXXXXX";
+    if (!mkdtemp(tmp) || !realpath(tmp, test_root)) { // realpath so paths match getcwd
+        perror("z tests: could not create temporary directory");
+        exit(EXIT_FAILURE);
+    }
+
+    repos_path = z_test_path(repos_buf, "/PersonalRepos");
+    shells_path = z_test_path(shells_buf, "/PersonalRepos/shells");
+    ncsh_path = z_test_path(ncsh_buf, "/PersonalRepos/shells/ncsh");
+    ttytest2_path = z_test_path(ttytest2_buf, "/PersonalRepos/ttytest2");
+
+    char* dirs[] = {repos_buf, shells_buf, ncsh_buf, ttytest2_buf};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (mkdir(dirs[i], 0755) == -1) {
+            perror("z tests: could not create test directory");
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
+static void z_test_dirs_remove()
+{
+    char* dirs[] = {ncsh_buf, ttytest2_buf, shells_buf, repos_buf, test_root};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        rmdir(dirs[i]);
+    }
+}
 
 double z_score(z_Directory* restrict directory, int fzf_score, time_t now);
 
@@ -60,8 +118,8 @@ void z_read_non_empty_database_test()
     z_Directory* match = z_match_find(&new_value, cwd, strlen(cwd) + 1, &db, &scratch_arena);
     eassert(match != NULL);
     eassert(db.count == 1);
-    eassert(match->path.length == 57);
-    eassert(memcmp(match->path.value, "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells/ncsh", 57) == 0);
+    eassert(match->path.length == ncsh_path.length);
+    eassert(memcmp(match->path.value, ncsh_path.value, ncsh_path.length) == 0);
     eassert(match->last_accessed > 0);
 
     eassert(z_exit(&db) == Z_SUCCESS);
@@ -81,12 +139,12 @@ void z_add_to_database_empty_database_test()
     eassert(db.count == 0);
 
     Str new_value = Str_Lit("ncsh");
-    Str cwd = Str_Lit("/mnt/c/Users/Alex/source/repos/PersonalRepos/shells");
+    Str cwd = shells_path;
 
     eassert(z_database_add(&new_value, cwd.value, cwd.length, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
-    eassert(db.dirs[0].path.length == 57);
-    eassert(memcmp(db.dirs[0].path.value, "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells/ncsh", 57) == 0);
+    eassert(db.dirs[0].path.length == ncsh_path.length);
+    eassert(memcmp(db.dirs[0].path.value, ncsh_path.value, ncsh_path.length) == 0);
     eassert(db.dirs[0].rank > 0 && db.dirs[0].last_accessed > 0);
 
     ARENA_TEST_TEARDOWN;
@@ -102,7 +160,7 @@ void z_add_new_entry_test()
     eassert(z_init(&config_location, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 0);
 
-    Str path = Str_Lit("/mnt/c/Users/Alex/source/repos/PersonalRepos/shells");
+    Str path = shells_path;
     eassert(z_add(&path, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
     eassert(db.dirs[0].path.length == path.length);
@@ -122,11 +180,11 @@ void z_add_existing_in_database_new_entry()
     eassert(db.count == 1);
 
     double initial_rank = db.dirs[0].rank;
-    Str path = Str_Lit("/mnt/c/Users/Alex/source/repos/PersonalRepos/shells");
+    Str path = shells_path;
     eassert(z_add(&path, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
     eassert(db.dirs[0].path.length == path.length);
-    eassert(memcmp(db.dirs[0].path.value, path.value, 52) == 0);
+    eassert(memcmp(db.dirs[0].path.value, path.value, path.length) == 0);
     eassert(db.dirs[0].rank > initial_rank);
 
     z_exit(&db);
@@ -175,7 +233,7 @@ void z_add_new_entry_contained_in_another_entry_but_different_test()
     z_Database db = {0};
     eassert(z_init(&config_location, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
-    Str path = Str_Lit("/mnt/c/Users/Alex/source/repos/PersonalRepos");
+    Str path = repos_path;
 
     eassert(z_add(&path, &db, &arena) == Z_SUCCESS);
 
@@ -222,12 +280,12 @@ void z_write_empty_database_test()
     eassert(db.count == 0);
 
     Str new_value = Str_Lit("ncsh");
-    Str cwd = {.value = "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells", .length = 52};
+    Str cwd = shells_path;
 
     eassert(z_database_add(&new_value, cwd.value, cwd.length, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
     eassert(db.dirs[0].path.length == new_value.length + cwd.length);
-    eassert(memcmp(db.dirs[0].path.value, "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells/ncsh", new_value.length + cwd.length) == 0);
+    eassert(memcmp(db.dirs[0].path.value, ncsh_path.value, ncsh_path.length) == 0);
     eassert(db.dirs[0].rank > 0 && db.dirs[0].last_accessed > 0);
 
     eassert(z_exit(&db) == Z_SUCCESS);
@@ -243,7 +301,7 @@ void z_add_to_database_empty_value_test()
     z_Database db = {0};
     eassert(z_init(&config_location, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 1);
-    Str cwd = {.value = "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells", .length = 52};
+    Str cwd = shells_path;
 
     eassert(z_database_add(&Str_Empty, cwd.value, cwd.length, &db, &arena) == Z_NULL_REFERENCE);
     eassert(db.count == 1);
@@ -262,13 +320,14 @@ void z_write_nonempty_database_test()
 
     double start_rank = db.dirs[0].rank;
     Str new_value = Str_Lit("ttytest2");
-    Str cwd = {.value = "/mnt/c/Users/Alex/source/repos/PersonalRepos", .length = 45};
+    Str cwd = repos_path;
 
     eassert(z_database_add(&new_value, cwd.value, cwd.length, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 2);
-    eassert(db.dirs[0].path.length == 57);
+    eassert(db.dirs[0].path.length == ncsh_path.length);
     eassert(db.dirs[0].rank == start_rank);
-    eassert(db.dirs[1].path.length == 54);
+    eassert(db.dirs[1].path.length == ttytest2_path.length);
+    eassert(!memcmp(db.dirs[1].path.value, ttytest2_path.value, ttytest2_path.length));
 
     eassert(z_exit(&db) == Z_SUCCESS);
 
@@ -285,7 +344,7 @@ void z_match_find_finds_exact_match_test()
     eassert(z_init(&config_location, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 2);
 
-    Str target = Str_Lit("/mnt/c/Users/Alex/source/repos/PersonalRepos/shells/ncsh");
+    Str target = ncsh_path;
     char cwd[CWD_LENGTH];
     if (!getcwd(cwd, CWD_LENGTH)) {
         ARENA_TEST_TEARDOWN;
@@ -294,7 +353,7 @@ void z_match_find_finds_exact_match_test()
 
     z_Directory* result = z_match_find(&target, cwd, strlen(cwd) + 1, &db, &scratch_arena);
     eassert(result);
-    eassert(result->path.length == 57);
+    eassert(result->path.length == ncsh_path.length);
     eassert(memcmp(result->path.value, target.value, target.length) == 0);
     eassert(result->rank > 0 && result->last_accessed > 0);
 
@@ -321,8 +380,8 @@ void z_match_find_finds_match_test()
 
     z_Directory* result = z_match_find(&target, cwd, strlen(cwd) + 1, &db, &scratch_arena);
     eassert(result);
-    eassert(result->path.length == 57);
-    eassert(memcmp(result->path.value, "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells/ncsh", 57) == 0);
+    eassert(result->path.length == ncsh_path.length);
+    eassert(memcmp(result->path.value, ncsh_path.value, ncsh_path.length) == 0);
     eassert(result->rank > 0 && result->last_accessed > 0);
 
     ARENA_TEST_TEARDOWN;
@@ -372,7 +431,8 @@ void z_match_find_multiple_matches_test()
     }
     z_Directory* result = z_match_find(&target, cwd, strlen(cwd) + 1, &db, &scratch_arena);
     eassert(result);
-    eassert(result->path.length == 57);
+    eassert(result->path.length == ncsh_path.length);
+    eassert(!memcmp(result->path.value, ncsh_path.value, ncsh_path.length));
 
     ARENA_TEST_TEARDOWN;
     SCRATCH_ARENA_TEST_TEARDOWN;
@@ -675,8 +735,8 @@ void z_contains_correct_match_test()
     eassert(z_init(&config_location, &db, &arena) == Z_SUCCESS);
     eassert(db.count == 2);
 
-    // "/mnt/c/Users/Alex/source/repos/PersonalRepos"
-    // "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells"
+    // "<tmp>/PersonalRepos"
+    // "<tmp>/PersonalRepos/shells"
 
     char* buffer = arena_malloc(&arena, CWD_LENGTH, char);
     char buffer_after[CWD_LENGTH]; // need to change directory back after test so next tests work
@@ -689,7 +749,7 @@ void z_contains_correct_match_test()
 
     Str target = Str_Lit("PersonalRepos");
     z(&target, buffer, &db, &arena, scratch_arena);
-    char* path = "/mnt/c/Users/Alex/source/repos/PersonalRepos/shells";
+    char* path = shells_path.value;
 
     if (!getcwd(buffer_after, CWD_LENGTH)) {
         ARENA_TEST_TEARDOWN;
@@ -730,9 +790,136 @@ void z_crashing_input_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
+/* z_resolve: like z but returns the directory instead of changing to it (used by ncsh-bash) */
+static z_Database z_resolve_test_db(Arena* restrict arena)
+{
+    z_Database db = {0};
+    Str shells = shells_path;
+    Str ttytest2 = ttytest2_path;
+    z_add(&shells, &db, arena);
+    z_add(&ttytest2, &db, arena);
+    return db;
+}
+
+void z_resolve_database_match_does_not_change_directory_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+    z_Database db = z_resolve_test_db(&arena);
+    double rank_before = db.dirs[1].rank;
+
+    char cwd[CWD_LENGTH];
+    eassert(getcwd(cwd, CWD_LENGTH));
+    Str target = Str_Lit("ttytest");
+    Str output = {0};
+    eassert(z_resolve(&target, cwd, &db, &arena, scratch_arena, &output) == Z_SUCCESS);
+    eassert(output.value && !strcmp(output.value, ttytest2_path.value));
+    eassert(db.dirs[1].rank > rank_before);
+
+    char cwd_after[CWD_LENGTH];
+    eassert(getcwd(cwd_after, CWD_LENGTH) && !strcmp(cwd, cwd_after));
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void z_resolve_subdirectory_adds_entry_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+    z_Database db = {0};
+
+    // like z, z_resolve expects cwd to be the current working directory
+    char cwd[CWD_LENGTH];
+    eassert(getcwd(cwd, CWD_LENGTH));
+    eassert(!chdir(shells_path.value));
+    Str target = Str_Lit("ncsh");
+    Str output = {0};
+    enum z_Result result = z_resolve(&target, shells_path.value, &db, &arena, scratch_arena, &output);
+    eassert(!chdir(cwd));
+    eassert(result == Z_SUCCESS);
+    eassert(output.value && !strcmp(output.value, "ncsh")); // relative to cwd
+    eassert(db.count == 1);
+    eassert(!strcmp(db.dirs[0].path.value, ncsh_path.value));
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void z_resolve_no_match_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+    z_Database db = z_resolve_test_db(&arena);
+
+    char cwd[CWD_LENGTH];
+    eassert(getcwd(cwd, CWD_LENGTH));
+    Str target = Str_Lit("zzz_no_such_dir");
+    Str output = {0};
+    eassert(z_resolve(&target, cwd, &db, &arena, scratch_arena, &output) != Z_SUCCESS);
+    eassert(!output.value);
+    eassert(db.count == 2);
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void z_resolve_stale_entry_falls_back_to_target_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+    z_Database db = {0};
+    Str stale = Str_Lit("/nonexistent_ncsh_z_test/ncsh");
+    z_add(&stale, &db, &arena);
+
+    // the database match no longer exists, but ncsh is a subdirectory of cwd
+    Str target = Str_Lit("ncsh");
+    Str output = {0};
+    eassert(z_resolve(&target, shells_path.value, &db, &arena, scratch_arena, &output) == Z_FAILURE);
+
+    char cwd[CWD_LENGTH];
+    eassert(getcwd(cwd, CWD_LENGTH));
+    eassert(!chdir(shells_path.value));
+    output = (Str){0};
+    enum z_Result result = z_resolve(&target, shells_path.value, &db, &arena, scratch_arena, &output);
+    eassert(!chdir(cwd));
+    eassert(result == Z_SUCCESS);
+    eassert(output.value && !strcmp(output.value, "ncsh"));
+    eassert(db.count == 2);
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void z_resolve_home_dot_dotdot_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+    z_Database db = {0};
+    char cwd[CWD_LENGTH];
+    eassert(getcwd(cwd, CWD_LENGTH));
+
+    Str output = {0};
+    eassert(z_resolve(NULL, cwd, &db, &arena, scratch_arena, &output) == Z_SUCCESS);
+    eassert(output.value && !strcmp(output.value, getenv("HOME")));
+
+    Str dot = Str_Lit(".");
+    eassert(z_resolve(&dot, cwd, &db, &arena, scratch_arena, &output) == Z_SUCCESS);
+    eassert(!strcmp(output.value, "."));
+
+    Str dotdot = Str_Lit("..");
+    eassert(z_resolve(&dotdot, cwd, &db, &arena, scratch_arena, &output) == Z_SUCCESS);
+    eassert(!strcmp(output.value, ".."));
+    eassert(db.count == 0);
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 void z_tests()
 {
     tty_init_caps();
+    z_test_dirs_create();
     etest_init(true);
     etest_start();
 
@@ -765,10 +952,17 @@ void z_tests()
     etest_run(z_contains_correct_match_test);
     etest_run(z_crashing_input_test);
 
+    etest_run(z_resolve_database_match_does_not_change_directory_test);
+    etest_run(z_resolve_subdirectory_adds_entry_test);
+    etest_run(z_resolve_no_match_test);
+    etest_run(z_resolve_stale_entry_falls_back_to_target_test);
+    etest_run(z_resolve_home_dot_dotdot_test);
+
     etest_finish();
     tty_deinit_caps();
 
     remove(Z_DATABASE_FILE);
+    z_test_dirs_remove();
 }
 
 #ifndef TEST_ALL

@@ -30,7 +30,7 @@ void ac_add(char* restrict string, size_t length, Autocompletion_Node* restrict 
 
     for (size_t i = 0; i < length - 1; ++i) { // string.length - 1 because it includes null terminator
         int index = char_to_index(string[i]);
-        if (index < 0 || index > 96) {
+        if (index < 0 || index >= NCSH_LETTERS) {
             continue;
         }
 
@@ -74,7 +74,12 @@ Autocompletion_Node* ac_find(char* restrict p, Autocompletion_Node* restrict t)
         if (!t)
             return NULL;
 
-        t = t->nodes[char_to_index(*p)];
+        // only printable ascii is in the trie (ac_add skips everything else), no match for anything else like utf-8
+        int index = char_to_index(*p);
+        if (index < 0 || index >= NCSH_LETTERS)
+            return NULL;
+
+        t = t->nodes[index];
         ++p;
     }
 

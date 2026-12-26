@@ -42,7 +42,9 @@ static void expand_glob(Commands* restrict cmds, size_t pos, Arena* restrict scr
     assert(cmds); assert(scratch); assert(pos < cmds->count && pos < cmds->cap);
 
     glob_t glob_buf = {0};
-    glob(cmds->strs[pos].value, GLOB_DOOFFS, NULL, &glob_buf);
+    // no GLOB_DOOFFS: gl_offs is 0 so it reserved nothing, and glibc 2.39 leaks gl_pathv with it for patterns like
+    // "J\n/" (found by fuzz_expand)
+    glob(cmds->strs[pos].value, 0, NULL, &glob_buf);
     if (!glob_buf.gl_pathc) {
         globfree(&glob_buf);
         return;

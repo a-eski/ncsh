@@ -87,40 +87,71 @@ There are shorthands for all of the commands in the makefile.
 
 ### Dependencies
 
-There are unit tests and acceptance tests. You can run a subset of unit tests with `make check`. You can run all tests with `make check_local` aka `make l`, which include the acceptance tests. However, to run acceptance tests you need to install ruby and [ttytest2](https://github.com/a-eski/ttytest2).
+There are unit tests, acceptance (end to end) tests, and fuzzers. `make check` runs all of the unit tests. `make check_local` aka `make l` runs the unit tests and the acceptance tests. The acceptance tests drive ncsh and ncsh-bash in a terminal and need ruby, tmux, and [ttytest2](https://github.com/a-eski/ttytest2). The fuzzers need clang 19.
 
 Example for Ubuntu/Debian:
 
 ``` sh
-sudo apt-get install ruby-full
+sudo apt-get install ruby-full tmux
 sudo gem install ttytest2
+sudo apt install clang-19 # fuzzers
 ```
 
 ### Testing Local
 
 ``` sh
-# run CI tests (not all tests)
+# run all unit tests (what CI runs)
 make check # or make c
 
-# run all tests
+# run all tests: unit and acceptance tests
 make check_local # or make l
 
-# run tests individually
-make test_autocompletions # or make tac
-make test_history # or make th
-make test_parser # or make tp
+# acceptance tests
+make acceptance_tests # or make at, ncsh and ncsh-bash
+make acceptance_tests_bash # or make atb, ncsh-bash only
+
+# run unit tests individually
+make test_ac # or make tac
+make test_lex # or make tlx
+make test_parse # or make tp
+make test_expand # or make te
+make test_vm # or make tvm
+make test_vm_math # or make tvmm
+make test_conf # or make tc
 make test_fzf # or make tf
 make test_z # or make tz
-make acceptance_tests # or make at
 make test_arena # or make ta
+make test_ncsh_bash # or make tnb
 ```
+
+Test executables exit with a failure when a test fails, so `make check` stops at the first failing suite.
 
 ### Fuzz Testing
 
+Each fuzzer runs until stopped or it finds a crash (saved as crash-* in the repository root). Pass extra libFuzzer options with FUZZ_ARGS, i.e. `make fuzz_parse FUZZ_ARGS="-max_total_time=60"`.
+
 ``` sh
-make fuzz_autocompletions # of make fa
-make fuzz_history # or make fh
-make fuzz_parser # or make fp
-make fuzz_z # or make fz
-make fuzz_z_add # or make fza
+make fuzz_ac # or make fac, autocompletion trie
+make fuzz_lex # or make fp, lexer
+make fuzz_parse # or make fpa, lexer + parser
+make fuzz_expand # or make fex, variable/home/glob/alias expansion
+make fuzz_vm_math # or make fvm, math expressions and conditions
+make fuzz_conf # or make fcf, rc file (ncshrc) processing
+make fuzz_history # or make fh, history file loading + autocompletion hints
+make fuzz_z # or make fz, z directory matching
+make fuzz_z_add # or make fza, z add/rm
+make fuzz_ncsh_bash # or make fnb, ncsh-bash prompts, hints, tab completion
+
+# build every fuzzer and run each one for FUZZ_TIME seconds (CI runs this)
+make fuzz_smoke FUZZ_TIME=10 # or make fs
 ```
+
+Fuzzers never run the VM: fuzzed input would be executed as shell commands.
+
+### CI
+
+CI (.github/workflows/ncsh.yml) runs on pushes and pull requests to main, and can be started on any branch from the Actions tab or with `gh workflow run ncsh.yml --ref <branch>`:
+
+* build and unit tests: normal, debug, unity, and ncsh-bash builds plus `make check`, with gcc and clang 19.
+* acceptance tests: `./acceptance_tests.sh` (ncsh and ncsh-bash).
+* fuzz smoke tests: `make fuzz_smoke`, crashing inputs are uploaded as an artifact.

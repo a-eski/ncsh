@@ -3,6 +3,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <limits.h>
 #include <assert.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -106,6 +107,35 @@ typedef struct {
     2 - 1
     1
  */
+/* Arithmetic wraps around on overflow (two's complement, like bash) instead of being undefined behavior. */
+static int vm_math_mul(int a, int b)
+{
+    int rv;
+    (void)__builtin_mul_overflow(a, b, &rv);
+    return rv;
+}
+
+static int vm_math_add(int a, int b)
+{
+    int rv;
+    (void)__builtin_add_overflow(a, b, &rv);
+    return rv;
+}
+
+static int vm_math_sub(int a, int b)
+{
+    int rv;
+    (void)__builtin_sub_overflow(a, b, &rv);
+    return rv;
+}
+
+static int vm_math_div(int a, int b)
+{
+    if (a == INT_MIN && b == -1) // the only overflowing division, raises SIGFPE on x86
+        return INT_MIN;
+    return a / b;
+}
+
 Str vm_math_expr(Vm_Data* restrict vm)
 {
     Commands* cmds = vm->cmds;
@@ -136,6 +166,8 @@ Str vm_math_expr(Vm_Data* restrict vm)
 
     for (size_t i = start; i < exs->n; ++i) {
         if (exs[i].type == M_OP && exs[i].val.op == OP_EXP) {
+            if (i + 1 >= exs->n) // operator without a right operand, like 1 +
+                return Str_Empty;
             int rv = numpowi(exs[i - 1].val.num, exs[i + 1].val.num);
             exs[i - 1] = (Expr){.type = M_NUM, .val.num = (Num){.type = N_INT, .value.i = rv}};
             if (exs->n > 3) {
@@ -151,7 +183,9 @@ Str vm_math_expr(Vm_Data* restrict vm)
 
     for (size_t i = start; i < exs->n; ++i) {
         if (exs[i].type == M_OP && exs[i].val.op == OP_MUL) {
-            int rv = exs[i - 1].val.num.value.i * exs[i + 1].val.num.value.i;
+            if (i + 1 >= exs->n) // operator without a right operand, like 1 +
+                return Str_Empty;
+            int rv = vm_math_mul(exs[i - 1].val.num.value.i, exs[i + 1].val.num.value.i);
             exs[i - 1] = (Expr){.type = M_NUM, .val.num = (Num){.type = N_INT, .value.i = rv}};
             if (exs->n > 3) {
                 memmove(exs + i, exs + i + 2, sizeof(Expr) * (exs->n - i + 1));
@@ -166,10 +200,12 @@ Str vm_math_expr(Vm_Data* restrict vm)
 
     for (size_t i = start; i < exs->n; ++i) {
         if (exs[i].type == M_OP && exs[i].val.op == OP_DIV) {
+            if (i + 1 >= exs->n) // operator without a right operand, like 1 +
+                return Str_Empty;
             if (exs[i + 1].val.num.value.i == 0)
                 return Str_Empty;
 
-            int rv = exs[i - 1].val.num.value.i / exs[i + 1].val.num.value.i;
+            int rv = vm_math_div(exs[i - 1].val.num.value.i, exs[i + 1].val.num.value.i);
             exs[i - 1] = (Expr){.type = M_NUM, .val.num = (Num){.type = N_INT, .value.i = rv}};
             if (exs->n > 3) {
                 memmove(exs + i, exs + i + 2, sizeof(Expr) * (exs->n - i + 1));
@@ -184,7 +220,9 @@ Str vm_math_expr(Vm_Data* restrict vm)
 
     for (size_t i = start; i < exs->n; ++i) {
         if (exs[i].type == M_OP && exs[i].val.op == OP_ADD) {
-            int rv = exs[i - 1].val.num.value.i + exs[i + 1].val.num.value.i;
+            if (i + 1 >= exs->n) // operator without a right operand, like 1 +
+                return Str_Empty;
+            int rv = vm_math_add(exs[i - 1].val.num.value.i, exs[i + 1].val.num.value.i);
             exs[i - 1] = (Expr){.type = M_NUM, .val.num = (Num){.type = N_INT, .value.i = rv}};
             if (exs->n > 3) {
                 memmove(exs + i, exs + i + 2, sizeof(Expr) * (exs->n - i + 1));
@@ -199,7 +237,9 @@ Str vm_math_expr(Vm_Data* restrict vm)
 
     for (size_t i = start; i < exs->n; ++i) {
         if (exs[i].type == M_OP && exs[i].val.op == OP_SUB) {
-            int rv = exs[i - 1].val.num.value.i - exs[i + 1].val.num.value.i;
+            if (i + 1 >= exs->n) // operator without a right operand, like 1 +
+                return Str_Empty;
+            int rv = vm_math_sub(exs[i - 1].val.num.value.i, exs[i + 1].val.num.value.i);
             exs[i - 1] = (Expr){.type = M_NUM, .val.num = (Num){.type = N_INT, .value.i = rv}};
             if (exs->n > 3) {
                 memmove(exs + i, exs + i + 2, sizeof(Expr) * (exs->n - i + 1));

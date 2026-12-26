@@ -5,27 +5,70 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # run on any branch from the Actions tab or with: gh workflow run ncsh.yml --ref <branch>
+  workflow_dispatch:
 
 jobs:
-  build:
+  # builds (normal, debug, unity, ncsh-bash) and unit tests with gcc and clang
+  build-and-unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [ gcc, clang-19 ]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-      with:
-        ref: ${{ github.ref }}
-    - name: init submodule
-      run: git submodule add -f https://github.com/a-eski/ttyio.git src/ttyio
-    - name: make
-      run: make
-    - name: make debug
-      run: make debug
-    - name: make check
-      run: make check
+    - name: get ttyio
+      run: git clone --depth 1 https://github.com/a-eski/ttyio.git src/ttyio
     - name: install clang 19
-      run: sudo apt install clang clang-19 clang-tools-19
-    - name: make debug clang
-      run: make debug CC=clang-19
-    - name: make clang
-      run: make -B CC=clang-19
-    - name: make check clang
-      run: make check CC=clang-19
+      if: matrix.cc == 'clang-19'
+      run: sudo apt-get install -y clang-19 clang-tools-19
+    - name: make
+      run: make -B CC=${{ matrix.cc }}
+    - name: make debug
+      run: make clean && make debug CC=${{ matrix.cc }}
+    - name: make unity
+      run: make unity_debug CC=${{ matrix.cc }} && make unity CC=${{ matrix.cc }}
+    - name: make ncsh-bash
+      run: make -B ncsh_bash CC=${{ matrix.cc }}
+    - name: unit tests (make check)
+      run: make check CC=${{ matrix.cc }}
+
+  # end to end tests: ncsh and ncsh-bash driven in a terminal (tmux) with ttytest2
+  acceptance-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: get ttyio
+      run: git clone --depth 1 https://github.com/a-eski/ttyio.git src/ttyio
+    - name: install tmux and ttytest2
+      run: |
+        sudo apt-get install -y tmux
+        sudo gem install ttytest2 -v 1.6.0
+    - name: acceptance tests (ncsh and ncsh-bash)
+      run: |
+        chmod +x ./acceptance_tests.sh
+        ./acceptance_tests.sh
+
+  # build every fuzzer and run each one briefly
+  fuzz-smoke-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: get ttyio
+      run: git clone --depth 1 https://github.com/a-eski/ttyio.git src/ttyio
+    - name: install clang 19
+      run: sudo apt-get install -y clang-19 clang-tools-19
+    - name: fuzz smoke tests
+      run: make fuzz_smoke FUZZ_TIME=15
+    - name: upload crashing inputs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-artifacts
+        path: |
+          crash-*
+          leak-*
+          timeout-*
+          oom-*
+        if-no-files-found: ignore

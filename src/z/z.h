@@ -59,6 +59,9 @@ enum z_Result z_init(Str* restrict config_location, z_Database* restrict databas
 void z(Str* restrict str, char* restrict cwd, z_Database* restrict db, Arena* restrict arena,
        Arena scratch_arena);
 
+enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena* restrict arena,
+                        Arena scratch, Str* restrict output);
+
 enum z_Result z_add(Str* restrict path, z_Database* restrict db, Arena* restrict arena);
 
 enum z_Result z_remove(Str* restrict path, z_Database* restrict db);

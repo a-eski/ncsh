@@ -31,7 +31,6 @@ PROMPT_SHOW_USER_NORMAL = 0
 PROMPT_SHOW_USER_NONE = 1
 
 PROMPT_LENGTH = 3
-HOME_LENGTH = 5
 
 # Setup
 
@@ -58,7 +57,10 @@ def setup_tests(prompt_directory_option, prompt_user_option, is_custom_prompt)
   when PROMPT_DIRECTORY_NORMAL
     @start_column += Dir.pwd.length
   when PROMPT_DIRECTORY_SHORT
-    @start_column += Dir.pwd.length - HOME_LENGTH
+    # the last 2 directories, like prompt_short_directory_get: /home/alex/ncsh is shown as /alex/ncsh.
+    # (was Dir.pwd.length - 5, only right when the repository is directly in /home/<user>/, not in CI)
+    parts = Dir.pwd.split('/').reject(&:empty?)
+    @start_column += parts.length >= 2 ? "/#{parts[-2]}/#{parts[-1]}".length : Dir.pwd.length
   when PROMPT_DIRECTORY_NONE
     @start_column -= 1 if prompt_user_option != PROMPT_SHOW_USER_NONE
   end

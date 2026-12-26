@@ -36,6 +36,12 @@ void alias_remove(Str alias);
  */
 void alias_delete();
 
+/* alias_reset
+ * Forget all aliases and the alias table itself, for when the arena holding them is freed (tests, fuzzers).
+ * Unlike alias_delete, the next alias_add allocates a new table.
+ */
+void alias_reset();
+
 /* alias_print
  * Print out all current aliases.
  */

@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <linux/limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +73,7 @@ z_Directory* z_match_find(Str* restrict target, char* restrict cwd, size_t cwd_l
         if (!estrcmp_s(db->dirs[i].path, cwd, cwd_length)) {
             int fzf_score =
                 fzf_get_score((db->dirs + i)->path.value, (db->dirs + i)->path.length - 1, pattern, slab, scratch);
-            if (!fzf_score)
+            if (fzf_score <= 0)
                 continue;
 
             double potential_match_z_score = z_score((db->dirs + i), fzf_score, now);
@@ -153,7 +154,15 @@ enum z_Result z_write(z_Database* restrict db)
         return Z_SUCCESS;
     }
 
-    FILE* file = fopen(db->database_file, "wb");
+    // write to a temporary file and rename it over the database so readers never see a partially written file
+    // (multiple shells, like ncsh and ncsh-bash, may share the same database).
+    char tmp_file[PATH_MAX];
+    int tmp_len = snprintf(tmp_file, sizeof(tmp_file), "%s.%d.tmp", db->database_file, (int)getpid());
+    if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_file)) {
+        return Z_FILE_LENGTH_TOO_LARGE;
+    }
+
+    FILE* file = fopen(tmp_file, "wb");
     if (!file || feof(file) || ferror(file)) {
         tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
         if (file) {
@@ -165,6 +174,7 @@ enum z_Result z_write(z_Database* restrict db)
     if (!fwrite(&db->count, sizeof(uint32_t), 1, file) || feof(file) || ferror(file)) {
         tty_perror("Error writing number of entries to z database file, could not write to database file");
         fclose(file);
+        remove(tmp_file);
         return Z_FILE_ERROR;
     }
 
@@ -172,11 +182,23 @@ enum z_Result z_write(z_Database* restrict db)
     for (size_t i = 0; i < db->count; ++i) {
         if ((result = z_write_entry((db->dirs + i), file)) != Z_SUCCESS) {
             fclose(file);
+            remove(tmp_file);
             return result;
         }
     }
 
-    fclose(file);
+    if (fclose(file) == EOF) {
+        tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
+        remove(tmp_file);
+        return Z_FILE_ERROR;
+    }
+
+    if (rename(tmp_file, db->database_file) == -1) {
+        tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
+        remove(tmp_file);
+        return Z_FILE_ERROR;
+    }
+
     return Z_SUCCESS;
 }
 
@@ -446,10 +468,33 @@ enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd,
     return Z_MATCH_NOT_FOUND;
 }
 
-void z(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena* restrict arena, Arena scratch)
+[[nodiscard]]
+static bool z_is_accessible_dir(char* restrict path)
 {
+    struct stat sb;
+    if (stat(path, &sb) == -1) {
+        return false;
+    }
+    if (!S_ISDIR(sb.st_mode)) {
+        errno = ENOTDIR;
+        return false;
+    }
+    return !access(path, X_OK);
+}
+
+/* z_resolve
+ * Decide which directory z should change to, updating the database (rank, last accessed, new entries) as a side
+ * effect, but without changing the current working directory.
+ * This lets callers that can't chdir for the user (like ncsh-bash, which runs as a child of bash) reuse z.
+ * output is set to the directory to change to. It may be relative to cwd.
+ * Returns: Z_SUCCESS when output is set, otherwise an error value (an error message has already been printed).
+ */
+enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena* restrict arena,
+                        Arena scratch, Str* restrict output)
+{
+    assert(output);
 #ifdef Z_DEBUG
-    tty_println("z: %s", target);
+    tty_println("z: %s", target ? target->value : "(null)");
 #endif /* ifdef Z_DEBUG */
 
     // TODO: use env.h
@@ -459,93 +504,92 @@ void z(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena*
     }
 
     if (!target || !target->value) {
-        if (home) {
-            if (chdir(home) == EOF) {
-                tty_perror("z: couldn't change directory to home");
-            }
+        if (!home) {
+            return Z_NULL_REFERENCE;
         }
-
-        return;
+        *output = Str_Get(home);
+        return Z_SUCCESS;
     }
 
     assert(target->length); assert(cwd); assert(db); assert(arena);
     if (!cwd || !db || target->length < 2) {
-        return;
+        return Z_BAD_STRING;
     }
     assert(!target->value[target->length - 1]);
     if (target->value[target->length - 1]) {
-        return;
+        return Z_BAD_STRING;
     }
 
-    if (estrcmp_s(*target, home, strlen(home) + 1)) {
-        if (chdir(home) == EOF) {
-            tty_perror("z: couldn't change directory to home");
-        }
-
-        return;
+    if (home && estrcmp_s(*target, home, strlen(home) + 1)) {
+        *output = Str_Get(home);
+        return Z_SUCCESS;
     }
 
-    // handle z .
-    if (target->length == 2 && target->value[0] == '.') {
-        if (chdir(target->value) == EOF) {
-            tty_perror("z: couldn't change directory (1)");
-        }
-
-        return;
-    }
-    // handle z ..
-    else if (target->length == 3 && target->value[0] == '.' && target->value[1] == '.') {
-        if (chdir(target->value) == EOF) {
-            tty_perror("z: couldn't change directory (2)");
-        }
-
-        return;
+    // handle z . and z ..
+    if ((target->length == 2 && target->value[0] == '.') ||
+        (target->length == 3 && target->value[0] == '.' && target->value[1] == '.')) {
+        *output = *target;
+        return Z_SUCCESS;
     }
 
     size_t cwd_length = strlen(cwd) + 1;
-    Str output = {0};
+    Str subdir = {0};
     z_Directory* match = z_match_find(target, cwd, cwd_length, db, &scratch);
 
-    if (z_directory_match_exists(target, cwd, &output, &scratch) == Z_SUCCESS) {
+    // a subdirectory of cwd matching target exactly wins unless the database has a match
+    if (z_directory_match_exists(target, cwd, &subdir, &scratch) == Z_SUCCESS) {
 #ifdef Z_DEBUG
-        tty_println("dir matches %s", output.value);
+        tty_println("dir matches %s", subdir.value);
 #endif /* ifdef Z_DEBUG */
 
-        if (chdir(output.value) == EOF) {
-            if (!match) {
-                tty_perror("z: couldn't change directory (3)");
-                return;
-            }
-        }
-
         if (!match) {
-            z_database_add(&output, cwd, cwd_length, db, arena);
-            return;
+            if (!z_is_accessible_dir(subdir.value)) {
+                tty_perror("z: couldn't change directory (3)");
+                return Z_FAILURE;
+            }
+            z_database_add(&subdir, cwd, cwd_length, db, arena);
+            *output = subdir;
+            return Z_SUCCESS;
         }
     }
 
     if (match && match->path.value) {
-        // try to change to the match first, if that doesn't work try target
-        if (chdir(match->path.value) == EOF) {
-            if (chdir(target->value) == EOF) {
-                tty_perror("z: couldn't change directory (4)");
-                return;
-            }
-            z_database_add(target, cwd, cwd_length, db, arena);
-            return;
+        // try the match first, if that doesn't work try target
+        if (z_is_accessible_dir(match->path.value)) {
+            match->last_accessed = time(NULL);
+            ++match->rank;
+            *output = match->path;
+            return Z_SUCCESS;
         }
-
-        match->last_accessed = time(NULL);
-        ++match->rank;
-        return;
+        if (!z_is_accessible_dir(target->value)) {
+            tty_perror("z: couldn't change directory (4)");
+            return Z_FAILURE;
+        }
+        z_database_add(target, cwd, cwd_length, db, arena);
+        *output = *target;
+        return Z_SUCCESS;
     }
 
-    if (chdir(target->value) == EOF) {
+    if (!z_is_accessible_dir(target->value)) {
         tty_perror("z: couldn't change directory");
-        return;
+        return Z_MATCH_NOT_FOUND;
     }
 
     z_database_add(target, cwd, cwd_length, db, arena);
+    *output = *target;
+    return Z_SUCCESS;
+}
+
+void z(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena* restrict arena, Arena scratch)
+{
+    Str output = {0};
+    if (z_resolve(target, cwd, db, arena, scratch, &output) != Z_SUCCESS || !output.value) {
+        return;
+    }
+
+    if (chdir(output.value) == EOF) {
+        tty_perror("z: couldn't change directory");
+    }
 }
 
 #define Z_ENTRY_EXISTS_MESSAGE "z: Entry already exists in z database."

@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../../src/interpreter/lex.h"
 #include "../lib/arena_test_helper.h"
@@ -10,7 +11,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
 
     Str data;
     data.length = Size + 1;
-    data.value = arena_malloc(&s, Size + 1, char);
+    // allocate from scratch_arena itself, not its copy s: lex allocates from scratch_arena and would zero the input
+    data.value = arena_malloc(&scratch_arena, Size + 1, char);
     memcpy(data.value, Data, Size);
     data.value[Size] = '\0';
 

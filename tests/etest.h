@@ -98,4 +98,9 @@ static void etest_finish_internal(char* file)
 {
     printf(YELLOW_BRIGHT "Finished tests for %s: %d tests passed, %d tests failed.\n" RESET, file, tests_passed,
            tests_failed);
+    // exit with a failure so make check and CI fail, tests used to only print FAILED and exit successfully
+    if (tests_failed) {
+        fflush(stdout);
+        exit(EXIT_FAILURE);
+    }
 }

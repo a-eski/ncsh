@@ -26,6 +26,18 @@ void alias_add_then_check_alias_found_test()
     eassert(!memcmp(result.value, expected_result, sizeof(expected_result)));
 }
 
+// found by fuzz_conf: 'ALIAS ll' in ncshrc stored a NULL alias, alias_check crashed on the next command
+void alias_add_without_equals_ignored_test()
+{
+    alias_add(Str_Lit("ll"), ar);
+    alias_add(Str_Lit("=ls"), ar);
+
+    Str result = alias_check(Str_Lit("ll"));
+    eassert(!result.value);
+    result = alias_check(Str_Lit("n")); // aliases added before still work
+    eassert(result.value && !strcmp(result.value, "nvim"));
+}
+
 void alias_add_new_then_check_alias_found_test()
 {
     Str alias = Str_Lit("n");
@@ -96,6 +108,7 @@ void alias_tests()
 
     etest_run(alias_check_no_alias_test);
     etest_run(alias_add_then_check_alias_found_test);
+    etest_run(alias_add_without_equals_ignored_test);
     etest_run(alias_add_new_then_check_alias_found_test);
     etest_run(alias_add_then_check_alias_found_multiple_chars_test);
     etest_run(alias_add_new_then_check_alias_found_multiple_chars_test);

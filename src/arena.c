@@ -19,7 +19,7 @@ void arena_abort__()
 
 static void (*arena_abort_fn__)() = arena_abort__;
 
-void arena_abort_set(void (*abort_func)())
+void arena_abort_fn_set(void (*abort_func)())
 {
     arena_abort_fn__= abort_func;
 }

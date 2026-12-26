@@ -246,12 +246,14 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
     cur_tok = T_NONE;
 
     for (size_t pos = 0; pos < line.length; ++pos) {
-        if (lexemes->count == LEXER_TOKENS_LIMIT - 1 && pos < line.length) { // can't lex all of the tokens
+        // n, not lexemes->count: count is only set after the loop, checking it never stopped the lexer and lines with
+        // more than LEXER_TOKENS_LIMIT tokens wrote past the end of ops and strs (found by fuzz_vm_math).
+        // 2 to spare: lexeme_add can add 2 lexemes at once.
+        if (n >= LEXER_TOKENS_LIMIT - 2) { // can't lex all of the tokens
             lexemes->count = 0;
-            break;
+            return;
         }
-        else if (pos >= NCSH_MAX_INPUT - 1 || lex_buf_pos >= NCSH_MAX_INPUT - 1 ||
-                 lexemes->count == LEXER_TOKENS_LIMIT - 1) {
+        else if (pos >= NCSH_MAX_INPUT - 1 || lex_buf_pos >= NCSH_MAX_INPUT - 1) {
             break;
         }
 

@@ -141,17 +141,27 @@ void conf_process(FILE* restrict file, Shell* shell)
     Str* path = env_add_or_get(shell->env, path_key);
 
     while ((buffer_length = efgets(buffer, sizeof(buffer), file)) != EOF) {
+        // efgets returns the number of bytes read: it counts the newline but not the null terminator, so it only
+        // matches the string length plus the null terminator when the line ends with a newline. use the real length.
+        int read_length = buffer_length;
+        size_t line_length = strlen(buffer);
+        if (line_length && buffer[line_length - 1] == '\r') { // ncshrc saved with CRLF line endings
+            buffer[--line_length] = '\0';
+        }
+        buffer_length = (int)line_length + 1;
+
         // Add to path (6 because PATH+=)
-        if (buffer_length > 6 && !memcmp(buffer, PATH_ADD, sizeof(PATH_ADD) - 1)) {
+        // > 7: at least one character after PATH+= or ALIAS
+        if (buffer_length > 7 && !memcmp(buffer, PATH_ADD, sizeof(PATH_ADD) - 1)) {
             conf_path_add(path, buffer + 6, buffer_length - 6, &shell->arena);
             update_path = true;
         }
         // Aliasing (6 because 'ALIAS aliased=alias')
-        else if (buffer_length > 6 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
+        else if (buffer_length > 7 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
             alias_add(Str(buffer + 6, (size_t)(buffer_length - 6)), &shell->arena);
         }
 
-        memset(buffer, '\0', (size_t)buffer_length);
+        memset(buffer, '\0', (size_t)read_length);
     }
 
     if (path->length && update_path) {
