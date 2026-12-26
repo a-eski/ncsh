@@ -934,13 +934,6 @@ int main(int argc, char** argv, char** envp)
         return NB_EXIT_ERROR;
     }
 
-    // older ttyio versions crash printing errors (tty_perror) when the terminal has no colors.
-    // fixed in ttyio's tty_color_set, remove once that fix is in the ttyio version ncsh builds with.
-    char* term = getenv("TERM");
-    if (!term || !*term || !strcmp(term, "dumb")) {
-        setenv("TERM", "xterm-256color", 1);
-    }
-
     int rv;
     if (!strcmp(argv[1], "init")) {
         return nb_init_script(argc - 2, argv + 2);
