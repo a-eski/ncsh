@@ -3,7 +3,7 @@
 
 # End to end tests for ncsh-bash: bash running the integration script from `ncsh-bash init bash` in a terminal.
 # Run with: make acceptance_tests_bash
-# Uses a temporary HOME, so the real history file and z database are never touched.
+# Uses a temporary HOME (and unsets XDG_CONFIG_HOME), so the real history file and z database are never touched.
 
 require 'ttytest'
 require 'tmpdir'
@@ -37,7 +37,7 @@ end
 
 def new_terminal(home)
   # debug builds: leak reports would print on every exit of ncsh-bash readline, other sanitizer errors still abort
-  cmd = "cd #{home} && env HOME=#{home} ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 " \
+  cmd = "cd #{home} && env -u XDG_CONFIG_HOME HOME=#{home} ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 " \
         "bash --noprofile --rcfile #{home}/rc.bash -i; echo \"bash exited $?\""
   TTYtest.new_terminal(cmd, width: 120, height: 40, max_wait_time: 4, use_return_for_newline: true)
 end

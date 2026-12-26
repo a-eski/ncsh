@@ -1622,7 +1622,7 @@ long bestlineReadCharacter(int fd, char *p, unsigned long n) {
     size_t i;
     ssize_t rc;
     struct rune r;
-    unsigned char c;
+    unsigned char c = 0; // gcc 15 -Wmaybe-uninitialized with LTO
     enum { kAscii, kUtf8, kEsc, kCsi1, kCsi2, kSs, kNf, kStr, kStr2, kDone } t;
     i = 0;
     r.c = 0;

@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "etest.h"
 #include "../src/alias.h"
@@ -24,6 +27,66 @@ void conf_init_test()
     eassert(shell.config.location.value);
 
     alias_reset(); // conf_init loads aliases from the rc file into this test's arena
+    ARENA_TEST_TEARDOWN;
+}
+
+// XDG base directory spec: $XDG_CONFIG_HOME/ncsh
+void conf_location_xdg_config_home_test()
+{
+    ARENA_TEST_SETUP;
+
+    char tmp[] = "/tmp/ncsh_conf_tests_XXXXXX";
+    eassert(mkdtemp(tmp));
+    char xdg_var[PATH_MAX + 32];
+    snprintf(xdg_var, sizeof(xdg_var), "XDG_CONFIG_HOME=%s", tmp);
+    char home_var[] = "HOME=/nonexistent";
+    char* envp[] = {home_var, xdg_var, NULL};
+    Shell shell = {0};
+    shell_init(&shell, &arena, envp);
+
+    eassert(conf_location_init(&shell) == E_SUCCESS);
+    char expected[PATH_MAX];
+    snprintf(expected, sizeof(expected), "%s/ncsh", tmp);
+    bool matches = !strcmp(shell.config.location.value, expected);
+    struct stat st;
+    bool created = !stat(expected, &st) && S_ISDIR(st.st_mode);
+
+    rmdir(expected);
+    rmdir(tmp);
+    eassert(matches);
+    eassert(created);
+
+    ARENA_TEST_TEARDOWN;
+}
+
+// without XDG_CONFIG_HOME: $HOME/.config/ncsh, creating $HOME/.config if needed
+void conf_location_home_test()
+{
+    ARENA_TEST_SETUP;
+
+    char tmp[] = "/tmp/ncsh_conf_tests_XXXXXX";
+    eassert(mkdtemp(tmp));
+    char home_var[PATH_MAX + 32];
+    snprintf(home_var, sizeof(home_var), "HOME=%s", tmp);
+    char* envp[] = {home_var, NULL};
+    Shell shell = {0};
+    shell_init(&shell, &arena, envp);
+
+    eassert(conf_location_init(&shell) == E_SUCCESS);
+    char dot_config[PATH_MAX];
+    char expected[PATH_MAX];
+    snprintf(dot_config, sizeof(dot_config), "%s/.config", tmp);
+    snprintf(expected, sizeof(expected), "%s/.config/ncsh", tmp);
+    bool matches = !strcmp(shell.config.location.value, expected);
+    struct stat st;
+    bool created = !stat(expected, &st) && S_ISDIR(st.st_mode);
+
+    rmdir(expected);
+    rmdir(dot_config);
+    rmdir(tmp);
+    eassert(matches);
+    eassert(created);
+
     ARENA_TEST_TEARDOWN;
 }
 
@@ -106,6 +169,8 @@ void conf_tests()
 {
     etest_start();
 
+    etest_run(conf_location_xdg_config_home_test);
+    etest_run(conf_location_home_test);
     etest_run(conf_init_test);
     etest_run(conf_process_alias_test);
     etest_run(conf_process_crlf_test);

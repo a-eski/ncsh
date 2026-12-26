@@ -36,15 +36,30 @@ enum eresult conf_location_init(Shell* restrict shell)
         return E_FAILURE_NULL_REFERENCE;
     }
 
-    Str* home = env_home_get(shell->env);
+    // XDG base directory spec: $XDG_CONFIG_HOME/ncsh, or $HOME/.config/ncsh when XDG_CONFIG_HOME isn't set
+    Str* base = env_add_or_get(shell->env, Str_Lit(NCSH_XDG_CONFIG_HOME_VAL));
+    Str dir = Str_Lit(NCSH);
+    if (!base || !base->value || base->length <= 1) {
+        base = env_home_get(shell->env);
+        dir = Str_Lit(DOT_CONFIG "/" NCSH);
+    }
+    if (!base || !base->value || base->length <= 1) {
+        return E_FAILURE_NULL_REFERENCE;
+    }
 
-    constexpr size_t location_len = sizeof(DOT_CONFIG) + sizeof(NCSH) + 1 + 1;
-    if (home->length + location_len > PATH_MAX) {
-        shell->config.location.value[0] = '\0';
+    if (base->length + dir.length + 1 > PATH_MAX) {
         return E_FAILURE_OVERFLOW_PROTECTION;
     }
 
-    shell->config.location = *estrjoin(home, &Str_Lit(DOT_CONFIG "/" NCSH), '/', &shell->arena);
+    shell->config.location = *estrjoin(base, &dir, '/', &shell->arena);
+
+    // create the parent too (~/.config on a fresh system), mkdir only creates the last directory
+    char* parent_end = strrchr(shell->config.location.value, '/');
+    if (parent_end && parent_end != shell->config.location.value) {
+        *parent_end = '\0';
+        mkdir(shell->config.location.value, 0755);
+        *parent_end = '/';
+    }
     mkdir(shell->config.location.value, 0755);
 
     debugf("config location: %s\n", shell->config.location.value);

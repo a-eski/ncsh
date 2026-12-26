@@ -172,7 +172,7 @@ sudo usermod -s /bin/ncsh <username>
 * sudo make install ONLY calls the install command to add the ELF executable to /usr/local.
 * Install directory is by default /usr/local.
 * Pass in DESTDIR if you want to install it somewhere else.
-* History file ncsh_history, ncshrc, and z database files try to use XDG_CONFIG_HOME if available, or else use environment variable HOME. Stored at {home}/.config/ncsh
+* History file ncsh_history, ncshrc, and z database files are stored at $XDG_CONFIG_HOME/ncsh if XDG_CONFIG_HOME is set, or else at $HOME/.config/ncsh.
 
 ## Using ncsh from bash (ncsh-bash)
 

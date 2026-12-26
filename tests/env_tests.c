@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 
 #include "etest.h"
 #include "../src/env.h"
@@ -62,6 +63,24 @@ void env_add_or_get_user_test()
     ARENA_TEST_TEARDOWN;
 }
 
+// HOME is used for ~ expansion, XDG_CONFIG_HOME (used for the config location) doesn't change it
+void env_home_get_with_xdg_config_home_test()
+{
+    ARENA_TEST_SETUP;
+
+    char home_var[] = "HOME=/home/env_test";
+    char xdg_var[] = "XDG_CONFIG_HOME=/home/env_test/.config";
+    char* envp[] = {home_var, xdg_var, NULL};
+    Shell s = {0};
+    env_new(&s, envp, &arena);
+
+    Str* home = env_home_get(s.env);
+    eassert(home && home->value);
+    eassert(!strcmp(home->value, "/home/env_test"));
+
+    ARENA_TEST_TEARDOWN;
+}
+
 void env_tests()
 {
     etest_start();
@@ -69,6 +88,7 @@ void env_tests()
     etest_run(env_add_or_get_home_test);
     etest_run(env_add_or_get_path_test);
     etest_run(env_add_or_get_user_test);
+    etest_run(env_home_get_with_xdg_config_home_test);
 
     etest_finish();
 }

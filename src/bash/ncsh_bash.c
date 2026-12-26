@@ -95,16 +95,6 @@ static bool nb_init(char** envp)
 
     env_new(&shell, envp, &shell.arena);
 
-    // conf_location_init creates ~/.config/ncsh but not ~/.config
-    Str* home = env_home_get(shell.env);
-    if (home && home->value) {
-        char dot_config[PATH_MAX];
-        int n = snprintf(dot_config, sizeof(dot_config), "%s/" DOT_CONFIG, home->value);
-        if (n > 0 && (size_t)n < sizeof(dot_config)) {
-            mkdir(dot_config, 0755);
-        }
-    }
-
     if (conf_location_init(&shell) != E_SUCCESS || conf_history_file_set(&shell) != E_SUCCESS) {
         tty_fputs("ncsh-bash: could not determine config location, is HOME set?", stderr);
         return false;

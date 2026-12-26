@@ -42,6 +42,38 @@ void expand_home_test()
     ARENA_TEST_TEARDOWN;
 }
 
+// ~ is HOME, not XDG_CONFIG_HOME (which ncsh uses for its config location)
+void expand_home_with_xdg_config_home_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+
+    char home_var[] = "HOME=/home/expand_test";
+    char xdg_var[] = "XDG_CONFIG_HOME=/home/expand_test/.config";
+    char* envp[] = {home_var, xdg_var, NULL};
+    Shell shell = {0};
+    shell_init(&shell, &a, envp);
+
+    auto line = Str_Lit("ls ~/snap");
+
+    Lexemes lexemes = {0};
+    lex(line, &lexemes, &s);
+    auto rv = parse(&lexemes, &s);
+    Vm_Data vm;
+    vm_setup(&vm, rv, &s);
+    vm.sh = &shell;
+    vm.cmds = vm.next_cmds;
+
+    expand(&vm, &s);
+
+    auto cmds = rv.output.stmts->head->commands;
+    eassert(!strcmp(cmds->strs[1].value, "/home/expand_test/snap"));
+    eassert(cmds->ops[1] == OP_CONST);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+    ARENA_TEST_TEARDOWN;
+}
+
 void expand_home_suffix_test()
 {
     ARENA_TEST_SETUP;
@@ -308,6 +340,7 @@ void expansion_tests()
 
     etest_run(expand_home_test);
     etest_run(expand_home_suffix_test);
+    etest_run(expand_home_with_xdg_config_home_test);
     etest_run(expand_glob_star_test);
     etest_run(expand_glob_question_test);
     etest_run(expand_glob_multiple_test);

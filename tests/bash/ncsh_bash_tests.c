@@ -573,6 +573,7 @@ static void setup(void)
     snprintf(history_file, sizeof(history_file), "%s/history", test_dir);
 
     setenv("HOME", test_dir, 1);
+    unsetenv("XDG_CONFIG_HOME"); // the config location prefers XDG_CONFIG_HOME over HOME
     start_path = strdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin");
     snprintf(path, sizeof(path), "%s/bin", test_dir);
     setenv("PATH", path, 1);
