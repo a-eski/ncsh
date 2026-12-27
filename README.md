@@ -154,6 +154,23 @@ git submodule add https://github.com/a-eski/ttyio.git src/ttyio
 make CC=clang-19
 ```
 
+## Running scripts and commands (noninteractive mode)
+
+``` sh
+ncsh -c 'echo hello; ls | wc -l'   # run commands
+ncsh script.sh                     # run a script file
+ncsh < script.sh                   # run a script from stdin
+./script.sh                        # scripts starting with #!/usr/local/bin/ncsh (or wherever ncsh is installed)
+```
+
+* The exit status is the status of the last command, or the value passed to `exit`.
+* A syntax error stops the script with status 2. Commands that can't be found exit with 127.
+* Noninteractive mode doesn't load the rc file, history, or the z database, and has no job control, like other shells running a script.
+
+Known limitations (being worked on): `if` and `for` bodies can only have one command (`while` bodies can have several),
+math uses `$(1 + 1)` instead of `$((1 + 1))`, scripts read from stdin are read completely before running,
+and positional parameters (`$1`, `$@`) aren't supported yet.
+
 ## Installation
 
 ``` sh
@@ -215,7 +232,7 @@ Please see COMPILE.md.
 
 ### Short-term
 
-* Fix noninteractive mode after v0.0.4
+* Multiple commands in if and for bodies, positional parameters for scripts
 * Alias expansion (aliases with spaces not expanded correctly)
 * Variable expansion (want to make it a bit different than how bash works)
 * Have .ncshrc utilize builtins instead of DSL

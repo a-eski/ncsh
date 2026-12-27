@@ -9,4 +9,3 @@
 
 int vm_execute(Statements* restrict stmts, Shell* restrict shell, Arena* restrict scratch);
 
-int vm_execute_noninteractive(Statements* restrict stmts, Shell* restrict shell);

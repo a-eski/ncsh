@@ -83,6 +83,10 @@ typedef struct {
 typedef struct Shell {
     __pid_t pgid;
 
+    bool interactive;   // job control, history, z, and the rc file only in interactive mode
+    int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
+    bool exit_requested; // set by the exit builtin, the shell exits with status
+
     Arena arena;
     Arena scratch;
 

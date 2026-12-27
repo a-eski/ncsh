@@ -184,12 +184,14 @@ enum Token tok_get(Str s)
     }
 }
 
-void lexemes_init(Lexemes* restrict lexemes, Arena* restrict scratch)
+void lexemes_init(Lexemes* restrict lexemes, size_t capacity, Arena* restrict scratch)
 {
     assert(lexemes);
 
-    lexemes->ops = arena_malloc(scratch, LEXER_TOKENS_LIMIT, uint8_t);
-    lexemes->strs = arena_malloc(scratch, LEXER_TOKENS_LIMIT, Str);
+    lexemes->ops = arena_malloc(scratch, capacity, uint8_t);
+    lexemes->strs = arena_malloc(scratch, capacity, Str);
+    lexemes->count = 0;
+    lexemes->too_long = false;
 }
 
 void lexeme_add(Lexemes* restrict lexemes, size_t* n, char c, enum Token tok, Arena* restrict scratch) {
@@ -226,14 +228,14 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
         return;
     }
     assert(lexemes);
-    lexemes_init(lexemes, scratch);
     assert(line.value); assert(scratch);
-    if (!line.value || !*line.value || !line.length) {
-        lexemes->count = 0;
+    if (!line.value || !*line.value || line.length < 2) {
+        lexemes_init(lexemes, LEXER_TOKENS_LIMIT, scratch);
         return;
     }
-    if (line.length < 2 || line.length > NCSH_MAX_INPUT) {
-        lexemes->count = 0;
+    if (line.length > LEX_MAX_INPUT) {
+        lexemes_init(lexemes, LEXER_TOKENS_LIMIT, scratch);
+        lexemes->too_long = true;
         return;
     }
 
@@ -241,22 +243,33 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
 
     debug_lexer_input(line);
 
-    lex_buf = arena_malloc(scratch, NCSH_MAX_INPUT, char);
+    // every character adds at most one lexeme (an operator can also flush the word before it, but that word's
+    // characters didn't add lexemes of their own), plus the last word.
+    size_t capacity = line.length + 4 > LEXER_TOKENS_LIMIT ? line.length + 4 : LEXER_TOKENS_LIMIT;
+    lexemes_init(lexemes, capacity, scratch);
+
+    lex_buf = arena_malloc(scratch, line.length + 1, char);
     lex_buf_pos = 0;
     lex_state = 0;
-    size_t n = lexemes->count;
+    size_t n = 0;
     cur_tok = T_NONE;
+    char quote = 0; // the quote character while inside quotes, a # there isn't a comment
 
     for (size_t pos = 0; pos < line.length; ++pos) {
-        // n, not lexemes->count: count is only set after the loop, checking it never stopped the lexer and lines with
-        // more than LEXER_TOKENS_LIMIT tokens wrote past the end of ops and strs (found by fuzz_vm_math).
-        // 2 to spare: lexeme_add can add 2 lexemes at once.
-        if (n >= LEXER_TOKENS_LIMIT - 2) { // can't lex all of the tokens
+        // 2 to spare: lexeme_add can add 2 lexemes at once. Shouldn't happen given capacity, but never write past the end
+        // (more tokens than the arrays hold was found by fuzz_vm_math).
+        if (n >= capacity - 2) {
             lexemes->count = 0;
+            lexemes->too_long = true;
             return;
         }
-        else if (pos >= NCSH_MAX_INPUT - 1 || lex_buf_pos >= NCSH_MAX_INPUT - 1) {
-            break;
+
+        // a comment runs to the end of the line, nothing in it is a token
+        if (lex_state & IN_COMMENT) {
+            if (line.value[pos] == '\n') {
+                lex_state &= ~IN_COMMENT;
+            }
+            continue;
         }
 
         switch (line.value[pos]) {
@@ -283,10 +296,18 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             goto lex_default;
         }
         case DOUBLE_QUOTE: {
+            if (!quote)
+                quote = DOUBLE_QUOTE;
+            else if (quote == DOUBLE_QUOTE)
+                quote = 0;
             lexeme_add(lexemes, &n, line.value[pos], T_D_QUOTE, scratch);
             continue;
         }
         case SINGLE_QUOTE: {
+            if (!quote)
+                quote = SINGLE_QUOTE;
+            else if (quote == SINGLE_QUOTE)
+                quote = 0;
             lexeme_add(lexemes, &n, line.value[pos], T_QUOTE, scratch);
             continue;
         }
@@ -365,9 +386,11 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             continue;
         }
         case COMMENT: {
-            if (!(lex_state & IN_COMMENT))
-                lex_state |= IN_COMMENT;
-
+            // only a # at the start of a word, outside of quotes, starts a comment (echo a#b prints a#b)
+            if (quote || lex_buf_pos > 0) {
+                goto lex_default;
+            }
+            lex_state |= IN_COMMENT;
             continue;
         }
         // whitespace/delimiter case // NOTE: should \t, \a, or EOF be included?
@@ -375,17 +398,6 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
         case '\r':
         case '\n':
         case '\0': {
-            if (lex_state & IN_COMMENT) {
-                if (line.value[pos] != '\n') {
-                    continue;
-                }
-                else {
-                    lex_buf[0] = '\0';
-                    lex_buf_pos = 0;
-                    continue;
-                }
-            }
-
             if (lex_buf_pos == 0) {
                 continue;
             }
@@ -415,24 +427,5 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
     }
 
     lexemes->count = n;
-    debug_lexemes(lexemes);
-}
-
-/* lex_noninteractive
- * lex the command line input into commands, command lengths, and op codes then stored in Tokens.
- * Used for noninteractive mode.
- */
-void lex_noninteractive(char** restrict inputs, size_t inputs_count, Lexemes* lexemes, Arena* restrict scratch)
-{
-    assert(inputs && inputs_count && scratch);
-
-    if (!inputs || inputs_count == 0) {
-        return;
-    }
-
-    for (size_t i = 0; i < inputs_count; ++i) {
-        lex(Str_Get(inputs[i]), lexemes, scratch);
-    }
-
     debug_lexemes(lexemes);
 }

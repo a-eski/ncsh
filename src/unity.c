@@ -37,6 +37,7 @@
 #include "interpreter/interpreter.c"
 #include "interpreter/lex.c"
 #include "interpreter/parse.c"
+#include "interpreter/script.c"
 
 #include "io/bestline.c"
 #include "io/ac.c"

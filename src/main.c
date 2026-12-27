@@ -6,14 +6,18 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <setjmp.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
 #include "interpreter/interpreter.h"
+#include "interpreter/script.h"
 #include "io/ac.h"
 #include "io/prompt.h"
 #include "io/bestline.h"
@@ -50,31 +54,6 @@ static char* arena_init(Shell* restrict shell)
 {
     constexpr int arena_capacity = 1 << 24;
     constexpr int scratch_capacity = 1 << 20;
-    constexpr int total_capacity = arena_capacity + scratch_capacity;
-
-    char* memory = malloc(total_capacity);
-    if (!memory) {
-        return NULL;
-    }
-
-    shell->arena = (Arena){.start = memory, .end = memory + (arena_capacity)};
-    char* scratch_memory_start = memory + (arena_capacity + 1);
-    shell->scratch =
-        (Arena){.start = scratch_memory_start, .end = scratch_memory_start + (scratch_capacity)};
-
-    return memory;
-}
-
-/* arena_noninteractive_init
- * Initialize arenas used for the lifteim of the shell.
- * A permanent arena and a scratch arena are allocated.
- * Returns: pointer to start of the memory block allocated.
- */
-[[nodiscard]]
-static char* arena_noninteractive_init(Shell* restrict shell)
-{
-    constexpr int arena_capacity = 1 << 20;
-    constexpr int scratch_capacity = 1 << 16;
     constexpr int total_capacity = arena_capacity + scratch_capacity;
 
     char* memory = malloc(total_capacity);
@@ -238,6 +217,7 @@ static char* init(Shell* restrict shell, char** restrict envp)
         return NULL;
     }
 
+    shell->interactive = true;
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
 
@@ -322,52 +302,217 @@ static void startup_time()
 #endif
 }
 
-/* noninteractive
- * Main noninteractive loop of the shell.
- * Runs when calling shell via command-line like /bin/ncsh ls or via scripts.
- * Much simpler than interactive loop, parses input from command-line and sends it to the VM.
- * Returns: exit status, see defines.h (EXIT_...)
+/* noninteractive_usage
+ * Usage for the command-line options.
+ */
+static void noninteractive_usage(FILE* restrict out)
+{
+    fputs("usage: ncsh                      start an interactive shell (when stdin is a terminal)\n"
+          "       ncsh -c COMMANDS [NAME]   run COMMANDS\n"
+          "       ncsh FILE [ARGS...]       run the script FILE\n"
+          "       ncsh < FILE               run the script read from stdin\n"
+          "       ncsh --version | --help\n",
+          out);
+}
+
+/* noninteractive_read_all
+ * Read everything from fd into a malloc'd buffer.
+ * Returns: the buffer (caller frees) or NULL on failure, with errno set.
  */
 [[nodiscard]]
-static int noninteractive(int argc, char** restrict argv, char** restrict envp)
+static char* noninteractive_read_all(int fd, size_t* restrict len)
 {
-    assert(argc > 1); // 1 because first arg is ncsh
-    assert(argv);
-    assert(strstr(argv[0], "ncsh"));
+    size_t capacity = 4096;
+    size_t n = 0;
+    char* buf = malloc(capacity);
+    if (!buf) {
+        return NULL;
+    }
 
-    // noninteractive does not support no args
-    if (argc <= 1) {
+    while (true) {
+        if (n == capacity) {
+            capacity *= 2;
+            char* bigger = realloc(buf, capacity);
+            if (!bigger) {
+                free(buf);
+                return NULL;
+            }
+            buf = bigger;
+        }
+        ssize_t bytes = read(fd, buf + n, capacity - n);
+        if (bytes == 0) {
+            break;
+        }
+        if (bytes < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int read_errno = errno;
+            free(buf);
+            errno = read_errno;
+            return NULL;
+        }
+        n += (size_t)bytes;
+    }
+
+    *len = n;
+    return buf;
+}
+
+/* noninteractive_run
+ * Run a script command by command, like the interactive loop but reading from source.
+ * A syntax error stops the script, like other shells.
+ * Returns: exit status, the status of the last command or of exit.
+ */
+[[nodiscard]]
+static int noninteractive_run(Str source, const char* restrict name, Shell* restrict shell)
+{
+    Script script = script_init(source);
+
+    // builtins longjmp here on unrecoverable write failures
+    if (setjmp(env_jmp_buf)) {
         return EXIT_FAILURE;
     }
+
+    while (true) {
+        Arena scratch = shell->scratch; // reset for each command
+        Str cmd;
+        if (!script_next(&script, &cmd, &scratch)) {
+            break;
+        }
+
+        if (script.unterminated) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", name, script.cmd_line);
+            return 2;
+        }
+
+        shell->input.buffer = cmd.value;
+        shell->input.pos = cmd.length;
+        int rv = interpreter_run(shell, scratch);
+        shell->input.buffer = NULL;
+        shell->input.pos = 0;
+
+        if (rv == EXIT_SUCCESS_END) {
+            break;
+        }
+        if (rv == EXIT_SYNTAX_ERROR) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", name, script.cmd_line);
+            return 2;
+        }
+        if (rv == EXIT_FAILURE) {
+            return EXIT_FAILURE;
+        }
+    }
+
+    return shell->status;
+}
+
+/* noninteractive
+ * Runs when ncsh is started with arguments or when stdin is not a terminal:
+ *   ncsh -c 'commands', ncsh script.sh, scripts with #!/bin/ncsh, or ncsh < script.sh.
+ * No job control, history, z, or rc file, like other shells running a script.
+ * Returns: exit status (0-255)
+ */
+[[nodiscard]]
+static int noninteractive_start(int argc, char** restrict argv, char** restrict envp)
+{
+    assert(argv);
 
     debug("ncsh running in noninteractive mode.");
     debug_argsv(argc, argv);
 
-    tty_init_caps();
+    // options
+    const char* command = NULL;
+    const char* file = NULL;
+    int i = 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        if (!strcmp(argv[i], "--")) {
+            ++i;
+            break;
+        }
+        else if (!strcmp(argv[i], "-c")) {
+            if (i + 1 >= argc) {
+                fputs("ncsh: -c: option requires an argument\n", stderr);
+                noninteractive_usage(stderr);
+                return 2;
+            }
+            command = argv[i + 1];
+            i += 2;
+            break; // the rest are NAME and arguments
+        }
+        else if (!strcmp(argv[i], "--version")) {
+            puts(NCSH " version: " NCSH_VERSION);
+            return EXIT_SUCCESS;
+        }
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            noninteractive_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        else {
+            fprintf(stderr, "ncsh: %s: invalid option\n", argv[i]);
+            noninteractive_usage(stderr);
+            return 2;
+        }
+    }
+    if (!command && i < argc && strcmp(argv[i], "-")) {
+        file = argv[i];
+    }
+
+    // the script
+    const char* name = command ? "-c" : file ? file : "stdin";
+    char* buffer = NULL;
+    Str source;
+    if (command) {
+        source = (Str){.value = (char*)command, .length = strlen(command)};
+    }
+    else {
+        int fd = STDIN_FILENO;
+        if (file) {
+            fd = open(file, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                int open_errno = errno;
+                tty_fprintln(stderr, "ncsh: %s: %s", file, strerror(open_errno));
+                return open_errno == ENOENT ? 127 : 126;
+            }
+        }
+        size_t len = 0;
+        buffer = noninteractive_read_all(fd, &len);
+        int read_errno = errno;
+        if (file) {
+            close(fd);
+        }
+        if (!buffer) {
+            tty_fprintln(stderr, "ncsh: %s: %s", name, strerror(read_errno));
+            return 126;
+        }
+        source = (Str){.value = buffer, .length = len};
+    }
 
     Shell shell = {0};
-    char* memory = arena_noninteractive_init(&shell);
+    char* memory = arena_init(&shell);
     if (!memory) {
-        tty_color_set(TTYIO_RED_ERROR);
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
-        tty_color_reset();
-        tty_deinit_caps();
+        free(buffer);
         return EXIT_FAILURE;
     }
 
+    shell.interactive = false;
     env_new(&shell, envp, &shell.arena);
+    vars_new(&shell);
 
-    int rv = EXIT_SUCCESS;
-    if (conf_init(&shell) != E_SUCCESS) {
-        rv = EXIT_FAILURE;
-        goto exit;
-    }
+    int rv = noninteractive_run(source, name, &shell);
 
-    rv = interpreter_run_noninteractive(argv + 1, (size_t)argc - 1, &shell);
-
-exit:
-    tty_deinit_caps();
     free(memory);
+    free(buffer);
+    return rv;
+}
+
+[[nodiscard]]
+static int noninteractive(int argc, char** restrict argv, char** restrict envp)
+{
+    tty_init_caps(); // tty_fprintln and the other output functions use the terminal capabilities
+    int rv = noninteractive_start(argc, argv, envp);
+    tty_deinit_caps();
     return rv;
 }
 
@@ -423,7 +568,8 @@ int main(int argc, char** argv, char** envp)
             rv = EXIT_FAILURE;
             break;
         }
-        else if (command_result == EXIT_SUCCESS_END) {
+        else if (command_result == EXIT_SUCCESS_END) { // exit builtin: exit with its status
+            rv = shell.status;
             break;
         }
 

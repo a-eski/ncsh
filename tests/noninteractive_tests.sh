@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# End to end tests for noninteractive mode: ncsh -c, script files, scripts on stdin.
+# Checks stdout and the exit status of the real ncsh binary.
+# Usage: tests/noninteractive_tests.sh [path to ncsh], defaults to ./bin/ncsh
+
+NCSH=$(realpath "${1:-./bin/ncsh}")
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+cd "$TMP" || exit 1
+
+passed=0
+failed=0
+
+# check NAME EXPECTED_STDOUT EXPECTED_STATUS COMMAND...
+check() {
+    local name=$1 expected_out=$2 expected_status=$3
+    shift 3
+    local out status
+    out=$("$@" 2>"$TMP/stderr")
+    status=$?
+    if [[ "$out" == "$expected_out" && $status -eq $expected_status ]]; then
+        passed=$((passed + 1))
+    else
+        failed=$((failed + 1))
+        echo "FAILED: $name"
+        echo "  expected status $expected_status, got $status"
+        echo "  expected stdout: $(printf '%q' "$expected_out")"
+        echo "  got stdout:      $(printf '%q' "$out")"
+        echo "  stderr: $(head -c 2000 "$TMP/stderr")"
+    fi
+}
+
+# check_stderr NAME PATTERN COMMAND...: stderr contains PATTERN
+check_stderr() {
+    local name=$1 pattern=$2
+    shift 2
+    "$@" >/dev/null 2>"$TMP/stderr"
+    if grep -q -- "$pattern" "$TMP/stderr"; then
+        passed=$((passed + 1))
+    else
+        failed=$((failed + 1))
+        echo "FAILED: $name"
+        echo "  expected stderr to contain: $pattern"
+        echo "  stderr: $(head -c 2000 "$TMP/stderr")"
+    fi
+}
+
+# -c and exit statuses
+check "-c echo" "hi" 0 "$NCSH" -c 'echo hi'
+check "-c false" "" 1 "$NCSH" -c 'false'
+check "-c true" "" 0 "$NCSH" -c 'true'
+check "exit status 2 of a command" "" 2 "$NCSH" -c "sh -c 'exit 2'"
+check "exit status 3 of a command" "" 3 "$NCSH" -c "sh -c 'exit 3'"
+check "exit N" "" 3 "$NCSH" -c 'exit 3; echo not printed'
+check "exit uses last status" "" 1 "$NCSH" -c 'false; exit'
+check "exit uses last status from earlier line" "" 1 "$NCSH" -c 'false
+exit'
+check "exit 256 wraps" "" 0 "$NCSH" -c 'exit 256'
+check "exit non-numeric" "" 2 "$NCSH" -c 'exit foo'
+check_stderr "exit non-numeric message" "numeric argument required" "$NCSH" -c 'exit foo'
+check "command not found" "" 127 "$NCSH" -c 'nosuchcommand_ncsh_test'
+printf 'kill -TERM $$\n' > killself.sh
+check "killed by a signal" "" 143 "$NCSH" -c "sh $TMP/killself.sh"
+
+# separators and conditionals
+check "semicolons" $'one\ntwo\nthree' 0 "$NCSH" -c 'echo one; echo two; echo three'
+check "trailing semicolon" "a" 0 "$NCSH" -c 'echo a;'
+check "and" "and" 0 "$NCSH" -c 'true && echo and'
+check "or" "or" 0 "$NCSH" -c 'false || echo or'
+check "and short circuit then next command" "after" 0 "$NCSH" -c 'false && echo no; echo after'
+check "status of last command" "" 1 "$NCSH" -c 'true; false'
+check "pipe" $'a\nb' 0 "$NCSH" -c 'printf "b\na\n" | sort'
+check "builtin and external output order" $'1\n2\n3' 0 "$NCSH" -c 'echo 1; printf "2\n"; echo 3'
+check "if" "yes" 0 "$NCSH" -c 'if [ 1 -eq 1 ]; then echo yes; else echo no; fi'
+check "if else" "no" 0 "$NCSH" -c 'if [ 1 -eq 2 ]; then echo yes; else echo no; fi'
+check "if then more commands" $'yes\nafter' 0 "$NCSH" -c 'if [ 1 -eq 1 ]; then echo yes; fi; echo after'
+check "for each" $'a\nb' 0 "$NCSH" -c 'for f in a b; do echo $f; done'
+check "for status is last body command" "" 1 "$NCSH" -c 'for f in a; do false; done'
+check "if without a branch taken" "" 0 "$NCSH" -c 'if [ 1 -eq 2 ]; then echo no; fi'
+check "if status is the branch" "" 1 "$NCSH" -c 'if [ 1 -eq 1 ]; then false; fi'
+check "while status" "" 0 "$NCSH" -c 'while [ 1 -eq 2 ]; do echo no; done'
+check "for c style" $'1\n2\n3\nend' 0 "$NCSH" -c 'for ((i = 1; i <= 3; i++)); do echo $i; done; echo end'
+check "while multiple commands" $'in\nin\nafter' 0 "$NCSH" -c 'X=0; while [ $X -lt 2 ]; do echo in; X=$($X + 1); done; echo after'
+check "variables" "5" 0 "$NCSH" -c 'X=5; echo $X'
+check "comments" "a#b" 0 "$NCSH" -c 'echo a#b # a comment | not a pipe'
+check "redirection" "hi" 0 "$NCSH" -c "echo hi > $TMP/out.txt; cat $TMP/out.txt"
+check "redirection failure continues" "b" 0 "$NCSH" -c 'cat < /nonexistent/file; echo b'
+check "background job is quiet" "" 0 "$NCSH" -c 'sleep 0.1 &'
+check "math assignment failure doesn't crash" "after" 0 "$NCSH" -c 'X=$((1 + 1)); echo after'
+check_stderr "z is interactive only" "only available in interactive mode" "$NCSH" -c 'z somewhere'
+check "z status" "" 1 "$NCSH" -c 'z somewhere'
+
+# syntax errors: nothing on the line runs, status 2
+check "syntax error runs nothing" "" 2 "$NCSH" -c 'echo not printed; if [ 1 -eq 1 ]; fi'
+check "unterminated if" "" 2 "$NCSH" -c 'if [ 1 -eq 1 ]; then echo a'
+check_stderr "unterminated message" "unexpected end of file" "$NCSH" -c 'if [ 1 -eq 1 ]; then echo a'
+check "syntax error stops the script" "first" 2 "$NCSH" -c 'echo first
+if [ 1 -eq 1 ]; fi
+echo not printed'
+
+# scripts
+cat > script.sh <<'EOF'
+#!/usr/bin/env ncsh
+# a comment
+echo "start # not a comment"
+if [ 1 -eq 2 ]; then
+    echo wrong
+else
+    echo else-branch   # trailing comment
+fi
+
+for i in 1 2 3
+do
+    echo item $i
+done
+X=5
+echo x is $X
+echo one \
+  two
+printf 'p\n' |
+  wc -l
+exit 4
+echo unreachable
+EOF
+script_out=$'start # not a comment\nelse-branch\nitem 1\nitem 2\nitem 3\nx is 5\none two\n1'
+check "script file" "$script_out" 4 "$NCSH" script.sh
+check "script on stdin" "$script_out" 4 bash -c "\"$NCSH\" < script.sh"
+check "script piped" "$script_out" 4 bash -c "cat script.sh | \"$NCSH\""
+check "script from -" "$script_out" 4 bash -c "\"$NCSH\" - < script.sh"
+check "crlf script" $'a\nb' 0 bash -c "printf 'echo a\r\necho b\r\n' | \"$NCSH\""
+
+printf '#!%s\necho from shebang\nexit 7\n' "$NCSH" > shebang.sh
+chmod +x shebang.sh
+check "shebang" "from shebang" 7 ./shebang.sh
+
+# more tokens than the lexer's old fixed limit of 128
+{
+    printf 'for i in 1; do echo'
+    for n in $(seq 1 300); do printf ' w%s' "$n"; done
+    printf '; done\n'
+} > long.sh
+check "long construct" "$(for n in $(seq 1 300); do printf 'w%s ' "$n"; done | sed 's/ $//')" 0 "$NCSH" long.sh
+
+# many commands
+seq 1 500 | sed 's/^/echo /' > many.sh
+check "many commands" "$(seq 1 500)" 0 "$NCSH" many.sh
+
+check "empty script" "" 0 bash -c ": | \"$NCSH\""
+check "comment only script" "" 0 "$NCSH" -c '# nothing'
+
+# command line
+check "missing script" "" 127 "$NCSH" /nonexistent/script.sh
+check_stderr "missing script message" "No such file or directory" "$NCSH" /nonexistent/script.sh
+check "directory as script" "" 126 "$NCSH" "$TMP"
+check "-c without argument" "" 2 "$NCSH" -c
+check "invalid option" "" 2 "$NCSH" -x
+check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
+check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
+
+echo "noninteractive tests: $passed passed, $failed failed"
+[[ $failed -eq 0 ]]

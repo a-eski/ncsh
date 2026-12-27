@@ -95,17 +95,17 @@ make clean
 
 set +e
 rm _z_database.bin ncsh_history_test
-# set -e
-#
-# echo "COMPILING NONINTERACTIVE ACCEPTANCE TESTS"
-# make debug DEFINES="-DNCSH_HISTORY_TEST -DZ_TEST -DNCSH_PROMPT_DIRECTORY=1 -DNCSH_PROMPT_SHOW_USER=0 -DNCSH_START_TIME -DNDEBUG"
-# chmod +x ./acceptance_tests/noninteractive_acceptance_test_runner.rb
-# echo "STARING NONINTERACTIVE ACCEPTANCE TESTS"
-# ./acceptance_tests/noninteractive_acceptance_test_runner.rb
-# make clean
-#
-# set +e
-# rm _z_database.bin ncsh_history_test
+set -e
+
+echo "COMPILING NONINTERACTIVE ACCEPTANCE TESTS"
+make debug DEFINES="-DNCSH_HISTORY_TEST -DZ_TEST -DNCSH_PROMPT_DIRECTORY=1 -DNCSH_PROMPT_SHOW_USER=0 -DNCSH_START_TIME -DNDEBUG"
+chmod +x ./acceptance_tests/noninteractive_acceptance_test_runner.rb
+echo "STARTING NONINTERACTIVE ACCEPTANCE TESTS"
+./acceptance_tests/noninteractive_acceptance_test_runner.rb
+make clean
+
+set +e
+rm -f _z_database.bin ncsh_history_test
 
 set -e
 echo "STARTING NCSH-BASH ACCEPTANCE TESTS"

@@ -159,16 +159,14 @@ static Parser_Output internal_to_output(Parser_Internal* internal)
 
 static bool consume(Lexemes* restrict lexemes, size_t* restrict n, enum Token expected)
 {
-    assert(*n < lexemes->count);
+    // past the end is a syntax error in the input (like a for loop without its body), not a parser bug
     if (*n < lexemes->count && lexemes->ops[*n] == expected) {
         debugf("consuming %s\n", lexemes->strs[*n].value);
         ++*n;
         return true;
     }
-    else {
-        debugf("ncsh parser: consumption failed. expected %d, actual %d\n", expected, lexemes->ops[*n]);
-        return false;
-    }
+    debugf("ncsh parser: consumption failed. expected %d\n", expected);
+    return false;
 }
 
 [[nodiscard("Whole point of peeking is to check the next op!")]]

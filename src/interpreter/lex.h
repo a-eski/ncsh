@@ -7,7 +7,17 @@
 #include "../arena.h"
 #include "../eskilib/str.h"
 
+/* LEXER_TOKENS_LIMIT
+ * Minimum capacity of the lexeme arrays. The arrays are sized from the input, so longer input (multi-line scripts)
+ * can have more tokens.
+ */
 #define LEXER_TOKENS_LIMIT 128
+
+/* LEX_MAX_INPUT
+ * Maximum length of input lex accepts at once (a command line, or a multi-line construct in a script).
+ * Longer input sets Lexemes.too_long and produces no lexemes.
+ */
+#define LEX_MAX_INPUT (1 << 14)
 
 enum Token {
     T_NONE,
@@ -61,6 +71,7 @@ typedef struct {
     size_t count;
     uint8_t* ops;
     Str* strs;
+    bool too_long; // the input was longer than LEX_MAX_INPUT, count is 0
 } Lexemes;
 
 /* lex
@@ -69,9 +80,3 @@ typedef struct {
  */
 void lex(Str line, Lexemes* lexemes, Arena* restrict scratch);
 
-/* lex_noninteractive
- * Turns the inputted line into values, lengths, and bytecodes that can be parsed.
- * Used for noninteractive mode.
- * Populates lexemes with the output.
- */
-void lex_noninteractive(char** restrict inputs, size_t inputs_count, Lexemes* lexemes, Arena* restrict scratch);

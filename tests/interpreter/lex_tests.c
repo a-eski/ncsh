@@ -18,14 +18,15 @@ void lex_print(Lexemes* lexemes)
 }
 
 
-// found by fuzz_vm_math: more than LEXER_TOKENS_LIMIT tokens wrote past the end of the lexeme arrays
-void lex_too_many_tokens_test()
+// found by fuzz_vm_math: more than LEXER_TOKENS_LIMIT tokens wrote past the end of the lexeme arrays.
+// the arrays are now sized from the input, so long lines (and multi-line constructs in scripts) lex completely.
+void lex_many_tokens_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
     char line[NCSH_MAX_INPUT];
     size_t len = 0;
-    for (size_t i = 0; i < LEXER_TOKENS_LIMIT * 2 && len + 3 < sizeof(line); ++i) {
+    for (size_t i = 0; i < LEXER_TOKENS_LIMIT * 2; ++i) {
         line[len++] = 'a';
         line[len++] = ' ';
     }
@@ -33,21 +34,105 @@ void lex_too_many_tokens_test()
 
     Lexemes lexemes = {0};
     lex(Str(line, len + 1), &lexemes, &scratch_arena);
-    eassert(lexemes.count == 0); // the line is rejected
-
-    // just under the limit still works
-    len = 0;
-    for (size_t i = 0; i < LEXER_TOKENS_LIMIT / 2; ++i) {
-        line[len++] = 'a';
-        line[len++] = ' ';
-    }
-    line[len] = '\0';
-    lexemes = (Lexemes){0};
-    lex(Str(line, len + 1), &lexemes, &scratch_arena);
-    eassert(lexemes.count == LEXER_TOKENS_LIMIT / 2);
+    eassert(!lexemes.too_long);
+    eassert(lexemes.count == LEXER_TOKENS_LIMIT * 2);
     for (size_t i = 0; i < lexemes.count; ++i) {
         eassert(lexemes.strs[i].length == 2);
     }
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// operators only: each character is its own lexeme, the most lexemes per character
+void lex_many_operators_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    char line[NCSH_MAX_INPUT];
+    size_t len = 0;
+    for (size_t i = 0; i < 1000; ++i) {
+        line[len++] = ';';
+    }
+    line[len] = '\0';
+
+    Lexemes lexemes = {0};
+    lex(Str(line, len + 1), &lexemes, &scratch_arena);
+    eassert(!lexemes.too_long);
+    eassert(lexemes.count == 1000);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void lex_too_long_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    size_t len = LEX_MAX_INPUT + 10;
+    char* line = arena_malloc(&scratch_arena, len + 1, char);
+    memset(line, 'a', len);
+    line[len] = '\0';
+
+    Lexemes lexemes = {0};
+    lex(Str(line, len + 1), &lexemes, &scratch_arena);
+    eassert(lexemes.too_long);
+    eassert(lexemes.count == 0);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// a comment runs to the end of the line: operators in it aren't tokens (echo a # x | y used to make a pipe)
+void lex_comment_operators_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("echo a # x | y; z"), &lexemes, &scratch_arena);
+    eassert(lexemes.count == 2);
+    eassert(!strcmp(lexemes.strs[0].value, "echo"));
+    eassert(!strcmp(lexemes.strs[1].value, "a"));
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// # only starts a comment at the start of a word
+void lex_comment_mid_word_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("echo a#b"), &lexemes, &scratch_arena);
+    eassert(lexemes.count == 2);
+    eassert(!strcmp(lexemes.strs[1].value, "a#b"));
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// # inside quotes isn't a comment
+void lex_comment_in_quotes_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("echo \"a # b\" 'c # d'"), &lexemes, &scratch_arena);
+    // echo " a # b " ' c # d '
+    eassert(lexemes.count == 11);
+    eassert(lexemes.ops[1] == T_D_QUOTE);
+    eassert(!strcmp(lexemes.strs[3].value, "#"));
+    eassert(lexemes.ops[10] == T_QUOTE);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// a comment ends at a newline
+void lex_comment_ends_at_newline_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("echo a # comment\necho b"), &lexemes, &scratch_arena);
+    eassert(lexemes.count == 4);
+    eassert(!strcmp(lexemes.strs[2].value, "echo"));
+    eassert(!strcmp(lexemes.strs[3].value, "b"));
 
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
@@ -1646,7 +1731,13 @@ void lexer_tests()
     // etest_init(true);
     etest_start();
 
-    etest_run(lex_too_many_tokens_test);
+    etest_run(lex_many_tokens_test);
+    etest_run(lex_many_operators_test);
+    etest_run(lex_too_long_test);
+    etest_run(lex_comment_operators_test);
+    etest_run(lex_comment_mid_word_test);
+    etest_run(lex_comment_in_quotes_test);
+    etest_run(lex_comment_ends_at_newline_test);
     etest_run(lex_ls_test);
     etest_run(lex_ls_dash_l_test);
     etest_run(lex_double_dash_test);

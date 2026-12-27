@@ -997,10 +997,64 @@ static int builtins_unset(Str* restrict strs, Env* restrict env)
  * Checks current command against builtins, and if matches runs the builtin.
  */
 [[nodiscard]]
+/* builtins_exit_status
+ * The status exit uses: its argument, or the status of the last command.
+ * A non-numeric argument is an error, and like bash the shell still exits, with status 2.
+ */
+[[nodiscard]]
+static int builtins_exit_status(Vm_Data* restrict vm, Shell* restrict shell)
+{
+    Str* arg = vm->cmds->strs + 1;
+    if (vm->cmds->count < 2 || !arg->value || !*arg->value) {
+        // the first command of this line: the last command ran on an earlier line
+        if (vm->command_position == 0) {
+            return shell->status;
+        }
+        return vm->status < 0 ? EXIT_FAILURE : vm->status & 0xFF;
+    }
+
+    const char* c = arg->value;
+    bool negative = *c == '-';
+    if (*c == '-' || *c == '+') {
+        ++c;
+    }
+    long long n = 0;
+    size_t digits = 0;
+    for (; *c >= '0' && *c <= '9' && digits < 18; ++c, ++digits) {
+        n = n * 10 + (*c - '0');
+    }
+    if (!digits || *c) {
+        tty_fprintln(stderr, "ncsh: exit: %s: numeric argument required", arg->value);
+        return 2;
+    }
+    return (int)((negative ? -n : n) & 0xFF);
+}
+
+[[nodiscard]]
+static bool builtins_is_exit(Str cmd)
+{
+    return estrcmp(cmd, Str_Lit(NCSH_EXIT)) || estrcmp(cmd, Str_Lit(NCSH_QUIT)) || estrcmp(cmd, Str_Lit(NCSH_Q));
+}
+
+#define BUILTINS_INTERACTIVE_ONLY_MESSAGE "ncsh: %s: only available in interactive mode"
+
 bool builtins_check_and_run(Vm_Data* restrict vm, Shell* restrict shell, Arena* restrict scratch)
 {
     if (shell) {
+        if (builtins_is_exit(vm->cmds->strs[0]) && !(builtins_disabled_state & BF_EXIT)) {
+            vm->status = builtins_exit_status(vm, shell);
+            shell->status = vm->status;
+            shell->exit_requested = true;
+            vm->end = true; // don't run the rest of the line
+            return true;
+        }
+
         if (estrcmp(vm->cmds->strs[0], Str_Lit(Z))) {
+            if (!shell->interactive) { // the z database is only loaded in interactive mode
+                tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, vm->cmds->strs[0].value);
+                vm->status = EXIT_FAILURE;
+                return true;
+            }
             vm->status = builtins_z(&shell->z_db, vm->cmds->strs, &shell->arena, scratch);
             return true;
         }
@@ -1008,6 +1062,11 @@ bool builtins_check_and_run(Vm_Data* restrict vm, Shell* restrict shell, Arena* 
         if (estrcmp(vm->cmds->strs[0], Str_Lit(NCSH_HISTORY))) {
             if (builtins_disabled_state & BF_HISTORY) {
                 return false;
+            }
+            if (!shell->interactive) { // history is only loaded in interactive mode
+                tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, vm->cmds->strs[0].value);
+                vm->status = EXIT_FAILURE;
+                return true;
             }
             vm->status = builtins_history(vm->cmds->strs);
             return true;
