@@ -176,8 +176,8 @@ ncsh < script.sh                   # run a script from stdin
 * `set -e`, `-u`, `-x`, `-o pipefail` and the other common options work like bash. Scripts read from stdin are read
   as they run, so `read` in the script reads the lines after it.
 
-Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): brace expansion, arrays, and
-`$PIPESTATUS`.
+Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): arrays (and `$PIPESTATUS`,
+`BASH_REMATCH`), extglob, job control builtins (`jobs`, `fg`, `bg`), and `trap`.
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
 Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.

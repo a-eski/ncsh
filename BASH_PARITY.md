@@ -175,8 +175,9 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
 - [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`). Still to do: `[[ =~ ]]` treats quoted parts of the regex as
   regex, and `BASH_REMATCH`
-- [ ] `printf` builtin
-- [ ] brace expansion: `{a,b}`, `{1..10}`
+- [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
+  escapes, the format reused for the remaining arguments
+- [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions
 
 ## Step 5: job control and interactive
 

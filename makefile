@@ -13,11 +13,15 @@ debug_flags = $(main_flags) -D_FORTIFY_SOURCE=3 -fsanitize=address,undefined,lea
 test_flags =  $(debug_flags)
 
 release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
+# clang 19 warns about -march=native on some CPUs (avx10.1-256 promoted to avx10.1-512), seen on CI runners
+ifneq (,$(findstring clang,$(CC)))
+	release_flags += -Wno-invalid-feature-combination
+endif
 # release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/test.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -432,7 +436,7 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/test.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:

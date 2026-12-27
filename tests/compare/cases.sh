@@ -285,6 +285,24 @@ same '[ $SECONDS -lt 5 ] && echo seconds'
 same 'case a in a) echo 1;& b) echo 2;& c) echo 3;; d) echo 4;; esac'
 same 'cd /nonexistent 2>/dev/null; echo $?; cd /; cd - >/dev/null; echo ok'
 
+# brace expansion (step 4)
+same 'echo {a,b} x{1,2}y {a,{b,c}}d {1..5} {5..1} {a..e} {1..10..3} {05..10} {-05..3}'
+same 'echo {a} {} {x,} "{a,b}" \{a,b\} ${HOME:+{q,r}} {1..3}{a,b} a{,}b {z..w} {1..a} {a,b}{c..d}'
+same 'x=1; echo {$x,2} {a,b,"c d"} {"x","y"}z; for i in {1..3}; do echo $i; done'
+same 'echo {1..2..-1} {1..5..0} {a..c..2}'
+same 'touch f{1,2,3}.log; echo f*.log; echo {f1,nope}.log'
+
+# printf (step 4)
+same 'printf "%s-%d|%5.2f|%-4s|%x|%o|%c|%e|%%|%b|%q\n" a 42 3.14159 ab 255 8 xyz 1234.5 "a\tb" "a b'"'"'c"'
+same 'printf "%s\n" 1 2 3; printf "%s %s\n" a b c; printf "%s %s\n" only; printf "%s\n"; printf "no newline"; echo'
+same 'printf "%d\n" abc; echo $?; printf "%d %i %u\n" 0x10 010 -1; printf "%d\n" "'"'"'A"'
+same 'printf "%3d|%-3d|%03d|%+d|% d\n" 5 5 5 5 5; printf "%.3s|%*d|%-*d|\n" abcdef 4 7 3 8'
+same 'printf "a\tb\x41\101\n"; printf "\c not an escape\n"; printf "%b\n" "x\cy"; echo'
+same 'printf -v V "%s=%s" k v; echo $V; printf "%q\n" "" "tab	x" "~home" "a*b"'
+same 'printf "%x %X %#x %#o\n" 255 255 255 8; printf "%.2e %g %G\n" 12345.678 0.0001 1e20'
+same 'printf "%5s|%-5s|%.1s\n" ab cd ef; printf "%c%c" hello | od -c | head -1'
+same 'for f in a b; do printf "[%s]" "$f"; done; echo; printf "%s\n" "$(printf "%03d" 7)"'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'
@@ -292,7 +310,7 @@ same 'for i in 1 2; do echo $i; echo x; done'
 same 'f() { echo in f; }; f'
 same 'case a in a) echo yes;; esac'
 same 'X=foo; if [ $X = foo ]; then echo yes; fi'
-xfail 'echo {a,b}'                                       # 4: brace expansion
+same 'echo {a,b}'
 same 'X=1; ((X++)); echo $X'
 same 'cat <<EOF
 here

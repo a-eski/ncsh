@@ -47,6 +47,7 @@
 
 #include "interpreter/builtins.c"
 #include "interpreter/test.c"
+#include "interpreter/printf.c"
 #include "interpreter/exec.c"
 
 #include "alias.c"

@@ -31,6 +31,7 @@
 #include "exec.h"
 #include "interpreter.h"
 #include "lex.h"
+#include "printf.h"
 #include "test.h"
 #include "word.h"
 
@@ -100,6 +101,31 @@ static int exec_status_normalize(int status)
         return EXIT_FAILURE;
     }
     return status & 0xFF;
+}
+
+/* exec_expand_words
+ * Brace expansion, then word expansion, of each word into out. Returns: false when expansion failed.
+ */
+[[nodiscard]]
+static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t count, Fields* restrict out,
+                              Arena* restrict scratch)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!memchr(words[i].value, '{', words[i].length - 1)) {
+            if (!word_expand(words[i], WF_NONE, sh, scratch, out)) {
+                return false;
+            }
+            continue;
+        }
+        Str* braced;
+        size_t n = word_braces(words[i], scratch, &braced);
+        for (size_t k = 0; k < n; ++k) {
+            if (!word_expand(braced[k], WF_NONE, sh, scratch, out)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /* exec_expansion_failed
@@ -914,7 +940,7 @@ static const char* exec_reserved_words[] = {"if",   "then",  "else", "elif",    
 
 static const char* exec_own_builtins[] = {"break", "continue", "return", "local", "eval",   ".",    "source",
                                           "exec",  "command",  "type",   ":",     "test",   "[",    "wait",
-                                          "export", "read",    "readonly"};
+                                          "export", "read",    "readonly", "printf"};
 
 [[nodiscard]]
 static bool exec_is_own_builtin(Str name)
@@ -1337,6 +1363,10 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
     else if (!strcmp(name, "export")) {
         *status = exec_builtin_export(ex, argv, argc, scratch);
     }
+    else if (!strcmp(name, "printf")) {
+        fflush(stdout);
+        *status = printf_builtin(argv, argc, ex->sh, scratch);
+    }
     else if (!strcmp(name, "readonly")) {
         *status = exec_builtin_readonly(ex, argv, argc, scratch);
     }
@@ -1618,10 +1648,8 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
     }
 
     Fields f = {0};
-    for (size_t i = 0; i < n->cmd.count; ++i) {
-        if (!word_expand(n->cmd.words[i], WF_NONE, sh, &scratch, &f)) {
-            return exec_expansion_failed(ex);
-        }
+    if (!exec_expand_words(sh, n->cmd.words, n->cmd.count, &f, &scratch)) {
+        return exec_expansion_failed(ex);
     }
     if (n->cmd.count) {
         exec_alias(&f, n->cmd.words[0], &scratch);
@@ -1825,10 +1853,8 @@ static int exec_for(Exec* restrict ex, Node* restrict n, Arena scratch)
     Shell* sh = ex->sh;
     Fields words = {0};
     if (n->for_.has_in) {
-        for (size_t i = 0; i < n->for_.count; ++i) {
-            if (!word_expand(n->for_.words[i], WF_NONE, sh, &scratch, &words)) {
-                return exec_expansion_failed(ex);
-            }
+        if (!exec_expand_words(sh, n->for_.words, n->for_.count, &words, &scratch)) {
+            return exec_expansion_failed(ex);
         }
     }
     else { // for NAME; do: the positional parameters
