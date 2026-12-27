@@ -36,15 +36,30 @@ enum eresult conf_location_init(Shell* restrict shell)
         return E_FAILURE_NULL_REFERENCE;
     }
 
-    Str* home = env_home_get(shell->env);
+    // XDG base directory spec: $XDG_CONFIG_HOME/ncsh, or $HOME/.config/ncsh when XDG_CONFIG_HOME isn't set
+    Str* base = env_add_or_get(shell->env, Str_Lit(NCSH_XDG_CONFIG_HOME_VAL));
+    Str dir = Str_Lit(NCSH);
+    if (!base || !base->value || base->length <= 1) {
+        base = env_home_get(shell->env);
+        dir = Str_Lit(DOT_CONFIG "/" NCSH);
+    }
+    if (!base || !base->value || base->length <= 1) {
+        return E_FAILURE_NULL_REFERENCE;
+    }
 
-    constexpr size_t location_len = sizeof(DOT_CONFIG) + sizeof(NCSH) + 1 + 1;
-    if (home->length + location_len > PATH_MAX) {
-        shell->config.location.value[0] = '\0';
+    if (base->length + dir.length + 1 > PATH_MAX) {
         return E_FAILURE_OVERFLOW_PROTECTION;
     }
 
-    shell->config.location = *estrjoin(home, &Str_Lit(DOT_CONFIG "/" NCSH), '/', &shell->arena);
+    shell->config.location = *estrjoin(base, &dir, '/', &shell->arena);
+
+    // create the parent too (~/.config on a fresh system), mkdir only creates the last directory
+    char* parent_end = strrchr(shell->config.location.value, '/');
+    if (parent_end && parent_end != shell->config.location.value) {
+        *parent_end = '\0';
+        mkdir(shell->config.location.value, 0755);
+        *parent_end = '/';
+    }
     mkdir(shell->config.location.value, 0755);
 
     debugf("config location: %s\n", shell->config.location.value);
@@ -141,17 +156,27 @@ void conf_process(FILE* restrict file, Shell* shell)
     Str* path = env_add_or_get(shell->env, path_key);
 
     while ((buffer_length = efgets(buffer, sizeof(buffer), file)) != EOF) {
+        // efgets returns the number of bytes read: it counts the newline but not the null terminator, so it only
+        // matches the string length plus the null terminator when the line ends with a newline. use the real length.
+        int read_length = buffer_length;
+        size_t line_length = strlen(buffer);
+        if (line_length && buffer[line_length - 1] == '\r') { // ncshrc saved with CRLF line endings
+            buffer[--line_length] = '\0';
+        }
+        buffer_length = (int)line_length + 1;
+
         // Add to path (6 because PATH+=)
-        if (buffer_length > 6 && !memcmp(buffer, PATH_ADD, sizeof(PATH_ADD) - 1)) {
+        // > 7: at least one character after PATH+= or ALIAS
+        if (buffer_length > 7 && !memcmp(buffer, PATH_ADD, sizeof(PATH_ADD) - 1)) {
             conf_path_add(path, buffer + 6, buffer_length - 6, &shell->arena);
             update_path = true;
         }
         // Aliasing (6 because 'ALIAS aliased=alias')
-        else if (buffer_length > 6 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
+        else if (buffer_length > 7 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
             alias_add(Str(buffer + 6, (size_t)(buffer_length - 6)), &shell->arena);
         }
 
-        memset(buffer, '\0', (size_t)buffer_length);
+        memset(buffer, '\0', (size_t)read_length);
     }
 
     if (path->length && update_path) {

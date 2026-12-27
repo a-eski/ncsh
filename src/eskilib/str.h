@@ -5,6 +5,7 @@
 #pragma once
 
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,7 +75,7 @@ enodiscard static inline bool estrcmp_s(Str v, char* restrict v2, size_t v2_len)
 enodiscard static inline Str* estrsplit(Str val, char splitter, Arena* restrict a)
 {
     assert(a);
-    if (!val.length || !val.value) {
+    if (val.length < 3 || !val.value) { // shortest splittable value is like "a=b", shorter would underflow below
         return NULL;
     }
 
@@ -97,7 +98,7 @@ enodiscard static inline Str* estrsplit(Str val, char splitter, Arena* restrict 
     assert(i > 0);
     strs[0].value = arena_malloc(a, i, char);
     memcpy(strs[0].value, val.value, i - 1);
-    strs[0].value[i] = '\0';
+    strs[0].value[i - 1] = '\0'; // i bytes allocated
     strs[0].length = i;
 
     return strs;
@@ -238,6 +239,9 @@ enodiscard static inline Str_Builder* sb_new(Arena* restrict a)
 [[maybe_unused]]
 static void sb_add(Str* restrict v, Str_Builder* restrict sb, Arena* restrict a)
 {
+    if (!v->value || v->length < 2) { // nothing to add, an empty string would make the joins copy length - 1 bytes
+        return;
+    }
     assert(v->value); assert(v->length > 0); assert(*v->value); assert(strlen(v->value) + 1 == v->length);
 
     if (sb->n >= sb->c - 1) {
@@ -271,6 +275,13 @@ enodiscard static inline Str* sb_to_str(Str_Builder* restrict sb, Arena* restric
 
 enodiscard static inline Str* sb_to_joined_str(Str_Builder* restrict sb, char joiner, Arena* restrict a)
 {
+    if (!sb->n) { // empty, like the contents of '' (sb->n - 1 below would underflow)
+        Str* empty = arena_malloc(a, 1, Str);
+        empty->value = arena_malloc(a, 1, char);
+        empty->length = 1;
+        return empty;
+    }
+
     size_t n = 0;
     for (size_t i = 0; i < sb->n; ++i) {
         n += sb->strs[i].length - 1;
@@ -386,22 +397,25 @@ enodiscard static inline int ctoi(char c)
     return (int)c - 48;
 }
 
+/* estrtonum
+ * Convert a string of digits (optionally starting with -) to a number.
+ * Values outside of the range of int are clamped to INT_MAX/INT_MIN instead of overflowing.
+ */
 enodiscard static inline Num estrtonum(Str s)
 {
     bool is_negative = s.value[0] == '-';
-    int rv = 0;
-    int multiplier = 1;
-    size_t limit = is_negative ? 1 : 0;
+    long long limit = is_negative ? -(long long)INT_MIN : INT_MAX;
+    long long rv = 0;
 
-    for (size_t i = s.length - 1; i > limit; --i) {
-        rv += ctoi(s.value[i - 1]) * multiplier;
-        multiplier = multiplier == 1 ? 10 : multiplier * 10;
+    for (size_t i = is_negative ? 1 : 0; i + 1 < s.length; ++i) {
+        rv = rv * 10 + ctoi(s.value[i]);
+        if (rv >= limit) {
+            rv = limit;
+            break;
+        }
     }
 
-    if (rv > 0 && is_negative)
-        rv *= -1;
-
-    return (Num){.type = N_INT, .value.i = rv };
+    return (Num){.type = N_INT, .value.i = (int)(is_negative ? -rv : rv)};
 }
 
 enodiscard static inline Str* numtostr(Num n, Arena* restrict arena)
@@ -448,14 +462,20 @@ enodiscard static inline bool numge(Num n1, Num n2)
     NUMCMP(n1, n2, >=);
 }
 
+/* numpowi
+ * base to the power of exp (exp <= 0 gives 1). Wraps around on overflow instead of being undefined behavior.
+ * Exponentiation by squaring: a loop per exp would hang the shell on large exponents.
+ */
 enodiscard static inline int numpowi(Num base, Num exp)
 {
-    int rv = 1;
-    while (exp.value.i > 0) {
-        rv *= base.value.i;
-        exp.value.i--;
+    unsigned int rv = 1;
+    unsigned int b = (unsigned int)base.value.i;
+    for (int e = exp.value.i; e > 0; e >>= 1) {
+        if (e & 1)
+            rv *= b;
+        b *= b;
     }
-    return rv;
+    return (int)rv;
 }
 
 /*enodiscard static inline Num estrtonum(Str s)

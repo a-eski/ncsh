@@ -520,6 +520,28 @@ void ac_first_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
+// found by fuzz_history: characters outside printable ascii (utf-8, control characters) read outside the trie nodes
+void ac_first_non_ascii_test()
+{
+    ARENA_TEST_SETUP;
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Autocompletion_Node* tree = ac_alloc(&arena);
+    ac_add("caf\xc3\xa9 latte", sizeof("caf\xc3\xa9 latte"), tree, &arena);
+    ac_add("ls -la", sizeof("ls -la"), tree, &arena);
+    char* match = arena_malloc(&arena, NCSH_MAX_INPUT, char);
+
+    eassert(ac_first("\xaf", match, tree, scratch_arena) == 0);
+    eassert(ac_first("caf\xc3", match, tree, scratch_arena) == 0);
+    eassert(ac_first("ls\x01", match, tree, scratch_arena) == 0);
+    eassert(ac_first("\x7f", match, tree, scratch_arena) == 0); // DEL, last valid index
+    eassert(ac_first("ls", match, tree, scratch_arena) == 1); // still works for ascii
+    eassert(!strcmp(match, " -la"));
+
+    ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 void ac_first_no_matches_test()
 {
     ARENA_TEST_SETUP;
@@ -566,6 +588,7 @@ void ac_tests()
     etest_run(ac_get_multiple_simulation_test);
 
     etest_run(ac_first_test);
+    etest_run(ac_first_non_ascii_test);
     etest_run(ac_first_no_matches_test);
 
     etest_finish();

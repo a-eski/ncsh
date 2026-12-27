@@ -107,4 +107,8 @@ rm _z_database.bin ncsh_history_test
 # set +e
 # rm _z_database.bin ncsh_history_test
 
+set -e
+echo "STARTING NCSH-BASH ACCEPTANCE TESTS"
+make acceptance_tests_bash
+
 echo "ALL ACCEPTANCE TESTS PASSED"

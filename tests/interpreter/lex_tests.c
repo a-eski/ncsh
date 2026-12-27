@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../etest.h"
+#include "../../src/defines.h"
 #include "../../src/interpreter/lex.h"
 #include "../lib/arena_test_helper.h"
 #include "../lib/test_defines.h"
@@ -14,6 +15,41 @@ void lex_print(Lexemes* lexemes)
 
     for (size_t i = 0; i < lexemes->count; ++i)
         printf("%s, %zu\n", lexemes->strs[i].value, i);
+}
+
+
+// found by fuzz_vm_math: more than LEXER_TOKENS_LIMIT tokens wrote past the end of the lexeme arrays
+void lex_too_many_tokens_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    char line[NCSH_MAX_INPUT];
+    size_t len = 0;
+    for (size_t i = 0; i < LEXER_TOKENS_LIMIT * 2 && len + 3 < sizeof(line); ++i) {
+        line[len++] = 'a';
+        line[len++] = ' ';
+    }
+    line[len] = '\0';
+
+    Lexemes lexemes = {0};
+    lex(Str(line, len + 1), &lexemes, &scratch_arena);
+    eassert(lexemes.count == 0); // the line is rejected
+
+    // just under the limit still works
+    len = 0;
+    for (size_t i = 0; i < LEXER_TOKENS_LIMIT / 2; ++i) {
+        line[len++] = 'a';
+        line[len++] = ' ';
+    }
+    line[len] = '\0';
+    lexemes = (Lexemes){0};
+    lex(Str(line, len + 1), &lexemes, &scratch_arena);
+    eassert(lexemes.count == LEXER_TOKENS_LIMIT / 2);
+    for (size_t i = 0; i < lexemes.count; ++i) {
+        eassert(lexemes.strs[i].length == 2);
+    }
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
 void lex_ls_test()
@@ -1610,6 +1646,7 @@ void lexer_tests()
     // etest_init(true);
     etest_start();
 
+    etest_run(lex_too_many_tokens_test);
     etest_run(lex_ls_test);
     etest_run(lex_ls_dash_l_test);
     etest_run(lex_double_dash_test);
@@ -1679,7 +1716,10 @@ void lex_bad_input_shouldnt_crash()
     SCRATCH_ARENA_TEST_SETUP;
 
     auto line = Str_Lit("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~C~~~~~~~~~~~~~k~"
-                 "~~~~>ÿÿ> >ÿ>\w\>ÿ> >ÿ> \> >");
+                 "~~~~>ÿÿ> >ÿ>\
+w\
+>ÿ> >ÿ> \
+> >");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);

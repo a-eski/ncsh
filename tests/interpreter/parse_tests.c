@@ -11,6 +11,68 @@
 static char** envp_ptr;
 
 /* tests start */
+// found by fuzz_parse: '' used to read before the start of the string builder
+void parse_empty_quotes_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    char* lines[] = {"echo ''", "echo \"\"", "''", "echo '' a",
+                     // found by fuzz_vm_math: empty strings inside quotes
+                     "-+\042-+\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\223]\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\223]\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042 z$**\042\042\042\042\042\042\042\223]\0421"};
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        Str line = Str_Get(lines[i]);
+        Lexemes lexemes = {0};
+        lex(line, &lexemes, &scratch_arena);
+        auto res = parse(&lexemes, &scratch_arena);
+        (void)res; // not crashing is the test, ASAN/UBSAN catch out of bounds reads
+    }
+
+    Str line = Str_Lit("echo ''");
+    Lexemes lexemes = {0};
+    lex(line, &lexemes, &scratch_arena);
+    auto res = parse(&lexemes, &scratch_arena);
+    eassert(!res.parser_errno);
+    auto cmds = res.output.stmts->head->commands;
+    eassert(!strcmp(cmds->strs[0].value, "echo"));
+    eassert(cmds->strs[1].value && !cmds->strs[1].value[0]); // one empty argument
+    eassert(cmds->strs[1].length == 1);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// found by fuzz_expand: growing the commands copied past the old arrays, and commands inside if/while bodies never grew
+void parse_many_args_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    char* lines[] = {
+        ("echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 "
+        "a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 a39 a40 a41 a42 a43 a44 a45 a46 a47 a48 a49 a50 a51 a52 a53"),
+        ("if [ 1 -eq 1 ]; then echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 "
+        "a24 a25 a26 a27 a28 a29 a30 a31 a32; fi"),
+        ("while [ 1 -eq 2 ]; do echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 "
+        "a23 a24 a25 a26 a27 a28 a29 a30 a31 a32; done"),
+    };
+    for (size_t l = 0; l < sizeof(lines) / sizeof(lines[0]); ++l) {
+        Lexemes lexemes = {0};
+        lex(Str_Get(lines[l]), &lexemes, &scratch_arena);
+        auto res = parse(&lexemes, &scratch_arena);
+        eassert(!res.parser_errno);
+    }
+
+    Lexemes lexemes = {0};
+    lex(Str_Get(lines[0]), &lexemes, &scratch_arena);
+    auto res = parse(&lexemes, &scratch_arena);
+    auto cmds = res.output.stmts->head->commands;
+    eassert(cmds->count == 54);
+    for (size_t i = 1; i < cmds->count; ++i) {
+        eassert(cmds->strs[i].value && cmds->strs[i].value[0] == 'a'); // no garbage from copying past the old arrays
+        eassert(cmds->ops[i] == OP_CONST);
+    }
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 void parse_ls_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
@@ -2941,6 +3003,8 @@ void parser_tests()
     // etest_init(true);
     etest_start();
 
+    etest_run(parse_empty_quotes_test);
+    etest_run(parse_many_args_test);
     etest_run(parse_ls_test);
     etest_run(parse_ls_dash_l_test);
 

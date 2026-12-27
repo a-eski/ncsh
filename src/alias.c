@@ -64,6 +64,9 @@ void alias_add(Str alias, Arena* restrict arena)
     }
 
     Str* vals = estrsplit(alias, '=', arena);
+    if (!vals) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
+        return;
+    }
     aliases[aliases_count].alias = &vals[0];
     aliases[aliases_count].actual_command = &vals[1];
     ++aliases_count;
@@ -137,6 +140,13 @@ void alias_delete()
         aliases[i].actual_command = NULL;
     }
     aliases_count = 0;
+}
+
+void alias_reset()
+{
+    aliases = NULL;
+    aliases_count = 0;
+    aliases_cap = 0;
 }
 
 void alias_print(int fd)

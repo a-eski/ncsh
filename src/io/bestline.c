@@ -1622,7 +1622,7 @@ long bestlineReadCharacter(int fd, char *p, unsigned long n) {
     size_t i;
     ssize_t rc;
     struct rune r;
-    unsigned char c;
+    unsigned char c = 0; // gcc 15 -Wmaybe-uninitialized with LTO
     enum { kAscii, kUtf8, kEsc, kCsi1, kCsi2, kSs, kNf, kStr, kStr2, kDone } t;
     i = 0;
     r.c = 0;
@@ -3178,8 +3178,20 @@ static void bestlineEditQuit(void) {
     gotint = SIGQUIT;
 }
 
+static char nosuspendmode;
+
 static void bestlineEditSuspend(void) {
+    if (nosuspendmode)
+        return;
     raise(SIGSTOP);
+}
+
+/**
+ * Disables Ctrl-Z stopping the process while editing.
+ * Used when the line editor runs in a child that its parent waits on (ncsh-bash).
+ */
+void bestlineNoSuspendMode(char mode) {
+    nosuspendmode = mode;
 }
 
 static void bestlineEditPause(struct bestlineState *l) {

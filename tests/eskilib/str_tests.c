@@ -189,6 +189,31 @@ void estrsplit_valid_input_returns_strs_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
+void estrsplit_first_part_null_terminated_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Str* results = estrsplit(Str_Lit("HOME=/home/alex"), '=', &s);
+    eassert(results);
+    eassert(!strcmp(results[0].value, "HOME"));
+    eassert(results[0].length == strlen(results[0].value) + 1);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// found by fuzz_vm_math: numbers past INT_MAX overflowed (undefined behavior)
+void estrtonum_test()
+{
+    eassert(estrtonum(Str_Lit("0")).value.i == 0);
+    eassert(estrtonum(Str_Lit("42")).value.i == 42);
+    eassert(estrtonum(Str_Lit("-42")).value.i == -42);
+    eassert(estrtonum(Str_Lit("2147483647")).value.i == INT_MAX);
+    eassert(estrtonum(Str_Lit("-2147483648")).value.i == INT_MIN);
+    eassert(estrtonum(Str_Lit("99999999999999999999")).value.i == INT_MAX);
+    eassert(estrtonum(Str_Lit("-99999999999999999999")).value.i == INT_MIN);
+    eassert(estrtonum(Str_Lit("000000000000000000001")).value.i == 1);
+}
+
 void estrsplit_valid_input_alternate_splitter_returns_strs_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
@@ -530,6 +555,20 @@ void sb_joined_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
+void sb_joined_empty_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    auto sb = sb_new(&s);
+
+    auto res = sb_to_joined_str(sb, ' ', &s);
+
+    eassert(res);
+    eassert(res->length == 1);
+    eassert(res->value && !res->value[0]);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 void sb_joined_many_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
@@ -793,6 +832,8 @@ void str_tests()
     etest_run(estrsplit_bad_value_returns_null_test);
     etest_run(estrsplit_last_pos_splitter_returns_null_test);
     etest_run(estrsplit_valid_input_returns_strs_test);
+    etest_run(estrsplit_first_part_null_terminated_test);
+    etest_run(estrtonum_test);
     etest_run(estrsplit_valid_input_alternate_splitter_returns_strs_test);
 
     etest_run(estrjoin_bad_value_returns_null_test);
@@ -822,6 +863,7 @@ void str_tests()
     etest_run(sb_multiple_realloc_test);
 
     etest_run(sb_joined_test);
+    etest_run(sb_joined_empty_test);
     etest_run(sb_joined_many_test);
     etest_run(sb_joined_realloc_test);
     etest_run(sb_joined_multiple_realloc_test);

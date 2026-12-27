@@ -6,7 +6,7 @@
 #include "eskilib/str.h"
 #include "types.h"
 
-#define Var_n(n) (Var){.type = V_NUM, .val.n = n}
+#define Var_n(num) (Var){.type = V_NUM, .val.n = (num)} // parameter not named n: it would also replace the field name
 
 #define Var_s(str) (Var){.type = V_STR, .val.s = str}
 
