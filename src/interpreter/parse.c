@@ -1,482 +1,488 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
-/* parse.c: Preprocessing of lexer output to produce data in a format ready for the VM to process. */
+/* parse.c: a recursive descent parser for the shell grammar, building the syntax tree exec.c runs.
+ *
+ * The grammar, close to POSIX and bash:
+ *   list      : and_or ((';' | '&' | newline) and_or)*
+ *   and_or    : pipeline (('&&' | '||') newline* pipeline)*
+ *   pipeline  : ['!'] command ('|' newline* command)*
+ *   command   : simple_command | compound_command redirect* | function_definition
+ *   compound  : { list } | ( list ) | if | while | until | for | case | (( expr )) | [[ expr ]]
+ * Reserved words (if, then, do, ...) are only reserved where a command starts, so echo if prints if.
+ */
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#include "../debug.h"
-#include "lex.h"
 #include "parse.h"
-#include "parse_errors.h"
 
+/* Parser
+ * State while parsing one input.
+ */
 typedef struct {
-    int parser_errno;
-    char* msg;
-} Parser_Internal;
+    Lexemes* lx;
+    size_t i;        // the next lexeme
+    Arena* s;
+    const char* err; // the first error
+    bool incomplete; // the error is the end of the input: more lines would complete it
+    size_t heredoc;  // the next here-document body to use
+    int depth;       // nesting, limited so deeply nested input is an error, not a stack overflow
+} Parser;
 
-#define STMT_DEFAULT_N 25
-#define STMT_MAX_N 100
+#define PARSE_MAX_DEPTH 200
 
-void cmd_realloc_exact(Commands* restrict cmds, Arena* restrict scratch, size_t new_cap)
+static Node* parse_list(Parser* restrict p);
+static Node* parse_command(Parser* restrict p);
+
+[[nodiscard]]
+static inline bool p_end(Parser* restrict p)
 {
-    size_t c = cmds->cap;
-    cmds->cap = new_cap;
-    cmds->strs =
-        arena_realloc(scratch, new_cap, Str, cmds->strs, c);
-    cmds->keys =
-        arena_realloc(scratch, new_cap, Str, cmds->keys, c);
-    cmds->ops =
-        arena_realloc(scratch, new_cap, enum Ops, cmds->ops, c);
+    return p->i >= p->lx->count || p->err;
 }
 
-static Commands* cmds_alloc(Arena* restrict scratch)
+[[nodiscard]]
+static inline enum Token p_peek(Parser* restrict p)
 {
-    Commands* c = arena_malloc(scratch, 1, Commands);
-    c->count = 0;
-    c->cap = STMT_DEFAULT_N;
-    c->strs = arena_malloc(scratch, STMT_DEFAULT_N, Str);
-    c->keys = arena_malloc(scratch, STMT_DEFAULT_N, Str);
-    c->ops = arena_malloc(scratch, STMT_DEFAULT_N, enum Ops);
-    c->next = NULL;
-    c->op = OP_NONE;
-    c->prev_op = OP_NONE;
-    return c;
+    return p->i < p->lx->count ? (enum Token)p->lx->ops[p->i] : T_NONE;
 }
 
-static void cmd_realloc(Commands* restrict cmds, Arena* restrict scratch)
+[[nodiscard]]
+static inline Str p_text(Parser* restrict p)
 {
-    size_t c = cmds->cap;
-    size_t new_cap = c * 2; // was c *= 2, which also copied twice the old arrays' size (found by fuzz_expand)
-    cmds->cap = new_cap;
-    cmds->strs =
-        arena_realloc(scratch, new_cap, Str, cmds->strs, c);
-    cmds->keys =
-        arena_realloc(scratch, new_cap, Str, cmds->keys, c);
-    cmds->ops =
-        arena_realloc(scratch, new_cap, enum Ops, cmds->ops, c);
+    return p->lx->strs[p->i];
 }
 
-static Commands* cmd_next(Commands* restrict cmds, Arena* restrict scratch)
+/* p_is_word
+ * Lexemes that are words: everything but operators.
+ */
+[[nodiscard]]
+static bool p_is_word(enum Token tok)
 {
-    if (!cmds->pos) {
-        cmds->count = 1;
-        cmds->strs[1].value = NULL;
-    }
-    else {
-        cmds->count = cmds->pos;
-    }
-
-    cmds->next = cmds_alloc(scratch);
-    cmds->pos = 0;
-
-    cmds = cmds->next;
-    cmds->pos = 0;
-    return cmds;
-}
-
-static Statement* stmt_alloc(Arena* restrict scratch)
-{
-    Statement* stmt = arena_malloc(scratch, 1, Statement);
-    stmt->type = LT_NORMAL;
-    stmt->commands = cmds_alloc(scratch);
-    return stmt;
-}
-
-static int stmt_next(Parser_Data* restrict data, enum Logic_Type type)
-{
-    if (!data->stmts->head) {
-        assert(data->cur_stmt);
-        data->cur_stmt->type = type;
-        data->stmts->head = data->cur_stmt;
-        data->cur_stmt = stmt_alloc(data->s);
-        data->prev_stmt = data->stmts->head;
-        return EXIT_SUCCESS;
-    }
-
-    switch (type) {
-    case LT_ELIF_CONDITIONS:
-    case LT_ELSE:
-        goto left;
+    switch (tok) {
+    case T_NONE:
+    case T_O_PARAN:
+    case T_C_PARAN:
+    case T_SEMIC:
+    case T_PIPE:
+    case T_AMP:
+    case T_GT:
+    case T_LT:
+    case T_NEWLINE:
+    case T_AND_IF:
+    case T_OR_IF:
+    case T_DSEMI:
+    case T_DGREAT:
+    case T_DLESS:
+    case T_DLESSDASH:
+    case T_TLESS:
+    case T_GREATAND:
+    case T_LESSAND:
+    case T_ANDGREAT:
+    case T_ANDDGREAT:
+    case T_LESSGREAT:
+    case T_CLOBBER:
+    case T_IO_NUMBER:
+    case T_ARITH:
+        return false;
     default:
-        goto right;
-    }
-
-    unreachable();
-    return EXIT_FAILURE_CONTINUE;
-
-right:
-    data->cur_stmt->type = type;
-    data->cur_stmt->prev = data->prev_stmt;
-    data->cur_stmt->prev->right = data->cur_stmt;
-    data->prev_stmt = data->cur_stmt;
-    data->cur_stmt = stmt_alloc(data->s);
-    return EXIT_SUCCESS;
-
-left:
-    data->cur_stmt->type = type;
-    data->cur_stmt->prev = data->prev_stmt->prev;
-    data->cur_stmt->prev->left = data->cur_stmt;
-    data->prev_stmt = data->cur_stmt;
-    data->cur_stmt = stmt_alloc(data->s);
-    return EXIT_SUCCESS;
-}
-
-static void cmd_stmt_next(Parser_Data* restrict data, enum Logic_Type type)
-{
-    data->cur_cmds->count = data->cur_cmds->pos == 0 ? 1 : data->cur_cmds->pos; // update last commands count
-
-    stmt_next(data, type);
-
-    data->cur_cmds = data->cur_stmt->commands;
-}
-
-static Parser_Output internal_to_output(Parser_Internal* internal)
-{
-    return (Parser_Output){
-        .parser_errno = internal->parser_errno,
-        .output.msg = internal->msg
-    };
-}
-
-static bool consume(Lexemes* restrict lexemes, size_t* restrict n, enum Token expected)
-{
-    // past the end is a syntax error in the input (like a for loop without its body), not a parser bug
-    if (*n < lexemes->count && lexemes->ops[*n] == expected) {
-        debugf("consuming %s\n", lexemes->strs[*n].value);
-        ++*n;
         return true;
     }
-    debugf("ncsh parser: consumption failed. expected %d\n", expected);
+}
+
+[[nodiscard]]
+static bool p_is_redirection(enum Token tok)
+{
+    switch (tok) {
+    case T_GT:
+    case T_LT:
+    case T_DGREAT:
+    case T_DLESS:
+    case T_DLESSDASH:
+    case T_TLESS:
+    case T_GREATAND:
+    case T_LESSAND:
+    case T_ANDGREAT:
+    case T_ANDDGREAT:
+    case T_LESSGREAT:
+    case T_CLOBBER:
+    case T_IO_NUMBER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* p_is_kw
+ * The next lexeme is the reserved word kw. A quoted word ("if") never is: its text has the quotes.
+ */
+[[nodiscard]]
+static bool p_is_kw(Parser* restrict p, const char* restrict kw)
+{
+    if (p->err || p->i >= p->lx->count) {
+        return false;
+    }
+    enum Token tok = p_peek(p);
+    if (!p_is_word(tok)) {
+        return false;
+    }
+    Str s = p_text(p);
+    size_t len = strlen(kw);
+    return s.length == len + 1 && !memcmp(s.value, kw, len);
+}
+
+/* p_error
+ * A syntax error at the next lexeme. At the end of the input it means the input is incomplete.
+ */
+static void p_error(Parser* restrict p, const char* restrict expected)
+{
+    if (p->err) {
+        return;
+    }
+    if (p->i >= p->lx->count) {
+        p->incomplete = true;
+        p->err = "syntax error: unexpected end of file";
+        return;
+    }
+    Str s = p_text(p);
+    const char* token = p_peek(p) == T_NEWLINE ? "newline" : s.value;
+    size_t len = strlen(token) + 64 + (expected ? strlen(expected) : 0);
+    char* msg = arena_malloc(p->s, len, char);
+    if (expected) {
+        snprintf(msg, len, "syntax error near unexpected token `%s', expected %s", token, expected);
+    }
+    else {
+        snprintf(msg, len, "syntax error near unexpected token `%s'", token);
+    }
+    p->err = msg;
+}
+
+static void p_expect_kw(Parser* restrict p, const char* restrict kw)
+{
+    if (p->err) {
+        return;
+    }
+    if (!p_is_kw(p, kw)) {
+        size_t len = strlen(kw) + 3;
+        char* expected = arena_malloc(p->s, len, char);
+        snprintf(expected, len, "'%s'", kw);
+        p_error(p, expected);
+        return;
+    }
+    ++p->i;
+}
+
+static void p_skip_newlines(Parser* restrict p)
+{
+    while (!p->err && p_peek(p) == T_NEWLINE) {
+        ++p->i;
+    }
+}
+
+[[nodiscard]]
+static Node* node_new(Parser* restrict p, enum Node_Type type)
+{
+    Node* n = arena_malloc(p->s, 1, Node);
+    n->type = type;
+    return n;
+}
+
+/* Str_Vec
+ * A growable array of strings while parsing, kept NULL terminated.
+ */
+typedef struct {
+    Str* v;
+    size_t count;
+    size_t cap;
+} Str_Vec;
+
+static void vec_push(Str_Vec* restrict vec, Str s, Arena* restrict a)
+{
+    if (vec->count + 1 >= vec->cap) {
+        size_t capacity = vec->cap ? vec->cap * 2 : 8;
+        Str* v = arena_malloc(a, capacity, Str);
+        if (vec->count) {
+            memcpy(v, vec->v, vec->count * sizeof(Str));
+        }
+        vec->v = v;
+        vec->cap = capacity;
+    }
+    vec->v[vec->count++] = s;
+    vec->v[vec->count] = (Str){0};
+}
+
+typedef struct {
+    Node** v;
+    size_t count;
+    size_t cap;
+} Node_Vec;
+
+static void nvec_push(Node_Vec* restrict vec, Node* n, Arena* restrict a)
+{
+    if (vec->count + 1 >= vec->cap) {
+        size_t capacity = vec->cap ? vec->cap * 2 : 8;
+        Node** v = arena_malloc(a, capacity, Node*);
+        if (vec->count) {
+            memcpy(v, vec->v, vec->count * sizeof(Node*));
+        }
+        vec->v = v;
+        vec->cap = capacity;
+    }
+    vec->v[vec->count++] = n;
+}
+
+[[nodiscard]]
+static inline bool p_is_name_start(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+[[nodiscard]]
+static inline bool p_is_name_char(char c)
+{
+    return p_is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+/* p_is_assignment
+ * NAME=value: the name has no quotes, so the = comes before any of them.
+ */
+[[nodiscard]]
+static bool p_is_assignment(Str s)
+{
+    if (s.length < 3 || !p_is_name_start(s.value[0])) {
+        return false;
+    }
+    for (size_t i = 1; i + 1 < s.length; ++i) {
+        if (s.value[i] == '=') {
+            return true;
+        }
+        if (!p_is_name_char(s.value[i])) {
+            return false;
+        }
+    }
     return false;
 }
 
-[[nodiscard("Whole point of peeking is to check the next op!")]]
-enum Token peek(Lexemes* restrict lexemes, size_t n)
+[[nodiscard]]
+static bool p_is_name(Str s)
 {
-    if (n >= lexemes->count) {
-        return T_NONE;
-    }
-    return lexemes->ops[n];
-}
-
-static void data_cmd_update(Parser_Data* restrict data, Str s, enum Ops op) {
-    data->cur_cmds->strs[data->cur_cmds->pos] = s;
-    data->cur_cmds->ops[data->cur_cmds->pos] = op;
-    ++data->cur_cmds->pos;
-}
-
-static bool is_end_of_stmt(enum Token op)
-{
-    switch (op) {
-    case T_SEMIC:
-    case T_ELIF:
-    case T_ELSE:
-    case T_C_BRACK: {
-        return true;
-    }
-    default: {
+    if (s.length < 2 || !p_is_name_start(s.value[0])) {
         return false;
     }
+    for (size_t i = 1; i + 1 < s.length; ++i) {
+        if (!p_is_name_char(s.value[i])) {
+            return false;
+        }
     }
+    return true;
 }
 
-static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i);
-
+/* p_at_list_end
+ * Where a list stops: the end, ), ;;, or a reserved word that closes or continues a compound command.
+ */
 [[nodiscard]]
-static Parser_Internal parse_cmds(Parser_Data* restrict data, size_t* restrict n)
+static bool p_at_list_end(Parser* restrict p)
 {
-    Parser_Internal rv;
-
-    do {
-        rv = parse_token(data, data->lexemes, n);
-        if (rv.parser_errno)
-            return rv;
-    } while (!is_end_of_stmt(data->lexemes->ops[++*n]) && *n < data->lexemes->count - 1);
-
-    if (*n > 0 && data->lexemes->ops[*n - 1] == T_C_BRACK)
-        --*n;
-
-    debug("commands processed");
-    return (Parser_Internal){};
+    if (p_end(p)) {
+        return true;
+    }
+    enum Token tok = p_peek(p);
+    if (tok == T_C_PARAN || tok == T_DSEMI) {
+        return true;
+    }
+    static const char* closers[] = {"then", "elif", "else", "fi", "do", "done", "esac", "}"};
+    for (size_t i = 0; i < sizeof(closers) / sizeof(closers[0]); ++i) {
+        if (p_is_kw(p, closers[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
+/* parse_redirect
+ * [n]op word. Returns NULL on an error.
+ */
 [[nodiscard]]
-static Parser_Internal parse_conditions(Parser_Data* restrict data, size_t* restrict n, enum Logic_Type type)
+static Redir* parse_redirect(Parser* restrict p)
 {
-    // if (( x > 1 )); then ...
-    if (peek(data->lexemes, *n) == T_ARITH) {
-        data_cmd_update(data, data->lexemes->strs[*n], OP_ARITH);
-        ++*n;
-        consume(data->lexemes, n, T_SEMIC);
-        cmd_stmt_next(data, type);
-        return (Parser_Internal){};
+    int fd = -1;
+    if (p_peek(p) == T_IO_NUMBER) {
+        fd = atoi(p_text(p).value);
+        ++p->i;
+        if (!p_is_redirection(p_peek(p)) || p_peek(p) == T_IO_NUMBER) {
+            p_error(p, NULL);
+            return NULL;
+        }
+    }
+    enum Token op = p_peek(p);
+    ++p->i;
+    if (!p->err && p->i >= p->lx->count) { // like bash: a syntax error, more lines wouldn't be read for it
+        p->err = "syntax error near unexpected token `newline'";
+        return NULL;
+    }
+    if (p_end(p) || !p_is_word(p_peek(p))) {
+        p_error(p, "a file name after the redirection");
+        return NULL;
     }
 
-    if (!consume(data->lexemes, n, T_O_BRACK)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing condition start '['."};
-    }
-
-    // support [ or [[ (bash uses [[)
-    int double_bracks = 0;
-    if (peek(data->lexemes, *n) == T_O_BRACK) {
-        consume(data->lexemes, n, T_O_BRACK);
-        ++double_bracks;
-    }
-
-    debug("processing conditions");
-    Parser_Internal rv = parse_cmds(data, n);
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    cmd_stmt_next(data, type);
-    if (!consume(data->lexemes, n, T_C_BRACK)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "found condition start '[', missing condition end ']'."};
-    }
-
-    // support ] or ]] (bash uses ]])
-    if (peek(data->lexemes, *n) == T_C_BRACK) {
-        consume(data->lexemes, n, T_C_BRACK);
-        ++double_bracks;
-    }
-
-    if (double_bracks == 1) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "found mismatching brackets, i.e. '[[' for start condition and ']' for end."};
-    }
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    return (Parser_Internal){};
-}
-
-static Parser_Internal parse_if_stmts(Parser_Data* restrict data, size_t* restrict n)
-{
-    debug("processing if statements");
-    Parser_Internal rv = parse_cmds(data, n);
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    cmd_stmt_next(data, LT_IF);
-    return rv;
-}
-
-static Parser_Internal parse_else_stmts(Parser_Data* restrict data, size_t* restrict n)
-{
-    debug("processing else");
-
-    if (!consume(data->lexemes, n, T_ELSE)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "expected 'else' but it was not found."};
-    }
-
-    Parser_Internal rv = parse_cmds(data, n);
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    cmd_stmt_next(data, LT_ELSE);
-    return rv;
-}
-
-static Parser_Internal parse_elif_stmts(Parser_Data* restrict data, size_t* restrict n)
-{
-    debug("processing elif");
-
-    if (!consume(data->lexemes, n, T_ELIF)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "expected 'elif' but it was not found."};
-    }
-
-    Parser_Internal rv = parse_conditions(data, n, LT_ELIF_CONDITIONS);
-    if (rv.parser_errno) {
-        Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Failed parsing elif conditions."), data->s);
-        rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
-        return rv;
-    }
-    if (!consume(data->lexemes, n, T_THEN)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'then' after a condition."};
-    }
-
-    rv = parse_cmds(data, n);
-    if (rv.parser_errno) {
-        Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Failed parsing elif commands."), data->s);
-        rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
-        return rv;
-    }
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    cmd_stmt_next(data, LT_ELIF);
-
-    if (peek(data->lexemes, *n) == T_ELIF) {
-        debug("found another elif to process");
-        rv = parse_elif_stmts(data, n);
-        if (rv.parser_errno)
-            return rv;
-    }
-
-    return rv;
-}
-
-[[nodiscard]]
-static Parser_Internal parse_if(Parser_Data* restrict data, size_t* restrict n)
-{
-    debug("processing if");
-
-    if (!consume(data->lexemes, n, T_IF)) {
-        debug("no OP_IF");
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, "didn't find 'if' where expected."};
-    }
-
-    Parser_Internal rv = parse_conditions(data, n, LT_IF_CONDITIONS);
-    if (rv.parser_errno)
-        return rv;
-    if (!consume(data->lexemes, n, T_THEN)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'then' after a condition."};
-    }
-
-    rv = parse_if_stmts(data, n);
-    if (rv.parser_errno) {
-        Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Couldn't process if statements."), data->s);
-        rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
-        return rv;
-    }
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    enum Token peeked = peek(data->lexemes, *n);
-    if (peeked == T_FI) {
-        consume(data->lexemes, n, T_FI);
-        debug("returning success, OP_FI found, no else");
-        data->stmts->type = ST_IF;
-        return (Parser_Internal){};
-    }
-
-    if (peeked != T_ELSE && peeked != T_ELIF) {
-        debug("no OP_ELSE or OP_ELIF");
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing, 'fi', 'else', or 'elif' where expected."};
-    }
-
-    if (peeked == T_ELSE) {
-        data->stmts->type = ST_IF_ELSE;
-        rv = parse_else_stmts(data, n);
-    }
-    else if (peeked == T_ELIF) {
-        rv = parse_elif_stmts(data, n);
-        if (rv.parser_errno)
-            return rv;
-
-        peeked = peek(data->lexemes, *n);
-        if (peeked == T_ELSE) {
-            data->stmts->type = ST_IF_ELIF_ELSE;
-            rv = parse_else_stmts(data, n);
+    Redir* r = arena_malloc(p->s, 1, Redir);
+    r->target = p_text(p);
+    ++p->i;
+    switch (op) {
+    case T_LT: r->type = R_IN; break;
+    case T_GT: r->type = R_OUT; break;
+    case T_DGREAT: r->type = R_APPEND; break;
+    case T_CLOBBER: r->type = R_CLOBBER; break;
+    case T_LESSGREAT: r->type = R_INOUT; break;
+    case T_LESSAND: r->type = R_DUP_IN; break;
+    case T_GREATAND: r->type = R_DUP_OUT; break;
+    case T_ANDGREAT: r->type = R_OUT_ERR; break;
+    case T_ANDDGREAT: r->type = R_APPEND_ERR; break;
+    case T_TLESS: r->type = R_HERESTRING; break;
+    default: { // << and <<-: the lexer read the body
+        r->type = R_HEREDOC;
+        if (p->heredoc < p->lx->heredocs_count) {
+            Heredoc* h = &p->lx->heredocs[p->heredoc++];
+            r->target = h->body;
+            r->quoted = h->quoted;
         }
         else {
-            data->stmts->type = ST_IF_ELIF;
+            r->target = Str_Lit("");
         }
+        break;
     }
-
-    if (rv.parser_errno)
-        return rv;
-
-    if (!consume(data->lexemes, n, T_FI)) {
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'fi', no closing 'fi'."};
     }
+    if (fd < 0) {
+        bool input = r->type == R_IN || r->type == R_INOUT || r->type == R_DUP_IN || r->type == R_HEREDOC ||
+                     r->type == R_HERESTRING;
+        fd = input ? 0 : 1;
+    }
+    r->fd = fd;
+    return r;
+}
 
-    return rv;
+/* parse_redirects
+ * Redirections after a compound command: if ...; fi > out.txt
+ */
+static void parse_redirects(Parser* restrict p, Node* restrict n)
+{
+    Redir** tail = &n->redirs;
+    while (*tail) {
+        tail = &(*tail)->next;
+    }
+    while (!p_end(p) && p_is_redirection(p_peek(p))) {
+        Redir* r = parse_redirect(p);
+        if (!r) {
+            return;
+        }
+        *tail = r;
+        tail = &r->next;
+    }
 }
 
 [[nodiscard]]
-static Parser_Internal parse_while_stmts(Parser_Data* restrict data, size_t* restrict n)
+static Node* parse_simple(Parser* restrict p)
 {
-    debug("processing while statements");
-    Parser_Internal rv = parse_cmds(data, n);
-    if (rv.parser_errno)
-        return rv;
+    Node* n = node_new(p, N_CMD);
+    Str_Vec words = {0};
+    Str_Vec assigns = {0};
+    Redir** tail = &n->redirs;
 
-    consume(data->lexemes, n, T_SEMIC);
+    while (!p_end(p)) {
+        enum Token tok = p_peek(p);
+        if (p_is_redirection(tok)) {
+            Redir* r = parse_redirect(p);
+            if (!r) {
+                return NULL;
+            }
+            *tail = r;
+            tail = &r->next;
+            continue;
+        }
+        if (!p_is_word(tok)) {
+            break;
+        }
+        Str s = p_text(p);
+        if (!words.count && p_is_assignment(s)) {
+            vec_push(&assigns, s, p->s);
+        }
+        else {
+            vec_push(&words, s, p->s);
+        }
+        ++p->i;
+    }
 
-    cmd_stmt_next(data, LT_WHILE);
-    return rv;
+    if (!words.count && !assigns.count && !n->redirs) {
+        p_error(p, NULL);
+        return NULL;
+    }
+    n->cmd.words = words.v;
+    n->cmd.count = words.count;
+    n->cmd.assigns = assigns.v;
+    n->cmd.assigns_count = assigns.count;
+    return n;
+}
+
+/* parse_body
+ * A list that must have at least one command: the bodies of if, while, for ...
+ */
+[[nodiscard]]
+static Node* parse_body(Parser* restrict p)
+{
+    p_skip_newlines(p);
+    if (p_at_list_end(p)) {
+        p_error(p, NULL);
+        return NULL;
+    }
+    return parse_list(p);
 }
 
 [[nodiscard]]
-static Parser_Internal parse_while(Parser_Data* restrict data, size_t* restrict n)
+static Node* parse_if(Parser* restrict p)
 {
-    if (data->cur_cmds->pos > 0) {
-        cmd_stmt_next(data, LT_NORMAL);
+    ++p->i; // if or elif
+    Node* n = node_new(p, N_IF);
+    n->if_.cond = parse_body(p);
+    p_expect_kw(p, "then");
+    n->if_.then = parse_body(p);
+    if (p->err) {
+        return NULL;
     }
-    data->stmts->type = ST_WHILE;
-    consume(data->lexemes, n, T_WHILE);
-
-    Parser_Internal rv = parse_conditions(data, n, LT_WHILE_CONDITIONS);
-    if (rv.parser_errno) {
-        Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Failed parsing while conditions."), data->s);
-        rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
-        return rv;
+    if (p_is_kw(p, "elif")) {
+        n->if_.els = parse_if(p); // reads up to and including the fi
+        return p->err ? NULL : n;
     }
-
-    assert(data->prev_stmt->type == LT_WHILE_CONDITIONS);
-    Statement* conds = data->prev_stmt;
-
-    consume(data->lexemes, n, T_DO);
-
-    do {
-        size_t start = *n;
-        rv = parse_while_stmts(data, n);
-        if (!rv.parser_errno && *n == start) {
-            // found by fuzz_vm_math: a stray ']' in the body made no progress, looping until out of memory
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = "unexpected token in while loop."};
-        }
-        if (rv.parser_errno) {
-            Str* expanded_msg = estrcat(&Str_Get(rv.msg), &Str_Lit(" Failed parsing while statements."), data->s);
-            rv.msg = expanded_msg && expanded_msg->value ? expanded_msg->value : rv.msg;
-            return rv;
-        }
-    } while (*n < data->lexemes->count && peek(data->lexemes, *n) != T_DONE);
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    data_cmd_update(data, Str_Lit("JUMP"), OP_JUMP);
-    cmd_stmt_next(data, LT_WHILE_CONDITIONS);
-    data->cur_stmt = conds;
-    cmd_stmt_next(data, LT_WHILE_CONDITIONS);
-
-    if (!consume(data->lexemes, n, T_DONE))
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'done', no closing 'done' in while loop."};
-
-    return (Parser_Internal){};
+    if (p_is_kw(p, "else")) {
+        ++p->i;
+        n->if_.els = parse_body(p);
+    }
+    p_expect_kw(p, "fi");
+    return p->err ? NULL : n;
 }
 
 [[nodiscard]]
-static Parser_Internal parse_for_stmts(Parser_Data* restrict data, size_t* restrict n, enum Logic_Type lt)
+static Node* parse_do_done(Parser* restrict p)
 {
-    debug("processing for statements");
-    Parser_Internal rv;
-    do {
-        rv = parse_token(data, data->lexemes, n);
-        if (rv.parser_errno)
-            return rv;
-    } while (data->lexemes->ops[++*n] != T_SEMIC && *n < data->lexemes->count - 1 && data->lexemes->ops[*n] != T_C_PARAN);
+    p_skip_newlines(p);
+    p_expect_kw(p, "do");
+    Node* body = parse_body(p);
+    p_expect_kw(p, "done");
+    return p->err ? NULL : body;
+}
 
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    cmd_stmt_next(data, lt);
-    return rv;
+[[nodiscard]]
+static Node* parse_while(Parser* restrict p, enum Node_Type type)
+{
+    ++p->i;
+    Node* n = node_new(p, type);
+    n->loop.cond = parse_body(p);
+    n->loop.body = parse_do_done(p);
+    return p->err ? NULL : n;
 }
 
 /* arith_part
- * The next part of for (( init; condition; increment )), up to a ';' that isn't in parentheses or quotes.
- * Returns: the part, allocated in s. *pos is after the ';'.
+ * The next part of for (( init; cond; step )), up to a ; that isn't in parentheses or quotes.
  */
 [[nodiscard]]
 static Str arith_part(Str expr, size_t* restrict pos, bool* restrict found_semicolon, Arena* restrict s)
@@ -484,8 +490,8 @@ static Str arith_part(Str expr, size_t* restrict pos, bool* restrict found_semic
     size_t len = expr.length ? expr.length - 1 : 0;
     size_t start = *pos;
     int depth = 0;
-    size_t i = start;
     char quote = 0;
+    size_t i = start;
     for (; i < len; ++i) {
         char c = expr.value[i];
         if (quote) {
@@ -517,9 +523,6 @@ static Str arith_part(Str expr, size_t* restrict pos, bool* restrict found_semic
     return part;
 }
 
-/* arith_is_blank
- * An empty part of for ((;;)): an empty condition is true.
- */
 [[nodiscard]]
 static bool arith_is_blank(Str part)
 {
@@ -531,491 +534,549 @@ static bool arith_is_blank(Str part)
     return true;
 }
 
-// for ((i = 1; i <= 5; i++)); do echo $i; done
-// The initializer, condition, and increment are statements of one arithmetic command each (OP_ARITH).
 [[nodiscard]]
-static Parser_Internal parse_for_c_style(Parser_Data* restrict data, size_t* restrict n)
+static Node* parse_for(Parser* restrict p)
 {
-    data->for_data = arena_malloc(data->s, 1, For_Data);
-
-    Str expr = data->lexemes->strs[*n];
-    ++*n;
-    size_t pos = 0;
-    bool semicolon_after_init, semicolon_after_cond, extra;
-    Str init = arith_part(expr, &pos, &semicolon_after_init, data->s);
-    Str cond = arith_part(expr, &pos, &semicolon_after_cond, data->s);
-    Str increment = arith_part(expr, &pos, &extra, data->s);
-    if (!semicolon_after_init || !semicolon_after_cond || extra) {
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT,
-                                 .msg = "syntax error in for (( )): expected (( init; condition; increment ))."};
+    ++p->i;
+    if (p_peek(p) == T_ARITH) { // for ((init; cond; step))
+        Str expr = p_text(p);
+        ++p->i;
+        Node* n = node_new(p, N_FOR_ARITH);
+        size_t pos = 0;
+        bool after_init, after_cond, extra;
+        n->for_arith.init = arith_part(expr, &pos, &after_init, p->s);
+        n->for_arith.cond = arith_part(expr, &pos, &after_cond, p->s);
+        n->for_arith.step = arith_part(expr, &pos, &extra, p->s);
+        if (!after_init || !after_cond || extra) {
+            p->err = "syntax error in for (( )): expected (( init; condition; increment ))";
+            return NULL;
+        }
+        if (arith_is_blank(n->for_arith.cond)) {
+            n->for_arith.cond = Str_Lit("1");
+        }
+        if (p_peek(p) == T_SEMIC) {
+            ++p->i;
+        }
+        n->for_arith.body = parse_do_done(p);
+        return p->err ? NULL : n;
     }
 
-    data_cmd_update(data, init, OP_ARITH);
-    cmd_stmt_next(data, LT_FOR_INIT);
+    if (p_end(p) || !p_is_word(p_peek(p)) || !p_is_name(p_text(p))) {
+        p_error(p, "a variable name after for");
+        return NULL;
+    }
+    Node* n = node_new(p, N_FOR);
+    n->for_.name = p_text(p);
+    ++p->i;
+    p_skip_newlines(p);
 
-    data_cmd_update(data, arith_is_blank(cond) ? Str_Lit("1") : cond, OP_ARITH);
-    cmd_stmt_next(data, LT_FOR_CONDITIONS);
-    assert(data->prev_stmt->type == LT_FOR_CONDITIONS);
-    Statement* conds = data->prev_stmt;
-
-    // the increment runs after the body: kept aside, linked in after the body below
-    data_cmd_update(data, increment, OP_ARITH);
-    data->cur_cmds->count = 1;
-    data->cur_stmt->type = LT_FOR_INCREMENT;
-    data->for_data->increment = data->cur_stmt;
-    data->cur_stmt = stmt_alloc(data->s);
-    data->cur_cmds = data->cur_stmt->commands;
-
-    consume(data->lexemes, n, T_SEMIC); // for (( ... )) do is fine too
-    if (!consume(data->lexemes, n, T_DO))
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'do' in for loop."};
-
-    Parser_Internal rv;
-    do {
-        rv = parse_token(data, data->lexemes, n);
-        if (rv.parser_errno)
-            return rv;
-    } while (data->lexemes->ops[*n] != T_SEMIC &&
-            data->lexemes->ops[++*n] != T_DONE && *n < data->lexemes->count - 1);
-    cmd_stmt_next(data, LT_FOR);
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    // set increment after the LT_FOR commands
-    data->cur_stmt = data->for_data->increment;
-    cmd_stmt_next(data, LT_FOR_INCREMENT);
-
-    // then set to jump back to conditions, skipping init
-    data_cmd_update(data, Str_Lit("JUMP"), OP_JUMP);
-    cmd_stmt_next(data, LT_FOR_CONDITIONS);
-    data->cur_stmt = conds;
-    cmd_stmt_next(data, LT_FOR_CONDITIONS);
-
-    if (!consume(data->lexemes, n, T_DONE))
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'done', no closing 'done' in for loop."};
-
-    return (Parser_Internal){};
-}
-
-// for fruit in apple banana orange; do echo $fruit done
-// for file in *; do echo $file done
-[[nodiscard]]
-static Parser_Internal parse_for_each(Parser_Data* restrict data, size_t* restrict n)
-{
-    data_cmd_update(data, data->lexemes->strs[*n], OP_VARIABLE);
-    ++*n;
-    Statement* init = data->cur_stmt;
-
-    if (!consume(data->lexemes, n, T_IN))
-        return (Parser_Internal){.parser_errno = PE_MISSING_TOK, .msg = "missing 'in', no joining 'in' in for loop."};
-
-    Parser_Internal rv = parse_for_stmts(data, n, LT_FOR_EACH_INIT);
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_DO);
-
-    rv = parse_for_stmts(data, n, LT_FOR);
-    if (rv.parser_errno)
-        return rv;
-
-    consume(data->lexemes, n, T_SEMIC);
-
-    data_cmd_update(data, Str_Lit("JUMP"), OP_JUMP);
-    cmd_stmt_next(data, LT_FOR_EACH_INIT);
-    data->cur_stmt = init;
-    cmd_stmt_next(data, LT_FOR_EACH_INIT);
-
-    consume(data->lexemes, n, T_DONE);
-
-    return (Parser_Internal){};
+    if (p_is_kw(p, "in")) {
+        ++p->i;
+        n->for_.has_in = true;
+        Str_Vec words = {0};
+        while (!p_end(p) && p_is_word(p_peek(p))) {
+            vec_push(&words, p_text(p), p->s);
+            ++p->i;
+        }
+        n->for_.words = words.v;
+        n->for_.count = words.count;
+        if (p_peek(p) != T_SEMIC && p_peek(p) != T_NEWLINE) {
+            p_error(p, "';' or a newline before do");
+            return NULL;
+        }
+        ++p->i;
+    }
+    else if (p_peek(p) == T_SEMIC) {
+        ++p->i;
+    }
+    n->for_.body = parse_do_done(p);
+    return p->err ? NULL : n;
 }
 
 [[nodiscard]]
-static Parser_Internal parse_for(Parser_Data* restrict data, size_t* restrict n)
+static Node* parse_case(Parser* restrict p)
 {
-    if (data->cur_cmds->pos > 0) {
-        cmd_stmt_next(data, LT_NORMAL);
+    ++p->i;
+    if (p_end(p) || !p_is_word(p_peek(p))) {
+        p_error(p, "a word after case");
+        return NULL;
     }
-    consume(data->lexemes, n, T_FOR);
+    Node* n = node_new(p, N_CASE);
+    n->case_.word = p_text(p);
+    ++p->i;
+    p_skip_newlines(p);
+    p_expect_kw(p, "in");
+    p_skip_newlines(p);
 
-    Parser_Internal rv;
-    if (peek(data->lexemes, *n) == T_ARITH) {
-        data->stmts->type = ST_FOR;
-        rv = parse_for_c_style(data, n);
+    size_t capacity = 0;
+    while (!p->err && !p_is_kw(p, "esac")) {
+        if (p_end(p)) {
+            p_error(p, "'esac'");
+            return NULL;
+        }
+        if (p_peek(p) == T_O_PARAN) {
+            ++p->i;
+        }
+        Str_Vec patterns = {0};
+        while (true) {
+            if (p_end(p) || !p_is_word(p_peek(p))) {
+                p_error(p, "a pattern");
+                return NULL;
+            }
+            vec_push(&patterns, p_text(p), p->s);
+            ++p->i;
+            if (p_peek(p) != T_PIPE) {
+                break;
+            }
+            ++p->i;
+        }
+        if (p_peek(p) != T_C_PARAN) {
+            p_error(p, "')' after the pattern");
+            return NULL;
+        }
+        ++p->i;
+
+        if (n->case_.count + 1 >= capacity) {
+            capacity = capacity ? capacity * 2 : 8;
+            Case_Item* items = arena_malloc(p->s, capacity, Case_Item);
+            if (n->case_.count) {
+                memcpy(items, n->case_.items, n->case_.count * sizeof(Case_Item));
+            }
+            n->case_.items = items;
+        }
+        Case_Item* item = &n->case_.items[n->case_.count++];
+        item->patterns = patterns.v;
+        item->count = patterns.count;
+        p_skip_newlines(p);
+        item->body = p_at_list_end(p) ? NULL : parse_list(p);
+        if (p->err) {
+            return NULL;
+        }
+
+        if (p_peek(p) == T_DSEMI) { // ;; or ;;&
+            ++p->i;
+            if (p_peek(p) == T_AMP) {
+                ++p->i;
+                item->end = CASE_CONTINUE;
+            }
+        }
+        else if (!p_is_kw(p, "esac")) {
+            p_error(p, "';;' or 'esac'");
+            return NULL;
+        }
+        p_skip_newlines(p);
+    }
+    p_expect_kw(p, "esac");
+    return p->err ? NULL : n;
+}
+
+/* parse_cond
+ * [[ expr ]]: the words up to ]], operators included as words. Evaluated by exec.c, without field splitting.
+ */
+[[nodiscard]]
+static Node* parse_cond(Parser* restrict p)
+{
+    ++p->i;
+    Node* n = node_new(p, N_COND);
+    Str_Vec words = {0};
+    while (!p_is_kw(p, "]]")) {
+        if (p_end(p)) {
+            p_error(p, "']]'");
+            return NULL;
+        }
+        enum Token tok = p_peek(p);
+        if (tok == T_NEWLINE) {
+            ++p->i;
+            continue;
+        }
+        if (tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_DSEMI || tok == T_ARITH) {
+            p_error(p, NULL);
+            return NULL;
+        }
+        vec_push(&words, p_text(p), p->s);
+        ++p->i;
+    }
+    ++p->i;
+    if (!words.count) {
+        p->err = "syntax error: empty [[ ]]";
+        return NULL;
+    }
+    n->cond.words = words.v;
+    n->cond.count = words.count;
+    return n;
+}
+
+[[nodiscard]]
+static Node* parse_function_body(Parser* restrict p, Str name)
+{
+    p_skip_newlines(p);
+    Node* n = node_new(p, N_FUNC);
+    n->func.name = name;
+    if (!p_is_kw(p, "{") && p_peek(p) != T_O_PARAN && !p_is_kw(p, "if") && !p_is_kw(p, "while") &&
+        !p_is_kw(p, "until") && !p_is_kw(p, "for") && !p_is_kw(p, "case") && !p_is_kw(p, "[[") &&
+        p_peek(p) != T_ARITH) {
+        p_error(p, "a compound command like { ...; } for the function body");
+        return NULL;
+    }
+    n->func.body = parse_command(p);
+    return p->err ? NULL : n;
+}
+
+[[nodiscard]]
+static bool p_is_closer(Parser* restrict p)
+{
+    static const char* words[] = {"then", "else", "elif", "fi", "do", "done", "esac", "}", "in"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (p_is_kw(p, words[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]]
+static Node* parse_compound(Parser* restrict p)
+{
+    enum Token tok = p_peek(p);
+    if (tok == T_O_PARAN) {
+        ++p->i;
+        Node* n = node_new(p, N_SUBSHELL);
+        n->one.child = parse_body(p);
+        if (!p->err && p_peek(p) != T_C_PARAN) {
+            p_error(p, "')'");
+        }
+        ++p->i;
+        return n;
+    }
+    if (tok == T_ARITH) {
+        Node* n = node_new(p, N_ARITH);
+        n->arith.expr = p_text(p);
+        ++p->i;
+        return n;
+    }
+    if (p_is_kw(p, "{")) {
+        ++p->i;
+        Node* n = node_new(p, N_GROUP);
+        n->one.child = parse_body(p);
+        p_expect_kw(p, "}");
+        return n;
+    }
+    if (p_is_kw(p, "if")) {
+        return parse_if(p);
+    }
+    if (p_is_kw(p, "while")) {
+        return parse_while(p, N_WHILE);
+    }
+    if (p_is_kw(p, "until")) {
+        return parse_while(p, N_UNTIL);
+    }
+    if (p_is_kw(p, "for")) {
+        return parse_for(p);
+    }
+    if (p_is_kw(p, "case")) {
+        return parse_case(p);
+    }
+    if (p_is_kw(p, "[[")) {
+        return parse_cond(p);
+    }
+    return NULL;
+}
+
+[[nodiscard]]
+static Node* parse_command(Parser* restrict p)
+{
+    if (++p->depth > PARSE_MAX_DEPTH) {
+        p->err = "syntax error: nested too deeply";
+        return NULL;
+    }
+
+    Node* n = NULL;
+    enum Token tok = p_peek(p);
+    if (p_is_kw(p, "function")) { // function name [()] body
+        ++p->i;
+        if (p_end(p) || !p_is_word(p_peek(p))) {
+            p_error(p, "a function name");
+        }
+        else {
+            Str name = p_text(p);
+            ++p->i;
+            if (p_peek(p) == T_O_PARAN && p->i + 1 < p->lx->count && p->lx->ops[p->i + 1] == T_C_PARAN) {
+                p->i += 2;
+            }
+            n = parse_function_body(p, name);
+        }
+    }
+    else if (p_is_word(tok) && tok != T_WORD && !p_is_closer(p) && p->i + 1 < p->lx->count &&
+             p->lx->ops[p->i + 1] == T_O_PARAN) { // name ( ) body
+        Str name = p_text(p);
+        p->i += 2;
+        if (p_peek(p) != T_C_PARAN) {
+            p_error(p, "')' after the function name");
+        }
+        else {
+            ++p->i;
+            n = parse_function_body(p, name);
+        }
+    }
+    else if (p_is_closer(p)) {
+        p_error(p, NULL);
     }
     else {
-        data->stmts->type = ST_FOR_EACH;
-        rv = parse_for_each(data, n);
-    }
-
-    return rv;
-}
-
-static Parser_Internal parse_pipe(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i)
-{
-    if (peek(lexemes, *i + 1) == T_PIPE) {
-        ++*i;
-
-        if (!(*i - 1))
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_OR_IN_FIRST_ARG};
-        if (*i == lexemes->count - 1)
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_OR_IN_LAST_ARG};
-
-        data->cur_cmds = cmd_next(data->cur_cmds, data->s);
-        data->cur_cmds->prev_op = OP_OR;
-        return (Parser_Internal){};
-    }
-
-    if (!*i)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_PIPE_FIRST_ARG};
-    if (*i == lexemes->count - 1)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_PIPE_LAST_ARG};
-
-    ++data->stmts->pipes_count;
-    data->cur_cmds = cmd_next(data->cur_cmds, data->s);
-    data->cur_cmds->prev_op = OP_PIPE;
-    return (Parser_Internal){};
-}
-
-static Parser_Internal parse_amp(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i)
-{
-    enum Token peeked = peek(lexemes, *i + 1);
-    size_t start_i = *i;
-
-    if (peeked == T_GT) {
-        ++*i;
-        if (peek(lexemes, *i + 1) == T_GT) {
-            data->stmts->redirect_type = RT_OUT_ERR_APPEND;
-            ++*i;
-        } else {
-            data->stmts->redirect_type = RT_OUT_ERR;
-        }
-
-        if (!start_i) {
-            char* msg = data->stmts->redirect_type == RT_OUT_ERR
-                    ? INVALID_SYNTAX_STDERR_REDIR_FIRST_ARG
-                    : INVALID_SYNTAX_STDERR_REDIR_APPEND_FIRST_ARG;
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
-        }
-        if (*i == lexemes->count - 1) {
-            char* msg = data->stmts->redirect_type == RT_OUT_ERR
-                    ? INVALID_SYNTAX_STDERR_REDIR_LAST_ARG
-                    : INVALID_SYNTAX_STDERR_REDIR_APPEND_LAST_ARG;
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
-        }
-
-        data->stmts->redirect_filename = lexemes->strs[*i + 1].value;
-        ++*i; // skip filename and redirect type, not needed in commands
-        return (Parser_Internal){};
-    }
-
-    if (peeked == T_AMP) {
-        ++*i;
-        if (!start_i)
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_AND_IN_FIRST_ARG};
-        if (*i == lexemes->count - 1)
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_AND_IN_LAST_ARG};
-
-        data->cur_cmds = cmd_next(data->cur_cmds, data->s);
-        data->cur_cmds->prev_op = OP_AND;
-        return (Parser_Internal){};
-    }
-
-    if (!*i)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_BACKGROUND_JOB_FIRST_ARG};
-    if (*i != lexemes->count - 1)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_BACKGROUND_JOB_NOT_LAST_ARG};
-
-    data->stmts->is_bg_job = true;
-    return (Parser_Internal){};
-}
-
-static Parser_Internal parse_gt(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i)
-{
-    enum Token peeked = peek(lexemes, *i + 1);
-
-    if (peeked == T_GT) {
-        data->stmts->redirect_type = RT_OUT_APPEND;
-        ++*i;
-    } else {
-        data->stmts->redirect_type = RT_OUT;
-    }
-
-    size_t start_i = *i;
-    if (!start_i) {
-        char* msg = data->stmts->redirect_type == RT_OUT
-                ? INVALID_SYNTAX_STDOUT_REDIR_FIRST_ARG
-                : INVALID_SYNTAX_STDOUT_REDIR_APPEND_FIRST_ARG;
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
-    }
-    if (*i == lexemes->count - 1) {
-        char* msg = data->stmts->redirect_type == RT_OUT
-                ? INVALID_SYNTAX_STDOUT_REDIR_LAST_ARG
-                : INVALID_SYNTAX_STDOUT_REDIR_APPEND_LAST_ARG;
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
-    }
-
-    data->stmts->redirect_filename = lexemes->strs[*i + 1].value;
-    ++*i; // skip filename and redirect type, not needed in commands
-    return (Parser_Internal){};
-}
-
-static Parser_Internal parse_lt(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i)
-{
-    enum Token peeked = peek(lexemes, *i + 1);
-
-    size_t start_i = *i;
-    if (peeked == T_LT) {
-        // TODO: switch this to the "here document operator", there is not actually stdin append
-        data->stmts->redirect_type = RT_IN_APPEND;
-        ++*i;
-    } else {
-        data->stmts->redirect_type = RT_IN;
-    }
-
-    if (!start_i)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_STDIN_REDIR_FIRST_ARG};
-    if (*i == lexemes->count - 1)
-        return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = INVALID_SYNTAX_STDIN_REDIR_LAST_ARG};
-
-    data->stmts->redirect_filename = lexemes->strs[*i + 1].value;
-    ++*i; // skip filename and redirect type, not needed in commands
-    return (Parser_Internal){};
-}
-
-static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict lexemes, size_t* restrict i)
-{
-    enum Ops const_op = OP_CONST;
-
-    // grow here: every path parses tokens through parse_token, not only the top level loop in parse
-    // (commands inside if/while/for bodies wrote past cap). 2 to spare, a token can add more than one command.
-    if (data->cur_cmds->pos + 2 >= data->cur_cmds->cap) {
-        cmd_realloc(data->cur_cmds, data->s);
-    }
-
-    switch (lexemes->ops[*i]) {
-    case T_PIPE: {
-
-        return parse_pipe(data, lexemes, i);
-    }
-
-    case T_AMP: {
-
-        return parse_amp(data, lexemes, i);
-    }
-
-    case T_GT: {
-
-        return parse_gt(data, lexemes, i);
-    }
-
-    case T_LT: {
-
-        return parse_lt(data, lexemes, i);
-    }
-
-    case T_NUM: {
-        const_op = OP_NUM;
-        if (lexemes->strs[*i].length > 2 || *lexemes->strs[*i].value != '2')
-            break;
-
-        size_t start_i = *i;
-        if (peek(lexemes, *i + 1) == T_GT) {
-            ++*i;
-            if (peek(lexemes, *i + 1) == T_GT) {
-                data->stmts->redirect_type = RT_ERR_APPEND;
-                ++*i;
-            } else {
-                data->stmts->redirect_type = RT_ERR;
+        n = parse_compound(p);
+        if (n) {
+            if (!p->err) {
+                parse_redirects(p, n);
             }
-        } else {
-            break;
         }
-
-        if (!start_i) {
-            char* msg = data->stmts->redirect_type == RT_ERR
-                    ? INVALID_SYNTAX_STDERR_REDIR_FIRST_ARG
-                    : INVALID_SYNTAX_STDERR_REDIR_APPEND_FIRST_ARG;
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
+        else if (!p->err) {
+            n = parse_simple(p);
         }
-        if (*i == lexemes->count - 1) {
-            char* msg = data->stmts->redirect_type == RT_ERR
-                    ? INVALID_SYNTAX_STDERR_REDIR_LAST_ARG
-                    : INVALID_SYNTAX_STDERR_REDIR_APPEND_LAST_ARG;
-            return (Parser_Internal){.parser_errno = PE_INVALID_STMT, .msg = msg};
-        }
-
-        data->stmts->redirect_filename = lexemes->strs[*i + 1].value;
-        ++*i; // skip filename and redirect type, not needed in commands
-        return (Parser_Internal){};
     }
 
-    case T_ARITH: { // (( expr )): evaluated when it runs
-        data_cmd_update(data, lexemes->strs[*i], OP_ARITH);
-        return (Parser_Internal){};
-    }
-
-    case T_ASSIGNMENT: {
-        // NAME=value: three commands like before, NAME, =, and the value (expanded when the command runs)
-        Str* s = &lexemes->strs[*i];
-        char* eq = memchr(s->value, '=', s->length - 1);
-        assert(eq);
-        size_t name_len = (size_t)(eq - s->value);
-        Str name = {.value = arena_malloc(data->s, name_len + 1, char), .length = name_len + 1};
-        memcpy(name.value, s->value, name_len);
-        Str value = {.value = eq + 1, .length = s->length - name_len - 1};
-
-        enum Ops value_op = OP_WORD;
-        if (!memchr(value.value, '\'', value.length - 1) && !strpbrk(value.value, "\"\\$`~*?[")) {
-            value_op = estrisnum(value) && strpbrk(value.value, "0123456789") ? OP_NUM : OP_CONST;
-        }
-
-        if (data->cur_cmds->pos + 4 >= data->cur_cmds->cap) {
-            cmd_realloc(data->cur_cmds, data->s);
-        }
-        data->cur_cmds->op = OP_ASSIGNMENT;
-        data_cmd_update(data, name, OP_CONST);
-        data_cmd_update(data, Str_Lit("="), OP_ASSIGNMENT);
-        data_cmd_update(data, value, value_op);
-        return (Parser_Internal){};
-    }
-
-    case T_WORD: {
-        data_cmd_update(data, lexemes->strs[*i], OP_WORD);
-        return (Parser_Internal){};
-    }
-
-    case T_TRUE: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_TRUE);
-        return (Parser_Internal){};
-    }
-
-    case T_FALSE: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_FALSE);
-        return (Parser_Internal){};
-    }
-
-    case T_IF: {
-
-        Parser_Internal rv = parse_if(data, i);
-        if (rv.parser_errno)
-            return rv;
-
-        return (Parser_Internal){};
-    }
-
-    case T_WHILE: {
-
-        Parser_Internal rv = parse_while(data, i);
-        if (rv.parser_errno)
-            return rv;
-
-        return (Parser_Internal){};
-    }
-
-    case T_FOR: {
-
-        Parser_Internal rv = parse_for(data, i);
-        if (rv.parser_errno)
-            return rv;
-
-        return (Parser_Internal){};
-    }
-    case T_IN: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_IN);
-        return (Parser_Internal){};
-    }
-
-    case T_EQ_A: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_EQ_A);
-        data->cur_cmds->prev_op = OP_EQ_A;
-        return (Parser_Internal){};
-    }
-    case T_LT_A: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_LT_A);
-        data->cur_cmds->prev_op = OP_LT_A;
-        return (Parser_Internal){};
-    }
-    case T_LE_A: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_LE_A);
-        data->cur_cmds->prev_op = OP_LE_A;
-        return (Parser_Internal){};
-    }
-    case T_GT_A: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_GT_A);
-        data->cur_cmds->prev_op = OP_GT_A;
-        return (Parser_Internal){};
-    }
-    case T_GE_A: {
-
-        data_cmd_update(data, lexemes->strs[*i], OP_GE_A);
-        data->cur_cmds->prev_op = OP_GE_A;
-        return (Parser_Internal){};
-    }
-
-    case T_SEMIC: {
-
-        return (Parser_Internal){};
-    }
-
-    default: {
-        break;
-    }
-    }
-
-    if (lexemes->ops[*i] == T_WORD) {
-        data_cmd_update(data, lexemes->strs[*i], OP_WORD);
-        return (Parser_Internal){};
-    }
-
-    data_cmd_update(data, lexemes->strs[*i], const_op);
-    return (Parser_Internal){};
+    --p->depth;
+    return p->err ? NULL : n;
 }
 
 [[nodiscard]]
+static Node* parse_pipeline(Parser* restrict p)
+{
+    bool negate = false;
+    while (p_is_kw(p, "!")) {
+        negate = !negate;
+        ++p->i;
+    }
+
+    Node* first = parse_command(p);
+    if (!first) {
+        return NULL;
+    }
+    Node* n = first;
+    if (p_peek(p) == T_PIPE) {
+        Node_Vec items = {0};
+        nvec_push(&items, first, p->s);
+        while (!p->err && p_peek(p) == T_PIPE) {
+            ++p->i;
+            p_skip_newlines(p);
+            Node* cmd = parse_command(p);
+            if (!cmd) {
+                return NULL;
+            }
+            nvec_push(&items, cmd, p->s);
+        }
+        n = node_new(p, N_PIPE);
+        n->list.items = items.v;
+        n->list.count = items.count;
+    }
+
+    if (negate) {
+        Node* not = node_new(p, N_NOT);
+        not->one.child = n;
+        n = not;
+    }
+    return n;
+}
+
+[[nodiscard]]
+static Node* parse_and_or(Parser* restrict p)
+{
+    Node* left = parse_pipeline(p);
+    while (left && !p->err && (p_peek(p) == T_AND_IF || p_peek(p) == T_OR_IF)) {
+        enum Node_Type type = p_peek(p) == T_AND_IF ? N_AND : N_OR;
+        ++p->i;
+        p_skip_newlines(p);
+        Node* right = parse_pipeline(p);
+        if (!right) {
+            return NULL;
+        }
+        Node* n = node_new(p, type);
+        n->bin.left = left;
+        n->bin.right = right;
+        left = n;
+    }
+    return p->err ? NULL : left;
+}
+
+/* parse_list
+ * Commands separated by ; & and newlines, up to the end of the list (see p_at_list_end).
+ */
+static Node* parse_list(Parser* restrict p)
+{
+    Node_Vec items = {0};
+    p_skip_newlines(p);
+    while (!p_at_list_end(p)) {
+        Node* n = parse_and_or(p);
+        if (!n) {
+            return NULL;
+        }
+        enum Token tok = p_peek(p);
+        if (tok == T_AMP) {
+            Node* bg = node_new(p, N_BG);
+            bg->one.child = n;
+            n = bg;
+            ++p->i;
+        }
+        else if (tok == T_SEMIC || tok == T_NEWLINE) {
+            ++p->i;
+        }
+        else if (!p_at_list_end(p)) {
+            p_error(p, NULL);
+            return NULL;
+        }
+        nvec_push(&items, n, p->s);
+        p_skip_newlines(p);
+    }
+    if (p->err) {
+        return NULL;
+    }
+    if (items.count == 1) {
+        return items.v[0];
+    }
+    Node* list = node_new(p, N_LIST);
+    list->list.items = items.v;
+    list->list.count = items.count;
+    return list;
+}
+
 Parser_Output parse(Lexemes* restrict lexemes, Arena* restrict scratch)
 {
     assert(lexemes); assert(scratch);
-    if (!lexemes->count) {
-        return (Parser_Output){
-            .parser_errno = PE_NOTHING
-        };
+    Parser p = {.lx = lexemes, .s = scratch};
+
+    p_skip_newlines(&p);
+    if (p_end(&p)) {
+        if (lexemes->incomplete) {
+            return (Parser_Output){.parser_errno = PE_INCOMPLETE, .msg = "syntax error: unexpected end of file"};
+        }
+        return (Parser_Output){.parser_errno = PE_NOTHING};
     }
 
-    Parser_Data data = {
-        .lexemes = lexemes,
-        .stmts = arena_malloc(scratch, 1, Statements),
-        .cur_stmt = stmt_alloc(scratch),
-        .s = scratch,
-        .sb = sb_new(scratch),
-        .cur_cmds = data.cur_stmt->commands
-    };
-    Parser_Internal rv;
+    Node* root = parse_list(&p);
+    if (!p.err && !p_end(&p)) {
+        p_error(&p, NULL); // a closer like fi or ) without its opener
+    }
+    if (!p.err && lexemes->incomplete) { // an unterminated quote: the lexer stopped in the middle of a word
+        p.incomplete = true;
+        p.err = "syntax error: unexpected end of file";
+    }
+    if (p.err) {
+        return (Parser_Output){.parser_errno = p.incomplete ? PE_INCOMPLETE : PE_SYNTAX, .msg = p.err};
+    }
+    if (!root) {
+        return (Parser_Output){.parser_errno = PE_NOTHING};
+    }
+    return (Parser_Output){.root = root};
+}
 
-    for (size_t i = 0; i < lexemes->count; ++i) {
-        rv = parse_token(&data, lexemes, &i);
-        if (rv.parser_errno)
-            return internal_to_output(&rv);
+/* AST copies, for function definitions */
+
+[[nodiscard]]
+static Str str_copy(Str s, Arena* restrict a)
+{
+    if (!s.value) {
+        return s;
+    }
+    char* v = arena_malloc(a, s.length, char);
+    memcpy(v, s.value, s.length);
+    return (Str){.value = v, .length = s.length};
+}
+
+[[nodiscard]]
+static Str* strs_copy(Str* strs, size_t count, Arena* restrict a)
+{
+    if (!strs) {
+        return NULL;
+    }
+    Str* v = arena_malloc(a, count + 1, Str);
+    for (size_t i = 0; i < count; ++i) {
+        v[i] = str_copy(strs[i], a);
+    }
+    return v;
+}
+
+Node* ast_copy(Node* restrict node, Arena* restrict arena)
+{
+    if (!node) {
+        return NULL;
+    }
+    Node* n = arena_malloc(arena, 1, Node);
+    *n = *node;
+
+    n->redirs = NULL;
+    Redir** tail = &n->redirs;
+    for (Redir* r = node->redirs; r; r = r->next) {
+        Redir* c = arena_malloc(arena, 1, Redir);
+        *c = *r;
+        c->target = str_copy(r->target, arena);
+        c->next = NULL;
+        *tail = c;
+        tail = &c->next;
     }
 
-    if (data.cur_cmds->pos > 0) {
-        data.cur_cmds->count = data.cur_cmds->pos;
+    switch (node->type) {
+    case N_CMD:
+        n->cmd.words = strs_copy(node->cmd.words, node->cmd.count, arena);
+        n->cmd.assigns = strs_copy(node->cmd.assigns, node->cmd.assigns_count, arena);
+        break;
+    case N_PIPE:
+    case N_LIST:
+        n->list.items = arena_malloc(arena, node->list.count, Node*);
+        for (size_t i = 0; i < node->list.count; ++i) {
+            n->list.items[i] = ast_copy(node->list.items[i], arena);
+        }
+        break;
+    case N_AND:
+    case N_OR:
+        n->bin.left = ast_copy(node->bin.left, arena);
+        n->bin.right = ast_copy(node->bin.right, arena);
+        break;
+    case N_NOT:
+    case N_BG:
+    case N_GROUP:
+    case N_SUBSHELL:
+        n->one.child = ast_copy(node->one.child, arena);
+        break;
+    case N_IF:
+        n->if_.cond = ast_copy(node->if_.cond, arena);
+        n->if_.then = ast_copy(node->if_.then, arena);
+        n->if_.els = ast_copy(node->if_.els, arena);
+        break;
+    case N_WHILE:
+    case N_UNTIL:
+        n->loop.cond = ast_copy(node->loop.cond, arena);
+        n->loop.body = ast_copy(node->loop.body, arena);
+        break;
+    case N_FOR:
+        n->for_.name = str_copy(node->for_.name, arena);
+        n->for_.words = strs_copy(node->for_.words, node->for_.count, arena);
+        n->for_.body = ast_copy(node->for_.body, arena);
+        break;
+    case N_FOR_ARITH:
+        n->for_arith.init = str_copy(node->for_arith.init, arena);
+        n->for_arith.cond = str_copy(node->for_arith.cond, arena);
+        n->for_arith.step = str_copy(node->for_arith.step, arena);
+        n->for_arith.body = ast_copy(node->for_arith.body, arena);
+        break;
+    case N_ARITH:
+        n->arith.expr = str_copy(node->arith.expr, arena);
+        break;
+    case N_CASE:
+        n->case_.word = str_copy(node->case_.word, arena);
+        n->case_.items = arena_malloc(arena, node->case_.count + 1, Case_Item);
+        for (size_t i = 0; i < node->case_.count; ++i) {
+            Case_Item* src = &node->case_.items[i];
+            n->case_.items[i] = (Case_Item){.patterns = strs_copy(src->patterns, src->count, arena),
+                                            .count = src->count,
+                                            .body = ast_copy(src->body, arena),
+                                            .end = src->end};
+        }
+        break;
+    case N_COND:
+        n->cond.words = strs_copy(node->cond.words, node->cond.count, arena);
+        break;
+    case N_FUNC:
+        n->func.name = str_copy(node->func.name, arena);
+        n->func.body = ast_copy(node->func.body, arena);
+        break;
     }
-
-    if (!data.stmts->head) {
-        data.stmts->head = data.cur_stmt;
-    }
-
-    // no branch is fine, this value not used unless pipes are present.
-    ++data.stmts->pipes_count;
-
-    return (Parser_Output){.output.stmts = data.stmts};
+    return n;
 }

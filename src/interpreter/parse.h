@@ -1,162 +1,154 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
-/* parser.h: Preprocessing of lexer output to produce data in a format ready for the VM to process. */
+/* parse.h: the parser builds a syntax tree (AST) from the lexer's output, exec.c runs it. */
 
 #pragma once
 
 #include "lex.h"
 
-/* enum Ops
- * Represents the bytecodes which get sent to the VM.
+/* Redir_Type
+ * Redirections, on a simple command or on a compound command (if ... fi > out.txt).
  */
-enum Ops : uint8_t {
-    // Default value, indicative of an issue parsing when found during execution
-    OP_NONE = 0,
-    // Constant values
-    OP_CONST,
-    OP_NUM,
-    // Boolean
-    OP_TRUE,                                  // true
-    OP_FALSE,                                 // false
-    // Shell operators
-    OP_PIPE,                                  // |
-    OP_AND,                                   // &&
-    OP_OR,                                    // ||
-    // Arithmetic
-    OP_ARITH,                                 // (( expr )): the string is expr, evaluated when the command runs
-    // Test comparisons
-    OP_EQ_A,                                  // -eq
-    OP_LT_A,                                  // -lt
-    OP_LE_A,                                  // -le
-    OP_GT_A,                                  // -gt
-    OP_GE_A,                                  // -ge
-    // Expansions
-    OP_VARIABLE,                              // (starting with $, $VAR)
-    OP_ASSIGNMENT,                            // (var=val)
-    OP_WORD,                                  // a word expanded when the command runs: "a $b", ~/x, *.c (word.h)
-
-    OP_JUMP,
-    OP_JUMP_IF_FALSE,
-
-    // these could be condensed/removed into fewer ops.
-    // they are not needed by vm, only by parser to characterize tokens.
-    // If Control flow Structures
-    OP_CONDITION_START,                       // [, [[
-    OP_CONDITION_END,                         // ], ]]
-    OP_IF,                                    // if
-    OP_ELSE,                                  // else
-    OP_ELIF,                                  // elif
-    OP_THEN,                                  // then
-    OP_FI,                                    // fi
-    // Loop Control Flow Structures
-    OP_WHILE,                                 // while
-    OP_FOR,                                   // for
-    OP_DO,                                    // do
-    OP_DONE,                                  // done
-    OP_IN,                                    // in
+enum Redir_Type : uint8_t {
+    R_IN,         // [n]<file
+    R_OUT,        // [n]>file
+    R_APPEND,     // [n]>>file
+    R_CLOBBER,    // [n]>|file
+    R_INOUT,      // [n]<>file
+    R_DUP_IN,     // [n]<&m, [n]<&-
+    R_DUP_OUT,    // [n]>&m, [n]>&-
+    R_OUT_ERR,    // &>file
+    R_APPEND_ERR, // &>>file
+    R_HEREDOC,    // [n]<<EOF, [n]<<-EOF: target is the body
+    R_HERESTRING, // [n]<<<word
 };
 
-enum Redirect_Type : uint8_t {
-    RT_NONE = 0,
-    RT_OUT = 3,             // >
-    RT_OUT_APPEND = 4,      // >>
-    RT_IN = 5,              // <
-    RT_IN_APPEND = 6,       // <<
-    RT_ERR = 7,             // 2>
-    RT_ERR_APPEND = 8,      // 2>>
-    RT_OUT_ERR = 9,         // &>
-    RT_OUT_ERR_APPEND = 10, // &>>
+typedef struct Redir Redir;
+struct Redir {
+    enum Redir_Type type;
+    bool quoted; // a here-document whose delimiter was quoted: the body isn't expanded
+    int fd;      // the file descriptor redirected
+    Str target;  // a word, expanded when the redirection is applied (the body for a here-document)
+    Redir* next;
 };
 
-typedef struct Commands Commands;
-struct Commands {
-    size_t pos;
+enum Node_Type : uint8_t {
+    N_CMD,       // a simple command: assignments, words, redirections
+    N_PIPE,      // a | b | c
+    N_AND,       // a && b
+    N_OR,        // a || b
+    N_NOT,       // ! pipeline
+    N_LIST,      // a; b; c (also separated by newlines)
+    N_BG,        // a & : run without waiting
+    N_IF,        // if cond; then ...; elif ...; else ...; fi (elif is an N_IF in els)
+    N_WHILE,     // while cond; do ...; done
+    N_UNTIL,     // until cond; do ...; done
+    N_FOR,       // for NAME in words; do ...; done
+    N_FOR_ARITH, // for ((init; cond; step)); do ...; done
+    N_CASE,      // case word in pattern) ...;; esac
+    N_GROUP,     // { ...; }
+    N_SUBSHELL,  // ( ... )
+    N_ARITH,     // (( expr ))
+    N_COND,      // [[ expr ]]
+    N_FUNC,      // name() compound-command, function name compound-command
+};
+
+typedef struct Node Node;
+
+enum Case_End : uint8_t {
+    CASE_BREAK,       // ;;
+    CASE_FALLTHROUGH, // ;& : run the next item's commands too
+    CASE_CONTINUE,    // ;;& : test the next items' patterns
+};
+
+typedef struct {
+    Str* patterns;
     size_t count;
-    size_t cap;
+    Node* body; // NULL when the item has no commands
+    enum Case_End end;
+} Case_Item;
 
-    enum Ops* ops;
-    Str* strs;
-    Str* keys;
-
-    Commands* next;
-    enum Ops op;
-    enum Ops prev_op;
+struct Node {
+    enum Node_Type type;
+    Redir* redirs; // simple and compound commands
+    union {
+        struct {
+            Str* assigns; // NAME=value
+            size_t assigns_count;
+            Str* words;
+            size_t count;
+        } cmd;
+        struct {
+            Node** items;
+            size_t count;
+        } list; // N_LIST, N_PIPE
+        struct {
+            Node* left;
+            Node* right;
+        } bin; // N_AND, N_OR
+        struct {
+            Node* child;
+        } one; // N_NOT, N_BG, N_GROUP, N_SUBSHELL
+        struct {
+            Node* cond;
+            Node* then;
+            Node* els; // NULL when there's no else
+        } if_;
+        struct {
+            Node* cond;
+            Node* body;
+        } loop; // N_WHILE, N_UNTIL
+        struct {
+            Str name;
+            bool has_in; // for NAME; do: loop over "$@"
+            Str* words;
+            size_t count;
+            Node* body;
+        } for_;
+        struct {
+            Str init;
+            Str cond;
+            Str step;
+            Node* body;
+        } for_arith;
+        struct {
+            Str expr;
+        } arith;
+        struct {
+            Str word;
+            Case_Item* items;
+            size_t count;
+        } case_;
+        struct {
+            Str* words; // the words between [[ and ]], operators like && and ( included as words
+            size_t count;
+        } cond;
+        struct {
+            Str name;
+            Node* body;
+        } func;
+    };
 };
-
-enum Logic_Type {
-    LT_NORMAL = 0,
-    LT_IF_CONDITIONS = 1,
-    LT_IF,
-    LT_ELSE,
-    LT_ELIF_CONDITIONS,
-    LT_ELIF,
-    LT_WHILE,
-    LT_WHILE_CONDITIONS,
-    LT_FOR,
-    LT_FOR_INIT,
-    LT_FOR_EACH_INIT,
-    LT_FOR_CONDITIONS,
-    LT_FOR_INCREMENT,
-};
-
-typedef struct Statement Statement;
-struct Statement {
-    Commands* commands;
-    Statement* right;
-    Statement* left;
-    Statement* prev;
-    enum Logic_Type type;
-};
-
-enum Statements_Type {
-    ST_NORMAL = 0,
-    ST_IF,
-    ST_IF_ELSE,
-    ST_IF_ELIF,
-    ST_IF_ELIF_ELSE,
-    ST_WHILE,
-    ST_FOR,
-    ST_FOR_EACH,
-};
-
-typedef struct {
-    enum Redirect_Type redirect_type;
-    char* redirect_filename;
-    bool is_bg_job;
-    uint8_t pipes_count; // counts the number of commands, not pipes.
-
-    enum Statements_Type type;
-    Statement* head;
-} Statements;
-
-typedef struct {
-    Statement* increment;
-} For_Data;
-
-typedef struct {
-    Lexemes* restrict lexemes;
-    Statements* restrict stmts;
-    Statement* restrict cur_stmt;
-    Statement* restrict prev_stmt;
-    Commands* restrict cur_cmds;
-    For_Data* restrict for_data;
-    Arena* restrict s;
-    Str_Builder* restrict sb;
-} Parser_Data;
 
 enum {
-    PE_NOTHING = 1,
-    PE_INVALID_STMT,
-    PE_MISSING_TOK
+    PE_NOTHING = 1, // no commands: an empty line or only a comment
+    PE_SYNTAX,      // a syntax error, msg says where
+    PE_INCOMPLETE,  // the input ended in the middle of a command (if without fi, a | at the end): more lines needed
 };
 
 typedef struct {
     int parser_errno;
-    union {
-        char* msg;
-        Statements* stmts;
-    } output;
+    const char* msg;
+    Node* root;
 } Parser_Output;
 
-void cmd_realloc_exact(Commands* restrict cmds, Arena* restrict scratch, size_t new_cap);
+/* parse
+ * Build the syntax tree for all the commands in lexemes. Nodes and strings are allocated in scratch.
+ */
+[[nodiscard]]
+Parser_Output parse(Lexemes* restrict lexemes, Arena* restrict scratch);
 
-Parser_Output parse(Lexemes* lexemes, Arena* restrict scratch);
+/* ast_copy
+ * A deep copy of node, with its strings, in arena: function definitions outlive the line they were read from.
+ */
+[[nodiscard]]
+Node* ast_copy(Node* restrict node, Arena* restrict arena);

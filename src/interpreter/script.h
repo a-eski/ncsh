@@ -26,10 +26,8 @@ typedef struct {
 Script script_init(Str source);
 
 /* script_next
- * Get the next complete command: one line, or several lines when a quote, a construct (if/fi, for/while/until ...
- * done, case/esac, { }), a trailing |, &&, || or a trailing backslash continues it on the next line.
- * Comments are removed and the lines are joined into one line the lexer and parser understand:
- * "if true; then\n echo a\nfi" becomes "if true; then echo a; fi".
+ * Get the next complete command: one line, or as many lines as it takes for the parser to see a complete command
+ * (a quote, if ... fi, a trailing | or &&, a here-document's body ...). The lines keep their newlines.
  * Lines with only whitespace or a comment are skipped.
  * Returns: false at the end of the script. Otherwise cmd is the command (null terminated, length includes the null
  * terminator), allocated in scratch.

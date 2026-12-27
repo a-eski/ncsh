@@ -80,6 +80,8 @@ typedef struct {
  * Certain parts of Args are freed in the main shell loop,
  * they live for the lifetime of the main shell loop.
  */
+struct Func_Table; // the shell's functions (exec.c)
+
 typedef struct Shell {
     __pid_t pgid;
 
@@ -107,4 +109,6 @@ typedef struct Shell {
     Processes pcs;
 
     z_Database z_db;
+
+    struct Func_Table* funcs;
 } Shell;

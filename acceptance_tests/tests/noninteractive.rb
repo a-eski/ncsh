@@ -83,8 +83,8 @@ end
 # piped stdout redirection
 def piped_stdout_redirection_test(row)
   assert_check_new_row_noninteractive(row)
-  @tty.send_line_then_sleep('./bin/ncsh -c "ls | sort -r > t2.txt"', SLEEP_TIME)
-  @tty.assert_row_ends_with(row, '"ls | sort -r > t2.txt"')
+  @tty.send_line_then_sleep('./bin/ncsh -c "touch t2.txt && ls | sort -r > t2.txt"', SLEEP_TIME)
+  @tty.assert_row_ends_with(row, '"touch t2.txt && ls | sort -r > t2.txt"')
   row += 1
   assert_check_new_row_noninteractive(row)
   @tty.send_line_then_sleep('./bin/ncsh -c "head -1 t2.txt"', SLEEP_TIME)
@@ -102,8 +102,8 @@ end
 # multiple pipes stdout redirection
 def multiple_piped_stdout_redirection_test(row)
   assert_check_new_row_noninteractive(row)
-  @tty.send_line_then_sleep('./bin/ncsh -c "ls | sort | wc -c > t3.txt"', SLEEP_TIME)
-  @tty.assert_row_ends_with(row, '"ls | sort | wc -c > t3.txt"')
+  @tty.send_line_then_sleep('./bin/ncsh -c "touch t3.txt && ls | sort | wc -c > t3.txt"', SLEEP_TIME)
+  @tty.assert_row_ends_with(row, '"touch t3.txt && ls | sort | wc -c > t3.txt"')
   row += 1
   assert_check_new_row_noninteractive(row)
   @tty.send_line_then_sleep('./bin/ncsh -c "head -1 t3.txt"', SLEEP_TIME)
@@ -121,7 +121,7 @@ end
 # stdout append redirection
 def stdout_redirection_append_test(row)
   assert_check_new_row_noninteractive(row)
-  @tty.send_line_then_sleep('./bin/ncsh -c "ls | sort | wc -c > t3.txt"', SLEEP_TIME)
+  @tty.send_line_then_sleep('./bin/ncsh -c "touch t3.txt && ls | sort | wc -c > t3.txt"', SLEEP_TIME)
   row += 1
   @tty.send_line_then_sleep('./bin/ncsh -c "ls | sort | wc -c >> t3.txt"', SLEEP_TIME)
   row += 1
@@ -173,8 +173,9 @@ def piped_stdin_redirection_test(row)
   @tty.assert_row_ends_with(row, './bin/ncsh -c "ls > t2.txt"')
   row += 1
   assert_check_new_row_noninteractive(row)
-  @tty.send_line_then_sleep('./bin/ncsh -c "sort | wc -c < t2.txt"', SLEEP_TIME)
-  @tty.assert_row_ends_with(row, './bin/ncsh -c "sort | wc -c < t2.txt"')
+  # a redirection belongs to its command, like bash: < goes on sort, the first command
+  @tty.send_line_then_sleep('./bin/ncsh -c "sort < t2.txt | wc -c"', SLEEP_TIME)
+  @tty.assert_row_ends_with(row, './bin/ncsh -c "sort < t2.txt | wc -c"')
   row += 1
   @tty.assert_row(row, (WC_C_LENGTH_NO_LOCAL_FILES.to_i + 't2.txt'.length + 1).to_s)
   row += 1
@@ -191,10 +192,10 @@ def multiple_piped_stdin_redirection_test(row)
   @tty.send_line_then_sleep('./bin/ncsh -c "ls > t3.txt"', SLEEP_TIME)
   @tty.assert_row_ends_with(row, './bin/ncsh -c "ls > t3.txt"')
   row += 1
-  @tty.send_line_then_sleep("./bin/ncsh -c 'sort | head -1 | wc -l < t3.txt'", SLEEP_TIME)
-  @tty.assert_row_ends_with(row, "./bin/ncsh -c 'sort | head -1 | wc -l < t3.txt'")
+  @tty.send_line_then_sleep("./bin/ncsh -c 'sort < t3.txt | head -1 | wc -l'", SLEEP_TIME)
+  @tty.assert_row_ends_with(row, "./bin/ncsh -c 'sort < t3.txt | head -1 | wc -l'")
   row += 1
-  @tty.assert_row(row, '13')
+  @tty.assert_row(row, '1')
   row += 1
   assert_check_new_row_noninteractive(row)
   @tty.send_line('./bin/ncsh -c "rm t3.txt"')

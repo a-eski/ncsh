@@ -33,7 +33,6 @@
 #include "z/fzf.c"
 #include "z/z.c"
 
-#include "interpreter/expand.c"
 #include "interpreter/interpreter.c"
 #include "interpreter/lex.c"
 #include "interpreter/parse.c"
@@ -47,10 +46,8 @@
 #include "io/prompt.c"
 
 #include "interpreter/builtins.c"
-#include "interpreter/pipe.c"
-#include "interpreter/redirection.c"
-#include "interpreter/vm_math.c"
-#include "interpreter/vm.c"
+#include "interpreter/test.c"
+#include "interpreter/exec.c"
 
 #include "alias.c"
 #include "arena.c"

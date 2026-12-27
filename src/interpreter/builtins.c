@@ -25,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "vm_types.h"
+#include "builtins.h"
 #include "../alias.h"
 #include "../arena.h"
 #include "../defines.h"
@@ -39,7 +39,7 @@
 
 /* External values */
 extern jmp_buf env_jmp_buf;      // from main.c, used on unrecoverable failures
-extern int vm_output_fd; // from vm.c, used as fd for writing to stdout
+extern int vm_output_fd; // from exec.c, used as fd for writing to stdout
 
 /* Shared builtins data and functions */
 static long unsigned int builtins_disabled_state = 0;
@@ -1008,18 +1008,13 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell)
  * A non-numeric argument is an error, and like bash the shell still exits, with status 2.
  */
 [[nodiscard]]
-static int builtins_exit_status(Vm_Data* restrict vm, Shell* restrict shell)
+static int builtins_exit_status(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
-    Str* arg = vm->cmds->strs + 1;
-    if (vm->cmds->count < 2 || !arg->value || !*arg->value) {
-        // the first command of this line: the last command ran on an earlier line
-        if (vm->command_position == 0) {
-            return shell->status;
-        }
-        return vm->status < 0 ? EXIT_FAILURE : vm->status & 0xFF;
+    if (argc < 2 || !argv[1].value || !*argv[1].value) {
+        return shell->status;
     }
 
-    const char* c = arg->value;
+    const char* c = argv[1].value;
     bool negative = *c == '-';
     if (*c == '-' || *c == '+') {
         ++c;
@@ -1030,7 +1025,7 @@ static int builtins_exit_status(Vm_Data* restrict vm, Shell* restrict shell)
         n = n * 10 + (*c - '0');
     }
     if (!digits || *c) {
-        tty_fprintln(stderr, "ncsh: exit: %s: numeric argument required", arg->value);
+        tty_fprintln(stderr, "ncsh: exit: %s: numeric argument required", argv[1].value);
         return 2;
     }
     return (int)((negative ? -n : n) & 0xFF);
@@ -1047,10 +1042,10 @@ static bool builtins_is_exit(Str cmd)
  * Without arguments, prints the shell's variables.
  */
 [[nodiscard]]
-static int builtins_set(Commands* restrict cmds, Shell* restrict shell)
+static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     size_t i = 1;
-    if (cmds->count < 2) {
+    if (argc < 2) {
         for (size_t k = 0; k < var_size; ++k) {
             Var* var = &shell->vars->vals[k];
             if (!shell->vars->keys[k].value || var->type == V_EMPTY) {
@@ -1066,18 +1061,18 @@ static int builtins_set(Commands* restrict cmds, Shell* restrict shell)
         return EXIT_SUCCESS;
     }
 
-    if (estrcmp(cmds->strs[1], Str_Lit("--"))) {
+    if (estrcmp(argv[1], Str_Lit("--"))) {
         i = 2;
     }
-    else if (cmds->strs[1].value[0] == '-' || cmds->strs[1].value[0] == '+') {
-        tty_fprintln(stderr, "ncsh: set: %s: options are not supported yet", cmds->strs[1].value);
+    else if (argv[1].value[0] == '-' || argv[1].value[0] == '+') {
+        tty_fprintln(stderr, "ncsh: set: %s: options are not supported yet", argv[1].value);
         return 2;
     }
 
-    size_t count = cmds->count > i ? cmds->count - i : 0;
+    size_t count = argc > i ? argc - i : 0;
     Str* params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
     for (size_t k = 0; k < count; ++k) {
-        params[k] = *estrdup(&cmds->strs[i + k], &shell->arena);
+        params[k] = *estrdup(&argv[i + k], &shell->arena);
     }
     shell->params = params;
     shell->params_count = count;
@@ -1088,15 +1083,15 @@ static int builtins_set(Commands* restrict cmds, Shell* restrict shell)
  * shift [N]: drop the first N positional parameters (1 by default). Status 1 when there aren't N.
  */
 [[nodiscard]]
-static int builtins_shift(Commands* restrict cmds, Shell* restrict shell)
+static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     size_t n = 1;
-    if (cmds->count > 1) {
-        if (!estrisnum(cmds->strs[1]) || cmds->strs[1].value[0] == '-') {
-            tty_fprintln(stderr, "ncsh: shift: %s: numeric argument required", cmds->strs[1].value);
+    if (argc > 1) {
+        if (!estrisnum(argv[1]) || argv[1].value[0] == '-') {
+            tty_fprintln(stderr, "ncsh: shift: %s: numeric argument required", argv[1].value);
             return 2;
         }
-        n = (size_t)strtoul(cmds->strs[1].value, NULL, 10);
+        n = (size_t)strtoul(argv[1].value, NULL, 10);
     }
     if (n > shell->params_count) {
         return EXIT_FAILURE;
@@ -1108,76 +1103,93 @@ static int builtins_shift(Commands* restrict cmds, Shell* restrict shell)
 
 #define BUILTINS_INTERACTIVE_ONLY_MESSAGE "ncsh: %s: only available in interactive mode"
 
-bool builtins_check_and_run(Vm_Data* restrict vm, Shell* restrict shell, Arena* restrict scratch)
+static const char* builtins_extra[] = {Z, NCSH_HISTORY, NCSH_ALIAS, "set", "shift", NCSH_UNSET};
+
+bool builtins_is(Str name)
 {
-    if (shell) {
-        if (builtins_is_exit(vm->cmds->strs[0]) && !(builtins_disabled_state & BF_EXIT)) {
-            vm->status = builtins_exit_status(vm, shell);
-            shell->status = vm->status;
-            shell->exit_requested = true;
-            vm->end = true; // don't run the rest of the line
-            return true;
-        }
-
-        if (estrcmp(vm->cmds->strs[0], Str_Lit(Z))) {
-            if (!shell->interactive) { // the z database is only loaded in interactive mode
-                tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, vm->cmds->strs[0].value);
-                vm->status = EXIT_FAILURE;
-                return true;
-            }
-            vm->status = builtins_z(&shell->z_db, vm->cmds->strs, &shell->arena, scratch);
-            return true;
-        }
-
-        if (estrcmp(vm->cmds->strs[0], Str_Lit(NCSH_HISTORY))) {
-            if (builtins_disabled_state & BF_HISTORY) {
+    if (!name.value) {
+        return false;
+    }
+    if (builtins_is_exit(name)) {
+        return !(builtins_disabled_state & BF_EXIT);
+    }
+    for (size_t i = 0; i < sizeof(builtins_extra) / sizeof(builtins_extra[0]); ++i) {
+        if (!strcmp(name.value, builtins_extra[i])) {
+            if ((i == 1 && builtins_disabled_state & BF_HISTORY) || (i == 2 && builtins_disabled_state & BF_ALIAS) ||
+                (i == 5 && builtins_disabled_state & BF_UNSET)) {
                 return false;
             }
-            if (!shell->interactive) { // history is only loaded in interactive mode
-                tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, vm->cmds->strs[0].value);
-                vm->status = EXIT_FAILURE;
-                return true;
-            }
-            vm->status = builtins_history(vm->cmds->strs);
             return true;
         }
+    }
+    for (size_t i = 0; i < builtins_count; ++i) {
+        if (estrcmp(name, builtins[i].str)) {
+            return !(builtins_disabled_state & builtins[i].flag);
+        }
+    }
+    return false;
+}
 
-        if (estrcmp(vm->cmds->strs[0], Str_Lit(NCSH_ALIAS))) {
-            if (builtins_disabled_state & BF_ALIAS) {
-                return false;
-            }
-            vm->status = builtins_alias(vm->cmds->strs, &shell->arena);
-            return true;
-        }
+bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch,
+                  int* restrict status)
+{
+    assert(argv); assert(argc); assert(status);
+    if (!builtins_is(argv[0])) {
+        return false;
+    }
 
-        if (estrcmp(vm->cmds->strs[0], Str_Lit("set"))) {
-            vm->status = builtins_set(vm->cmds, shell);
-            return true;
-        }
+    if (builtins_is_exit(argv[0])) {
+        *status = builtins_exit_status(argv, argc, shell);
+        shell->status = *status;
+        shell->exit_requested = true;
+        return true;
+    }
 
-        if (estrcmp(vm->cmds->strs[0], Str_Lit("shift"))) {
-            vm->status = builtins_shift(vm->cmds, shell);
+    if (estrcmp(argv[0], Str_Lit(Z))) {
+        if (!shell->interactive) { // the z database is only loaded in interactive mode
+            tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, argv[0].value);
+            *status = EXIT_FAILURE;
             return true;
         }
+        *status = builtins_z(&shell->z_db, argv, &shell->arena, scratch);
+        return true;
+    }
 
-        if (estrcmp(vm->cmds->strs[0], Str_Lit(NCSH_UNSET))) {
-            if (builtins_disabled_state & BF_UNSET) {
-                return false;
-            }
-            vm->status = builtins_unset(vm->cmds->strs, shell);
+    if (estrcmp(argv[0], Str_Lit(NCSH_HISTORY))) {
+        if (!shell->interactive) { // history is only loaded in interactive mode
+            tty_fprintln(stderr, BUILTINS_INTERACTIVE_ONLY_MESSAGE, argv[0].value);
+            *status = EXIT_FAILURE;
             return true;
         }
+        *status = builtins_history(argv);
+        return true;
+    }
+
+    if (estrcmp(argv[0], Str_Lit(NCSH_ALIAS))) {
+        *status = builtins_alias(argv, &shell->arena);
+        return true;
+    }
+
+    if (estrcmp(argv[0], Str_Lit("set"))) {
+        *status = builtins_set(argv, argc, shell);
+        return true;
+    }
+
+    if (estrcmp(argv[0], Str_Lit("shift"))) {
+        *status = builtins_shift(argv, argc, shell);
+        return true;
+    }
+
+    if (estrcmp(argv[0], Str_Lit(NCSH_UNSET))) {
+        *status = builtins_unset(argv, shell);
+        return true;
     }
 
     for (size_t i = 0; i < builtins_count; ++i) {
-        if (estrcmp(vm->cmds->strs[0], builtins[i].str)) {
-            if (builtins_disabled_state & builtins[i].flag) {
-                return false;
-            }
-            vm->status = (*builtins[i].func)(vm->cmds->strs);
+        if (estrcmp(argv[0], builtins[i].str)) {
+            *status = (*builtins[i].func)(argv);
             return true;
         }
     }
-
     return false;
 }

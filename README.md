@@ -170,10 +170,14 @@ ncsh < script.sh                   # run a script from stdin
 * Words are expanded like bash: quotes, `$VAR`, `${VAR:-default}` and the other `${}` forms, `$(command)`,
   `$((1 + 2))`, field splitting and globbing. Differences that are left are tracked in [BASH_PARITY.md](BASH_PARITY.md).
 
-Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): `if` and `for` bodies can only have one
-command (`while` bodies can have several), and scripts read from stdin are read completely before running.
+* `if`, `while`, `until`, `for`, `case`, functions, `{ }`, `( )`, here-documents, `[[ ]]`, and redirections on any
+  command work like bash.
+
+Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): `set -e` and the other `set` options, and
+scripts read from stdin are read completely before running.
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
+Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.
 
 ## Installation
 

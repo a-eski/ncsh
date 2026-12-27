@@ -57,7 +57,7 @@ spaces. So `"a  b"` becomes `a b`, `a"b"c` becomes three arguments, `'a;b'` beco
 treated as an assignment. Variables are only ncsh variables: `$HOME` and other environment variables don't expand.
 
 The fix is a real **word**. The lexer splits only on unquoted blanks and operators (`| & ; ( ) < >`). A word keeps
-its quotes, backslashes, and `$` expressions raw, so `a"b c"$X` is one token. The VM expands each word every time
+its quotes, backslashes, and `$` expressions raw, so `a"b c"$X` is one token. The executor expands each word every time
 the command runs, in bash's order:
 
 1. tilde expansion
@@ -133,24 +133,41 @@ The parsed commands aren't modified, so loops expand their words again on every 
 
 ## Step 3: language
 
-- [ ] any number of commands in `if`, `elif`, `else` and `for` bodies (`while` already allows several)
-- [ ] nested constructs anywhere a command can go, `{ ...; }` groups, `( ... )` subshells
-- [ ] `!` pipelines, `until` loops, `break`/`continue` (with N)
-- [ ] `case ... esac`
-- [ ] functions: `name() { ...; }`, `function name { ...; }`, `return`, `local`, `$1`.. inside functions
-- [ ] here-documents: `<<EOF`, `<<-EOF`, `<<'EOF'`; here-strings `<<<` (bash)
-- [ ] redirections per command, not per statement: `n>file`, `n>&m`, `n<&-`, `<>`, more than one per command
-- [ ] `set` (`-e`, `-u`, `-x`, `-o pipefail`), `unset`, `export`, `readonly`, `shift`
-- [ ] `.`/`source`, `eval`, `exec`, `command`, `type`, `wait`, `read` (`-r`, `-p`, `IFS=`)
+The parser builds a syntax tree (`parse.c`, the node types are in `parse.h`) and `exec.c` runs it recursively. It
+replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `expand.c`, `pipe.c`,
+`redirection.c`), which couldn't nest constructs or have more than one command in most bodies.
+
+- [x] syntax tree parser and executor
+  * reserved words are recognized by the parser where a command starts, newlines separate commands like `;`
+  * a script is split into commands by asking the parser whether more lines are needed (`script.c`), so newlines
+    are kept (here-documents need them)
+  * pipelines run all their commands at once, in one process group with job control: `yes | head` ends instead of
+    waiting for `yes`
+- [x] any number of commands in `if`, `elif`, `else`, `for`, `while` bodies
+- [x] nested constructs anywhere a command can go, `{ ...; }` groups, `( ... )` subshells
+- [x] `!` pipelines, `until` loops, `break`/`continue` (with N)
+- [x] `case ... esac`, with `|` patterns, quoted patterns matched literally, `;;&`
+- [x] functions: `name() { ...; }`, `function name { ...; }`, `return`, `local`, `$1`.. inside functions
+- [x] here-documents: `<<EOF`, `<<-EOF`, `<<'EOF'`; here-strings `<<<` (bash)
+- [x] redirections per command, on compound commands too: `n>file`, `n>&m`, `n<&-`, `<>`, `>|`, `&>`, several per
+  command, `exec 3>file`
+  * **Breaking:** `sort | wc -c < file` redirects `wc`, like bash, not the whole line
+- [x] `test` and `[` (`test.c`, POSIX rules by argument count, `-a -o ! ( )`, file tests), and `[[ ]]` with `&&`,
+  `||`, `!`, `( )`, `==`/`!=` patterns, `=~`, arithmetic operands for `-eq` and the others
+- [x] `.`/`source`, `eval`, `exec`, `command` (`-v`), `type`, `wait`, `read` (`-r`, `-p`, `IFS=`), `export`
+- [x] `NAME=value` before a builtin or function applies only while it runs
+- [ ] `set` (`-e`, `-u`, `-x`, `-o pipefail`), `readonly`
 - [ ] `$-` with the `set` options
 - [ ] `$PIPESTATUS`, `$LINENO`, `$RANDOM`, `$SECONDS` (bash)
 - [ ] scripts on stdin are read and run command by command, not read completely first (needed for `read` in scripts)
+- [ ] `;&` in `case`, `type` printing a function's body
 
 ## Step 4: ported pieces
 
 - [ ] pattern matching (`strmatch`): `case`, `${x#p}`, `[[ == ]]`, extglob later
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
-- [ ] `test`, `[`, `[[ ]]` with `-f -d -z -n = != < >`, `&&`/`||`/`!` inside `[[ ]]`, `=~`
+- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`). Still to do: `[[ =~ ]]` treats quoted parts of the regex as
+  regex, and `BASH_REMATCH`
 - [ ] `printf` builtin
 - [ ] brace expansion: `{a,b}`, `{1..10}`
 
@@ -164,18 +181,18 @@ The parsed commands aren't modified, so loops expand their words again on every 
 ## Memory
 
 Variables, functions, aliases, and the job table are long-lived and get reassigned and unset, which doesn't fit a
-bump arena. Values reassigned in a loop are never reclaimed. Give these their own allocation (a free list, or one
-allocation per table) before functions land in step 3.
+bump arena. Values reassigned in a loop are never reclaimed, and neither is a function's body when it's redefined
+(bodies are copied into the shell arena, they outlive the line that defined them). Give these their own allocation
+(a free list, or one allocation per table).
 
-Loops: the VM expands each command into the back half of scratch and resets it after the command (2a), so a
-`while` loop can run 300,000 times. Still to do: very large expansions run out of scratch (16MB, half for a command),
-like `for i in $(seq 100000)`, and every assignment in a loop leaves its old value in the shell arena.
+Loops: the executor takes the scratch arena by value, so whatever a command expands is dropped when it finishes. A
+`while` loop runs 300,000 times in 0.2s, and `for i in $(seq 100000)` works. Every assignment in a loop still leaves
+its old value in the shell arena.
 
 ## Known differences, not scheduled yet
 
-* `if [ $X = foo ]`: conditions run their words as a command, so string comparisons in `[ ]` don't work. `test`
-  arrives in step 4.
-* The interactive line editor's handling of multi-line input.
+* The interactive line editor's handling of multi-line input: `if true; then` on its own is a syntax error at the
+  prompt instead of asking for more lines.
 
 ## ncsh behavior that changed for parity
 
@@ -183,3 +200,6 @@ like `for i in $(seq 100000)`, and every assignment in a loop leaves its old val
 * Backticks run a command: `` echo `hello` `` used to print `hello`.
 * `for ... do echo $i done` (no `;` before `done`) used to work. Like bash, `done` there is an argument now.
 * `X = 1` used to assign. Like bash, it runs a command named `X`.
+* Redirections belong to the command they're written on: `sort | wc -c < file` used to redirect the whole line.
+* `[ ... ]` is the `test` command: `if [ true ]` is true because `true` is a non-empty string, it used to run `true`.
+* `ls & ss` runs `ls` in the background and then `ss`, it used to be a syntax error.

@@ -47,6 +47,20 @@ bool word_expand(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* 
 [[nodiscard]]
 Str* word_expand_str(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* restrict scratch);
 
+/* word_expand_heredoc
+ * A here-document's body: parameter, command and arithmetic expansion, backslashes escape $ ` \ and newlines.
+ * Returns: the body (allocated in scratch), or NULL when expansion failed (the error was printed).
+ */
+[[nodiscard]]
+Str* word_expand_heredoc(Str body, Shell* restrict shell, Arena* restrict scratch);
+
+/* word_expand_pattern
+ * Expand word into an fnmatch pattern: quoted characters are escaped so they match themselves (case, [[ == ]]).
+ * Returns: the pattern (allocated in scratch), or NULL when expansion failed.
+ */
+[[nodiscard]]
+Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratch);
+
 /* word_arith
  * (( expr )): expand expr like in double quotes ($X, $(cmd)), then evaluate it (arith.h).
  * Returns: false on an error (printed). Otherwise the value is in out.

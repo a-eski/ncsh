@@ -52,6 +52,7 @@ typedef struct {
     Arena* scratch;
     bool failed;
     bool assign_value; // the word is an assignment's value
+    bool heredoc;      // a here-document's body: like double quotes, but a " is just a "
     int status;        // exit status when failed, 1 unless set
 } Wctx;
 
@@ -1241,6 +1242,11 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
         }
 
         if (c == '"') {
+            if (ctx->heredoc) {
+                wb_push(out, '"', M_QUOTED);
+                ++i;
+                continue;
+            }
             if (in_dq) { // quotes inside "${X:-"a"}": already quoted
                 ++i;
                 continue;
@@ -1265,7 +1271,7 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
                 i += 2;
                 continue;
             }
-            if (dq && next != '$' && next != '`' && next != '"' && next != '\\') {
+            if (dq && next != '$' && next != '`' && (next != '"' || ctx->heredoc) && next != '\\') {
                 wb_push(out, '\\', M_QUOTED); // in double quotes a backslash only escapes $ ` " and itself
                 ++i;
                 continue;
@@ -1339,10 +1345,25 @@ static void field_end(Wbuf* restrict b, size_t start, size_t end, bool split, Fi
 {
     bool pattern = false;
     if (split) {
-        for (size_t i = start; i < end; ++i) {
-            if ((b->m[i] == M_LIT || b->m[i] == M_EXP) && (b->c[i] == '*' || b->c[i] == '?' || b->c[i] == '[')) {
+        for (size_t i = start; i < end && !pattern; ++i) {
+            if (b->m[i] != M_LIT && b->m[i] != M_EXP) {
+                continue;
+            }
+            if (b->c[i] == '*' || b->c[i] == '?') {
                 pattern = true;
-                break;
+            }
+            else if (b->c[i] == '[') {
+                // a bracket expression needs its ]: [ alone (the test command) isn't a pattern, and isn't globbed
+                size_t k = i + 1;
+                if (k < end && (b->c[k] == '!' || b->c[k] == '^')) {
+                    ++k;
+                }
+                if (k < end && b->c[k] == ']') {
+                    ++k; // a ] right after [ is part of the set
+                }
+                for (; k < end && !pattern; ++k) {
+                    pattern = b->c[k] == ']' && b->m[k] <= M_EXP;
+                }
             }
         }
     }
@@ -1470,6 +1491,39 @@ bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_
         return false;
     }
     return true;
+}
+
+Str* word_expand_heredoc(Str body, Shell* restrict shell, Arena* restrict scratch)
+{
+    assert(shell); assert(scratch);
+    Wctx ctx = {.sh = shell, .scratch = scratch, .heredoc = true};
+    Wbuf b;
+    wb_init(&b, scratch, body.length * 2);
+    expand_text(&ctx, &b, body.value, word_str_len(body), true, false);
+    if (ctx.failed) {
+        shell->status = ctx.status ? ctx.status : EXIT_FAILURE;
+        return NULL;
+    }
+    Str* s = arena_malloc(scratch, 1, Str);
+    *s = wb_to_str(&b, scratch);
+    return s;
+}
+
+Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratch)
+{
+    assert(shell); assert(scratch);
+    Wctx ctx = {.sh = shell, .scratch = scratch};
+    Wbuf b;
+    wb_init(&b, scratch, word.length * 2);
+    expand_text(&ctx, &b, word.value ? word.value : "", word_str_len(word), false, true);
+    if (ctx.failed) {
+        shell->status = ctx.status ? ctx.status : EXIT_FAILURE;
+        return NULL;
+    }
+    char* pattern = wb_to_pattern(&b, 0, b.len, scratch);
+    Str* s = arena_malloc(scratch, 1, Str);
+    *s = (Str){.value = pattern, .length = strlen(pattern) + 1};
+    return s;
 }
 
 Str* word_expand_str(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* restrict scratch)

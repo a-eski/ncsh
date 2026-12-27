@@ -10,48 +10,12 @@
 #include <unistd.h>
 
 #include "../defines.h" // used for macros like EXIT_FAILURE_CONTINUE
+#include "exec.h"
 #include "interpreter.h"
 #include "lex.h"
 #include "parse.h"
 #include "script.h"
-#include "vm.h"
 #include "../ttyio/ttyio.h"
-
-/* interpreter_segment_end
- * Find the end of the part of the line starting at start: the next ';' that isn't inside parentheses
- * (for ((i = 0; i < 3; i++))), or an if/fi, for/done or while/done construct (those use ';' in their own syntax).
- * A ';' in quotes or in $( ) is part of a word, not a lexeme of its own.
- * Returns: index of the ';', or lexemes->count when there isn't one.
- */
-[[nodiscard]]
-static size_t interpreter_segment_end(Lexemes* restrict lexemes, size_t start)
-{
-    int depth = 0;
-    for (size_t i = start; i < lexemes->count; ++i) {
-        enum Token op = lexemes->ops[i];
-        switch (op) {
-        case T_IF:
-        case T_FOR:   // for and while open the construct: for ((;;)); do has a ';' before do
-        case T_WHILE:
-        case T_O_PARAN:
-            ++depth;
-            break;
-        case T_FI:
-        case T_DONE:
-        case T_C_PARAN:
-            --depth;
-            break;
-        case T_SEMIC:
-            if (depth <= 0) {
-                return i;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-    return lexemes->count;
-}
 
 [[nodiscard]]
 int interpreter_run(Shell* restrict shell, Arena scratch)
@@ -64,42 +28,21 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
         return EXIT_SYNTAX_ERROR;
     }
 
-    // a line can be several commands separated by ';' (echo a; echo b), each parsed on its own.
-    // parse all of them before running any, like other shells: a syntax error anywhere runs nothing.
-    size_t segments_count = 0;
-    for (size_t start = 0; start < lexemes.count; start = interpreter_segment_end(&lexemes, start) + 1) {
-        ++segments_count;
-    }
-    if (!segments_count) { // empty line or only a comment
+    // the whole line is parsed before anything runs, like other shells: a syntax error anywhere runs nothing
+    Parser_Output parsed = parse(&lexemes, &scratch);
+    if (parsed.parser_errno == PE_NOTHING) { // empty line or only a comment
         return EXIT_SUCCESS;
     }
-
-    Statements** segments = arena_malloc(&scratch, segments_count, Statements*);
-    size_t n = 0;
-    for (size_t start = 0; start < lexemes.count;) {
-        size_t end = interpreter_segment_end(&lexemes, start);
-        Lexemes segment = {.count = end - start, .ops = lexemes.ops + start, .strs = lexemes.strs + start};
-        start = end + 1;
-
-        Parser_Output parse_rv = parse(&segment, &scratch);
-        if (parse_rv.parser_errno == PE_NOTHING) { // empty, like after a trailing ';'
-            continue;
-        }
-        if (parse_rv.parser_errno) {
-            tty_fprintln(stderr, "ncsh parser: %s", parse_rv.output.msg);
-            shell->status = 2; // syntax error, like other shells
-            return EXIT_SYNTAX_ERROR;
-        }
-        segments[n++] = parse_rv.output.stmts;
+    if (parsed.parser_errno) {
+        tty_fprintln(stderr, "ncsh parser: %s", parsed.msg);
+        shell->status = 2; // syntax error, like other shells
+        return EXIT_SYNTAX_ERROR;
+    }
+    if (lexemes.heredoc_eof) {
+        tty_fprintln(stderr, "ncsh: warning: here-document delimited by end-of-file");
     }
 
-    for (size_t i = 0; i < n; ++i) {
-        int rv = vm_execute(segments[i], shell, &scratch);
-        if (rv == EXIT_SUCCESS_END || rv == EXIT_FAILURE) { // the exit builtin, or an unrecoverable failure
-            return rv;
-        }
-    }
-    return EXIT_SUCCESS;
+    return exec_run(parsed.root, shell, scratch);
 }
 
 int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)

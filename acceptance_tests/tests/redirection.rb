@@ -22,11 +22,13 @@ def basic_stdout_redirection_test(row)
   row
 end
 
+# the file is created first: a redirection on the last command of a pipeline is opened when that command starts,
+# like bash, so whether ls lists it would depend on timing
 def piped_stdout_redirection_test(row)
   assert_check_new_row(row)
   file = 't2.txt'
-  @tty.send_line_then_sleep("ls | sort -r > #{file}", SLEEP_TIME)
-  @tty.assert_row_ends_with(row, "ls | sort -r > #{file}")
+  @tty.send_line_then_sleep("touch #{file} && ls | sort -r > #{file}", SLEEP_TIME)
+  @tty.assert_row_ends_with(row, "touch #{file} && ls | sort -r > #{file}")
   row += 1
   @tty.assert_file_exists(file)
   @tty.assert_file_contains(file, HEAD_ONE_ITEM)
@@ -47,8 +49,8 @@ end
 def multiple_piped_stdout_redirection_test(row)
   assert_check_new_row(row)
   file = 't3.txt'
-  @tty.send_line_then_sleep("ls | sort | wc -c > #{file}", SLEEP_TIME)
-  @tty.assert_row_ends_with(row, "ls | sort | wc -c > #{file}")
+  @tty.send_line_then_sleep("touch #{file} && ls | sort | wc -c > #{file}", SLEEP_TIME)
+  @tty.assert_row_ends_with(row, "touch #{file} && ls | sort | wc -c > #{file}")
   row += 1
   @tty.assert_file_exists(file)
   len = (WC_C_LENGTH.to_i + file.length + 1).to_s
@@ -70,7 +72,7 @@ end
 def stdout_redirection_append_test(row)
   assert_check_new_row(row)
   file = 't3.txt'
-  @tty.send_line_then_sleep("ls | sort | wc -c > #{file}", SLEEP_TIME)
+  @tty.send_line_then_sleep("touch #{file} && ls | sort | wc -c > #{file}", SLEEP_TIME)
   row += 1
   @tty.send_line_then_sleep("ls | sort | wc -c >> #{file}", SLEEP_TIME)
   row += 1
@@ -129,8 +131,9 @@ def piped_stdin_redirection_test(row)
   @tty.assert_file_contains(file, LS_FIRST_ITEM)
   @tty.assert_file_has_line_count(file, LS_ITEMS)
   assert_check_new_row(row)
-  @tty.send_line_then_sleep("sort | wc -c < #{file}", SLEEP_TIME)
-  @tty.assert_row_ends_with(row, "sort | wc -c < #{file}")
+  # a redirection belongs to its command, like bash: < goes on sort, the first command
+  @tty.send_line_then_sleep("sort < #{file} | wc -c", SLEEP_TIME)
+  @tty.assert_row_ends_with(row, "sort < #{file} | wc -c")
   row += 1
   @tty.assert_row_starts_with(row, (WC_C_LENGTH.to_i + file.length + 1).to_s)
   row += 1
@@ -150,8 +153,8 @@ def multiple_piped_stdin_redirection_test(row)
   @tty.assert_file_exists(file)
   @tty.assert_file_contains(file, LS_FIRST_ITEM)
   @tty.assert_file_has_line_count(file, LS_ITEMS)
-  @tty.send_line_then_sleep("sort | head -1 | wc -l < #{file}", SLEEP_TIME)
-  @tty.assert_row_ends_with(row, "sort | head -1 | wc -l < #{file}")
+  @tty.send_line_then_sleep("sort < #{file} | head -1 | wc -l", SLEEP_TIME)
+  @tty.assert_row_ends_with(row, "sort < #{file} | head -1 | wc -l")
   row += 1
   @tty.assert_row(row, '1')
   row += 1

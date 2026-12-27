@@ -42,7 +42,8 @@ def operators_invalid_syntax_last_position_test(row)
 end
 
 def operators_invalid_syntax_not_last_position_test(row)
-  row = assert_check_syntax_error(row, 'ls & ss') # background job not in last position
+  # ls & ss is two commands, like bash: ls in the background, then ss. & & is a syntax error
+  row = assert_check_syntax_error(row, 'ls & & ss')
   test_passed('Invalid syntax not in last position test')
   row
 end

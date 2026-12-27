@@ -1,2528 +1,394 @@
-#include <assert.h>
+/* parse_tests.c: tests for the parser (parse.c): the syntax tree for each construct, syntax errors, and input that
+ * needs more lines. */
+
 #include <stdio.h>
-#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "../etest.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/parse.h"
 #include "../lib/arena_test_helper.h"
-#include "../lib/test_defines.h"
 
-static char** envp_ptr;
-
-/* tests start */
-// found by fuzz_parse: '' used to read before the start of the string builder
-void parse_empty_quotes_test()
+static Parser_Output parse_str(const char* input, Arena* scratch)
 {
-    SCRATCH_ARENA_TEST_SETUP;
+    Lexemes lexemes = {0};
+    lex(Str_Get((char*)input), &lexemes, scratch);
+    return parse(&lexemes, scratch);
+}
 
-    char* lines[] = {"echo ''", "echo \"\"", "''", "echo '' a",
-                     // found by fuzz_vm_math: empty strings inside quotes
-                     "-+\042-+\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\223]\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\223]\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042\042 z$**\042\042\042\042\042\042\042\223]\0421"};
-    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
-        Str line = Str_Get(lines[i]);
-        Lexemes lexemes = {0};
-        lex(line, &lexemes, &scratch_arena);
-        auto res = parse(&lexemes, &scratch_arena);
-        (void)res; // not crashing is the test, ASAN/UBSAN catch out of bounds reads
+// a simple command with these words
+static bool is_cmd(Node* n, size_t count, const char** words)
+{
+    if (!n || n->type != N_CMD || n->cmd.count != count) {
+        printf("expected a command with %zu words\n", count);
+        return false;
     }
-
-    Str line = Str_Lit("echo ''");
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-    eassert(!res.parser_errno);
-    auto cmds = res.output.stmts->head->commands;
-    eassert(!strcmp(cmds->strs[0].value, "echo"));
-    eassert(!strcmp(cmds->strs[1].value, "''")); // one word, expanded to an empty argument when the command runs
-    eassert(cmds->ops[1] == OP_WORD);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-// found by fuzz_expand: growing the commands copied past the old arrays, and commands inside if/while bodies never grew
-void parse_many_args_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    char* lines[] = {
-        ("echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 "
-        "a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 a39 a40 a41 a42 a43 a44 a45 a46 a47 a48 a49 a50 a51 a52 a53"),
-        ("if [ 1 -eq 1 ]; then echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 "
-        "a24 a25 a26 a27 a28 a29 a30 a31 a32; fi"),
-        ("while [ 1 -eq 2 ]; do echo a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 "
-        "a23 a24 a25 a26 a27 a28 a29 a30 a31 a32; done"),
-    };
-    for (size_t l = 0; l < sizeof(lines) / sizeof(lines[0]); ++l) {
-        Lexemes lexemes = {0};
-        lex(Str_Get(lines[l]), &lexemes, &scratch_arena);
-        auto res = parse(&lexemes, &scratch_arena);
-        eassert(!res.parser_errno);
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(n->cmd.words[i].value, words[i])) {
+            printf("word %zu: expected '%s', got '%s'\n", i, words[i], n->cmd.words[i].value);
+            return false;
+        }
     }
-
-    Lexemes lexemes = {0};
-    lex(Str_Get(lines[0]), &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-    auto cmds = res.output.stmts->head->commands;
-    eassert(cmds->count == 54);
-    for (size_t i = 1; i < cmds->count; ++i) {
-        eassert(cmds->strs[i].value && cmds->strs[i].value[0] == 'a'); // no garbage from copying past the old arrays
-        eassert(cmds->ops[i] == OP_CONST);
-    }
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    return true;
 }
 
-void parse_ls_test()
+#define CMD(n, ...) is_cmd(n, sizeof((const char*[]){__VA_ARGS__}) / sizeof(const char*), (const char*[]){__VA_ARGS__})
+
+#define PARSE_SETUP(input)                                                                                             \
+    SCRATCH_ARENA_TEST_SETUP;                                                                                          \
+    Parser_Output out = parse_str(input, &scratch_arena);                                                              \
+    if (out.parser_errno) {                                                                                            \
+        printf("%s\n", out.msg ? out.msg : "(no message)");                                                           \
+    }                                                                                                                  \
+    eassert(!out.parser_errno);                                                                                        \
+    Node* root = out.root;                                                                                             \
+    eassert(root)
+
+#define PARSE_TEARDOWN SCRATCH_ARENA_TEST_TEARDOWN
+
+void parse_simple_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = LS;
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, line.value, line.length));
-    eassert(cmds->strs[0].length == line.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("ls -a --color");
+    eassert(CMD(root, "ls", "-a", "--color"));
+    eassert(!root->redirs);
+    PARSE_TEARDOWN;
 }
 
-void parse_ls_dash_l_test()
+void parse_assignments_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls -l");
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 2);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, DASH_L.value, DASH_L.length - 1));
-    eassert(cmds->strs[1].length == DASH_L.length);
-    eassert(cmds->ops[1] == OP_CONST);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("A=1 B=\"x y\" cmd C=3");
+    eassert(root->type == N_CMD);
+    eassert(root->cmd.assigns_count == 2);
+    eassert(!strcmp(root->cmd.assigns[0].value, "A=1"));
+    eassert(!strcmp(root->cmd.assigns[1].value, "B=\"x y\""));
+    eassert(CMD(root, "cmd", "C=3")); // after the command name it's an argument
+    PARSE_TEARDOWN;
 }
 
-void parse_pipe_test()
+void parse_assignment_only_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls | sort");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 2);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-
-    eassert(cmds->count == 1);
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-    eassert(!memcmp(cmds->strs[0].value, SORT.value, SORT.length - 1));
-    eassert(cmds->strs[0].length == SORT.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("X=1");
+    eassert(root->type == N_CMD);
+    eassert(root->cmd.assigns_count == 1);
+    eassert(root->cmd.count == 0);
+    PARSE_TEARDOWN;
 }
 
-void parse_multiple_pipes_test()
+void parse_list_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls | sort | table");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 3);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-
-    eassert(cmds->count == 1);
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-    eassert(!memcmp(cmds->strs[0].value, SORT.value, SORT.length - 1));
-    eassert(cmds->strs[0].length == SORT.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[1].value);
-
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-    eassert(!memcmp(cmds->strs[0].value, "table", 5));
-    eassert(cmds->strs[0].length == 6);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[1].value);
-
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("a; b\nc &");
+    eassert(root->type == N_LIST);
+    eassert(root->list.count == 3);
+    eassert(CMD(root->list.items[0], "a"));
+    eassert(CMD(root->list.items[1], "b"));
+    eassert(root->list.items[2]->type == N_BG);
+    eassert(CMD(root->list.items[2]->one.child, "c"));
+    PARSE_TEARDOWN;
 }
 
-void parse_double_dash_test()
+void parse_and_or_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("git commit --amend -m message");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    // eassert(cmds->count == 5);
-    size_t p = 0;
-
-    auto git = Str_Lit("git");
-    eassert(!memcmp(cmds->strs[p].value, git.value, git.length - 1));
-    eassert(cmds->strs[p].length == git.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    auto commit = Str_Lit("commit");
-    eassert(!memcmp(cmds->strs[p].value, commit.value, commit.length - 1));
-    eassert(cmds->strs[p].length == commit.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    auto amend = Str_Lit("--amend");
-    eassert(!memcmp(cmds->strs[p].value, amend.value, amend.length - 1));
-    eassert(cmds->strs[p].length == amend.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    auto dash_m = Str_Lit("-m");
-    eassert(!memcmp(cmds->strs[p].value, dash_m.value, dash_m.length - 1));
-    eassert(cmds->strs[p].length == dash_m.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    auto msg = Str_Lit("message");
-    eassert(!memcmp(cmds->strs[p].value, msg.value, msg.length - 1));
-    eassert(cmds->strs[p].length == msg.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!cmds->strs[p].value);
-
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // left associative: (a && b) || c
+    PARSE_SETUP("a && b ||\n c");
+    eassert(root->type == N_OR);
+    eassert(root->bin.left->type == N_AND);
+    eassert(CMD(root->bin.left->bin.left, "a"));
+    eassert(CMD(root->bin.left->bin.right, "b"));
+    eassert(CMD(root->bin.right, "c"));
+    PARSE_TEARDOWN;
 }
 
-void parse_multiple_pipes_multiple_args_test()
+void parse_pipeline_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls | sort | head -1 | wc -c");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 4);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-
-    // First command
-    eassert(cmds->count == 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-
-    // Second command
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-
-    eassert(!memcmp(cmds->strs[0].value, SORT.value, SORT.length - 1));
-    eassert(cmds->strs[0].length == SORT.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[1].value);
-
-    // Third command
-    cmds = cmds->next;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, "head", 4));
-    eassert(cmds->strs[0].length == 5);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "-1", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_NUM);
-
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[2].value);
-
-    // Fourth command
-    cmds = cmds->next;
-    eassert(cmds->count == 2);
-    eassert(!memcmp(cmds->strs[0].value, "wc", 2));
-    eassert(cmds->strs[0].length == 3);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "-c", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-
-    eassert(cmds->prev_op == OP_PIPE);
-
-    eassert(!cmds->strs[2].value);
-
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("! ls | sort |\n wc -l");
+    eassert(root->type == N_NOT);
+    Node* pipe = root->one.child;
+    eassert(pipe->type == N_PIPE);
+    eassert(pipe->list.count == 3);
+    eassert(CMD(pipe->list.items[0], "ls"));
+    eassert(CMD(pipe->list.items[2], "wc", "-l"));
+    PARSE_TEARDOWN;
 }
 
-void parse_background_job_test()
+void parse_redirections_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("longrunningprogram &");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, JOB.value, JOB.length - 1));
-    eassert(cmds->strs[0].length == JOB.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("cmd <in >out 2>>err 2>&1 &>both 3<&- arg");
+    eassert(CMD(root, "cmd", "arg"));
+    Redir* r = root->redirs;
+    eassert(r && r->type == R_IN && r->fd == 0 && !strcmp(r->target.value, "in"));
+    r = r->next;
+    eassert(r && r->type == R_OUT && r->fd == 1 && !strcmp(r->target.value, "out"));
+    r = r->next;
+    eassert(r && r->type == R_APPEND && r->fd == 2 && !strcmp(r->target.value, "err"));
+    r = r->next;
+    eassert(r && r->type == R_DUP_OUT && r->fd == 2 && !strcmp(r->target.value, "1"));
+    r = r->next;
+    eassert(r && r->type == R_OUT_ERR);
+    r = r->next;
+    eassert(r && r->type == R_DUP_IN && r->fd == 3 && !strcmp(r->target.value, "-"));
+    eassert(!r->next);
+    PARSE_TEARDOWN;
 }
 
-void parse_background_job_args_test()
+void parse_heredoc_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("sleep 5 &");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, SLEEP.value, SLEEP.length - 1));
-    eassert(cmds->strs[0].length == SLEEP.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "5", 1));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_NUM);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_output_redirection_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls > text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_OUT);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_output_redirection_append_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls >> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_OUT_APPEND);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_input_redirection_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("sort < text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_IN);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, SORT.value, SORT.length - 1));
-    eassert(cmds->strs[0].length == SORT.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_input_redirection_append_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("sort << text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_IN_APPEND);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, SORT.value, SORT.length - 1));
-    eassert(cmds->strs[0].length == SORT.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_stderr_redirection_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls 2> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_ERR);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_stderr_redirection_append_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls 2>> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_ERR_APPEND);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_stdout_and_stderr_redirection_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls &> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_OUT_ERR);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_stdout_and_stderr_redirection_append_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls &>> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_OUT_ERR_APPEND);
-    eassert(stmts->redirect_filename);
-    eassert(!memcmp(stmts->redirect_filename, FILE.value, FILE.length - 1));
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count = 1);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_assignment_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=\"Hello\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[0].value, STR.value, STR.length));
-    eassert(cmds->strs[0].length == STR.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "=", 2));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_ASSIGNMENT);
-
-    eassert(!strcmp(cmds->strs[2].value, "\"Hello\"")); // expanded when the command runs
-    eassert(cmds->strs[2].length == 8);
-    eassert(cmds->ops[2] == OP_WORD);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_assignment_spaces_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=\"ls -a\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[0].value, STR.value, STR.length));
-    eassert(cmds->strs[0].length == STR.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "=", 2));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_ASSIGNMENT);
-
-    eassert(!strcmp(cmds->strs[2].value, "\"ls -a\""));
-    eassert(cmds->strs[2].length == sizeof("ls -a") + 2);
-    eassert(cmds->ops[2] == OP_WORD);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_assignment_spaces_multiple_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=\"ls | sort\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[0].value, STR.value, STR.length));
-    eassert(cmds->strs[0].length == STR.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "=", 2));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_ASSIGNMENT);
-
-    eassert(!strcmp(cmds->strs[2].value, "\"ls | sort\""));
-    eassert(cmds->strs[2].length == sizeof("ls | sort") + 2);
-    eassert(cmds->ops[2] == OP_WORD);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_variable_test()
-{
-    ARENA_TEST_SETUP;
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo $STR");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!strcmp(cmds->strs[1].value, "$STR"));
-    eassert(cmds->strs[1].length == STR.length + 1);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    ARENA_TEST_TEARDOWN;
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_variable_and_test()
-{
-    ARENA_TEST_SETUP;
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=hello && echo $STR");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[0].value, STR.value, STR.length));
-    eassert(cmds->strs[0].length == STR.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "=", 2));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[2].value, "hello", 5));
-    eassert(cmds->strs[2].length == 6);
-    eassert(cmds->ops[2] == OP_CONST);
-
-    eassert(!cmds->strs[3].value);
-
-    cmds = cmds->next;
-    eassert(cmds);
-    eassert(cmds->op == OP_NONE);
-    eassert(cmds->prev_op == OP_AND);
-
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!strcmp(cmds->strs[1].value, "$STR"));
-    eassert(cmds->strs[1].length == STR.length + 1);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    ARENA_TEST_TEARDOWN;
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_home_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ~");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    // first command
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    // second command
-    eassert(!memcmp(cmds->strs[1].value, "~", 1));
-    eassert(cmds->strs[1].length == 2);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_home_at_start_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ~/snap");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "~/snap", sizeof("~/snap")));
-    eassert(cmds->strs[1].length == sizeof("~/snap"));
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_glob_star_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls *.md");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "*.md", 4));
-    eassert(cmds->strs[1].length == 5);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_glob_question_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ?OTES.md");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "?OTES.md", 8));
-    eassert(cmds->strs[1].length == 9);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_glob_question_midcommand_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls N?TES.md");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
-    eassert(cmds->strs[0].length == LS.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "N?TES.md", 8));
-    eassert(cmds->strs[1].length == 9);
-    eassert(cmds->ops[1] == OP_WORD);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-
-// Since some tests can call arena_realloc, we need to take care
-// to ensure the scratch arena lifetime is properly managed and not reset
-Parser_Output parser_arena_ctx_wrapper(Str line, Arena* restrict sa)
-{
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, sa);
-    return parse(&lexemes, sa);
-}
-
-void parse_glob_star_shouldnt_crash()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    // found from fuzzer crashing inputs
-    Str line = Str_Lit("* * * * * * * * * * * * * * * * * *");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    eassert(res.output.stmts->head->commands);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_tilde_home_shouldnt_crash()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    // found from fuzzer crashing inputs
-    auto line = Str_Lit("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~?~");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    eassert(res.output.stmts->head->commands);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_glob_question_and_tilde_home_shouldnt_crash()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    // found from fuzzer crashing inputs
-    auto line = Str_Lit("??~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
-                                "~~~~?~>w?");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    eassert(res.output.stmts->head->commands);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_comment_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo hello # this is a comment");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[1].value, "hello", 5));
-    eassert(cmds->strs[1].length == 6);
-    eassert(cmds->ops[1] == OP_CONST);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_bool_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("false && true || false");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_NORMAL);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->type == LT_NORMAL);
-    eassert(stmts->head->commands);
-    auto cmds = stmts->head->commands;
-
-    // first command
-    eassert(cmds->count == 1);
-
-    eassert(!memcmp(cmds->strs[0].value, "false", 5));
-    eassert(cmds->strs[0].length == 6);
-    eassert(cmds->ops[0] == OP_FALSE);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[1].value);
-
-    // second command
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, "true", 4));
-    eassert(cmds->strs[0].length == 5);
-    eassert(cmds->ops[0] == OP_TRUE);
-    eassert(cmds->prev_op == OP_AND);
-
-    eassert(!cmds->strs[1].value);
-
-    // third command
-    cmds = cmds->next;
-    eassert(cmds->count == 1);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, "false", 5));
-    eassert(cmds->strs[0].length == 6);
-    eassert(cmds->ops[0] == OP_FALSE);
-    eassert(cmds->prev_op == OP_OR);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("cat <<EOF | tr a b\nbody $x\nEOF\necho after");
+    eassert(root->type == N_LIST);
+    Node* pipe = root->list.items[0];
+    eassert(pipe->type == N_PIPE);
+    Redir* r = pipe->list.items[0]->redirs;
+    eassert(r && r->type == R_HEREDOC && r->fd == 0 && !r->quoted);
+    eassert(!strcmp(r->target.value, "body $x\n"));
+    eassert(CMD(root->list.items[1], "echo", "after"));
+    PARSE_TEARDOWN;
 }
 
 void parse_if_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement, conditions
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement, if statements
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    PARSE_SETUP("if a; b\nthen c; d; elif e; then f; else g; h; fi");
+    eassert(root->type == N_IF);
+    eassert(root->if_.cond->type == N_LIST);
+    eassert(root->if_.then->type == N_LIST && root->if_.then->list.count == 2);
+    Node* elif = root->if_.els;
+    eassert(elif && elif->type == N_IF);
+    eassert(CMD(elif->if_.cond, "e"));
+    eassert(CMD(elif->if_.then, "f"));
+    eassert(elif->if_.els->type == N_LIST && elif->if_.els->list.count == 2);
+    PARSE_TEARDOWN;
 }
 
-void parse_if_eq_test()
+void parse_reserved_words_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 2 -eq 3 ]; then echo hi; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement, conditions
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "2", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "3", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement, if statements
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // reserved words only where a command starts
+    PARSE_SETUP("echo if then fi done");
+    eassert(CMD(root, "echo", "if", "then", "fi", "done"));
+    PARSE_TEARDOWN;
 }
 
-void parse_if_variable_test()
+void parse_while_until_test()
 {
-    ARENA_TEST_SETUP;
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ $VAL -eq 1 ]; then echo hi; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &s);
-    auto res = parse(&lexemes, &s);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement, conditions
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!strcmp(cmds->strs[0].value, "$VAL"));
-    eassert(cmds->strs[0].length == 5);
-    eassert(cmds->ops[0] == OP_WORD);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement, if statements
-    stmt = stmts->head->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    ARENA_TEST_TEARDOWN;
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_if_multiple_conditions_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ true && true ]; then echo hi; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement, conditions
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 1);
-
-    eassert(!memcmp(cmds->strs[0].value, "true", 4));
-    eassert(cmds->strs[0].length == 5);
-    eassert(cmds->ops[0] == OP_TRUE);
-
-    eassert(!cmds->strs[1].value);
-
-    cmds = cmds->next;
-    eassert(!memcmp(cmds->strs[0].value, "true", 4));
-    eassert(cmds->strs[0].length == 5);
-    eassert(cmds->ops[0] == OP_TRUE);
-    eassert(cmds->prev_op == OP_AND);
-
-    eassert(!cmds->strs[1].value);
-    eassert(!cmds->next);
-
-    // second statement, if statements
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_if_else_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; else echo hello; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF_ELSE);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement, conditions
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement, if statements
-    stmt = stmts->head->right;
-    eassert(stmt->prev);
-    eassert(stmt->prev->type == LT_IF_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    // eassert(!cmds->next); // TODO: fix this.
-
-    // third statement, else statements
-    stmt = stmts->head->left;
-    eassert(stmt);
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELSE);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hello", 5));
-    eassert(cmds->strs[1].length == 6);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_if_elif_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; elif [ 1 -eq 1 ]; then echo hey; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF_ELIF);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement
-    stmt = stmts->head->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // third statement
-    stmt = stmts->head->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // fourth statement
-    stmt = stmts->head->left->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hey", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_if_elif_else_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; elif [ 1 -eq 1 ]; then echo hey; else echo hello; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF_ELIF_ELSE);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement
-    stmt = stmts->head->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // third statement
-    stmt = stmts->head->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // fourth statement
-    stmt = stmts->head->left->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hey", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // fifth statement
-    stmt = stmts->head->left->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELSE);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hello", 5));
-    eassert(cmds->strs[1].length == 6);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_if_elif_multiple_else_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; elif [ 1 -eq 3 ]; then echo hey; elif [ 1 -eq 1 ]; then echo hallo; else echo hello; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_IF_ELIF_ELSE);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-
-    // first statement
-    eassert(stmt->type == LT_IF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // second statement
-    stmt = stmts->head->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_IF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hi", 2));
-    eassert(cmds->strs[1].length == 3);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // third statement
-    stmt = stmts->head->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "3", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // fourth statement
-    stmt = stmts->head->left->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hey", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // fifth statement
-    stmt = stmts->head->left->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF_CONDITIONS);
-    eassert(cmds->count == 3);
-
-    eassert(!memcmp(cmds->strs[0].value, "1", 1));
-    eassert(cmds->strs[0].length == 2);
-    eassert(cmds->ops[0] == OP_NUM);
-
-    eassert(!memcmp(cmds->strs[1].value, "-eq", 3));
-    eassert(cmds->strs[1].length == 4);
-    eassert(cmds->ops[1] == OP_EQ_A);
-
-    eassert(!memcmp(cmds->strs[2].value, "1", 1));
-    eassert(cmds->strs[2].length == 2);
-    eassert(cmds->ops[2] == OP_NUM);
-
-    eassert(!cmds->strs[3].value);
-    eassert(!cmds->next);
-
-    // sixth statement
-    stmt = stmts->head->left->left->right;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELIF);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hallo", 5));
-    eassert(cmds->strs[1].length == 6);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    // seventh statement
-    stmt = stmts->head->left->left->left;
-    cmds = stmt->commands;
-    eassert(stmt->type == LT_ELSE);
-    eassert(cmds->count == 2);
-
-    eassert(cmds->strs[0].value);
-    eassert(!memcmp(cmds->strs[0].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[0].length == ECHO.length);
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!memcmp(cmds->strs[1].value, "hello", 5));
-    eassert(cmds->strs[1].length == 6);
-    eassert(cmds->ops[1] == OP_CONST);
-    eassert(cmds->prev_op == OP_NONE);
-
-    eassert(!cmds->strs[2].value);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_math_operators_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    // $(( )) is one word, evaluated when the command runs (arith.h)
-    auto line = Str_Lit("echo $(( 1 + 1 - 1 * 1 / 1 % 1 ** 1 ))");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    eassert(!res.parser_errno);
-    auto cmds = res.output.stmts->head->commands;
-    eassert(cmds->count == 2);
-    eassert(!strcmp(cmds->strs[0].value, "echo"));
-    eassert(cmds->ops[0] == OP_CONST);
-    eassert(!strcmp(cmds->strs[1].value, "$(( 1 + 1 - 1 * 1 / 1 % 1 ** 1 ))"));
-    eassert(cmds->ops[1] == OP_WORD);
-    eassert(!cmds->next);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_while_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("count=1\nwhile [ $count -lt 3 ]; do echo $count; count=$((count + 1)); done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_WHILE);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    eassert(stmt->type == LT_NORMAL);
-    eassert(cmds->count == 3);
-
-    size_t p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "count", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "1", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_WHILE_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "$count", 6));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(cmds->ops[p++] == OP_LT_A);
-
-    eassert(!memcmp(cmds->strs[p].value, "3", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_WHILE);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, ECHO.value, ECHO.length - 1));
-    eassert(cmds->strs[p].length == ECHO.length);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$count", 6));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_WHILE);
-    cmds = stmt->commands;
-    eassert(cmds);
-    eassert(cmds->op == OP_ASSIGNMENT);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "count", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 2));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!strcmp(cmds->strs[p].value, "$((count + 1))"));
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(!cmds->strs[p].value);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_WHILE_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_WHILE_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!strcmp(cmds->strs[p].value, "$count"));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-/* c_for_check
- * A C style for loop parses to: init, condition, body, increment, a jump, and the condition again.
- * Init, condition and increment are one OP_ARITH command each, the text of that part of (( )).
- */
-static bool c_for_check(const char* line, const char* init, const char* cond, const char* increment)
-{
-    SCRATCH_ARENA_TEST_SETUP;
-    bool ok = true;
-#define C_FOR_ASSERT(x)                                                                                                \
-    if (!(x)) {                                                                                                        \
-        printf("'%s': %s failed\n", line, #x);                                                                        \
-        ok = false;                                                                                                    \
-        goto done;                                                                                                     \
-    }
-
-    Lexemes lexemes = {0};
-    lex(Str_Get((char*)line), &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    C_FOR_ASSERT(!res.parser_errno);
-    auto stmts = res.output.stmts;
-    C_FOR_ASSERT(stmts && stmts->type == ST_FOR && stmts->head);
-
-    auto stmt = stmts->head;
-    C_FOR_ASSERT(stmt->type == LT_FOR_INIT);
-    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, init));
-
-    stmt = stmt->right;
-    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS);
-    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, cond));
-
-    stmt = stmt->right;
-    C_FOR_ASSERT(stmt && stmt->type == LT_FOR);
-    C_FOR_ASSERT(stmt->commands->count == 2);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, "echo") && stmt->commands->ops[0] == OP_CONST);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[1].value, "$i") && stmt->commands->ops[1] == OP_WORD);
-
-    stmt = stmt->right;
-    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_INCREMENT);
-    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, increment));
-
-    stmt = stmt->right;
-    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS && stmt->commands->ops[0] == OP_JUMP);
-
-    stmt = stmt->right;
-    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS && stmt->commands->ops[0] == OP_ARITH);
-    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, cond));
-
-done:
-#undef C_FOR_ASSERT
-    SCRATCH_ARENA_TEST_TEARDOWN;
-    return ok;
+    PARSE_SETUP("while a; do b; c; done; until d; do e; done");
+    eassert(root->type == N_LIST);
+    Node* w = root->list.items[0];
+    eassert(w->type == N_WHILE);
+    eassert(CMD(w->loop.cond, "a"));
+    eassert(w->loop.body->type == N_LIST && w->loop.body->list.count == 2);
+    eassert(root->list.items[1]->type == N_UNTIL);
+    PARSE_TEARDOWN;
 }
 
 void parse_for_test()
 {
-    eassert(c_for_check("for ((i = 1; i <= 5; i++)); do echo $i; done", "i = 1", " i <= 5", " i++"));
+    PARSE_SETUP("for x in a \"b c\" $d\ndo echo $x; done");
+    eassert(root->type == N_FOR);
+    eassert(!strcmp(root->for_.name.value, "x"));
+    eassert(root->for_.has_in && root->for_.count == 3);
+    eassert(!strcmp(root->for_.words[1].value, "\"b c\""));
+    eassert(CMD(root->for_.body, "echo", "$x"));
+    PARSE_TEARDOWN;
 }
 
-void parse_for_ending_semic_test()
+void parse_for_params_test()
 {
-    // for (( )) do, without a ;
-    eassert(c_for_check("for ((i = 1; i <= 5; i++)) do echo $i; done", "i = 1", " i <= 5", " i++"));
+    PARSE_SETUP("for x; do echo $x; done");
+    eassert(root->type == N_FOR);
+    eassert(!root->for_.has_in);
+    PARSE_TEARDOWN;
 }
 
-void parse_for_lt_test()
+void parse_for_arith_test()
 {
-    eassert(c_for_check("for ((i = 0; i < 5; i += 2)); do echo $i; done", "i = 0", " i < 5", " i += 2"));
+    PARSE_SETUP("for ((i = 0; ; i++)) do echo $i; done");
+    eassert(root->type == N_FOR_ARITH);
+    eassert(!strcmp(root->for_arith.init.value, "i = 0"));
+    eassert(!strcmp(root->for_arith.cond.value, "1")); // an empty condition is true
+    eassert(!strcmp(root->for_arith.step.value, " i++"));
+    PARSE_TEARDOWN;
 }
 
-void parse_for_decrement_test()
+void parse_case_test()
 {
-    eassert(c_for_check("for ((i = 5; i > 0; i--)); do echo $i; done", "i = 5", " i > 0", " i--"));
+    PARSE_SETUP("case $x in\n  a|b) one;;\n  (c) two; three;;&\n  *) ;;\nesac");
+    eassert(root->type == N_CASE);
+    eassert(!strcmp(root->case_.word.value, "$x"));
+    eassert(root->case_.count == 3);
+    eassert(root->case_.items[0].count == 2);
+    eassert(!strcmp(root->case_.items[0].patterns[1].value, "b"));
+    eassert(CMD(root->case_.items[0].body, "one"));
+    eassert(root->case_.items[1].body->type == N_LIST);
+    eassert(root->case_.items[1].end == CASE_CONTINUE);
+    eassert(!root->case_.items[2].body);
+    PARSE_TEARDOWN;
 }
 
-void parse_for_decrement_ge_test()
+void parse_case_last_item_without_dsemi_test()
 {
-    // an empty condition is true
-    eassert(c_for_check("for ((i = 5; ; i--)); do echo $i; done", "i = 5", "1", " i--"));
+    PARSE_SETUP("case x in x) echo x\nesac");
+    eassert(root->type == N_CASE);
+    eassert(root->case_.count == 1);
+    PARSE_TEARDOWN;
 }
 
-void parse_for_bad_c_style_test()
+void parse_group_subshell_test()
+{
+    PARSE_SETUP("{ a; b; } > out; (c; d)");
+    eassert(root->type == N_LIST);
+    Node* g = root->list.items[0];
+    eassert(g->type == N_GROUP);
+    eassert(g->redirs && g->redirs->type == R_OUT);
+    eassert(root->list.items[1]->type == N_SUBSHELL);
+    PARSE_TEARDOWN;
+}
+
+void parse_function_test()
+{
+    PARSE_SETUP("f() { echo $1; }; function g { :; }; function h() (x)");
+    eassert(root->type == N_LIST);
+    Node* f = root->list.items[0];
+    eassert(f->type == N_FUNC && !strcmp(f->func.name.value, "f"));
+    eassert(f->func.body->type == N_GROUP);
+    eassert(root->list.items[1]->type == N_FUNC);
+    eassert(root->list.items[2]->func.body->type == N_SUBSHELL);
+    PARSE_TEARDOWN;
+}
+
+void parse_arith_cond_test()
+{
+    PARSE_SETUP("((x += 2)) && [[ $a == b* && ( -n $c ) ]]");
+    eassert(root->type == N_AND);
+    eassert(root->bin.left->type == N_ARITH);
+    eassert(!strcmp(root->bin.left->arith.expr.value, "x += 2"));
+    Node* c = root->bin.right;
+    eassert(c->type == N_COND);
+    eassert(c->cond.count == 8);
+    eassert(!strcmp(c->cond.words[3].value, "&&"));
+    eassert(!strcmp(c->cond.words[4].value, "("));
+    PARSE_TEARDOWN;
+}
+
+void parse_nested_test()
+{
+    PARSE_SETUP("for i in 1 2; do if [ $i = 1 ]; then while true; do break; done; fi; done");
+    eassert(root->type == N_FOR);
+    Node* i = root->for_.body;
+    eassert(i->type == N_IF);
+    eassert(i->if_.then->type == N_WHILE);
+    PARSE_TEARDOWN;
+}
+
+void parse_empty_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
-    Lexemes lexemes = {0};
-    lex(Str_Lit("for ((i = 1; i < 2)); do echo $i; done"), &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-    eassert(res.parser_errno);
+    eassert(parse_str("", &scratch_arena).parser_errno == PE_NOTHING);
+    eassert(parse_str("  # comment", &scratch_arena).parser_errno == PE_NOTHING);
+    eassert(parse_str("\n\n", &scratch_arena).parser_errno == PE_NOTHING);
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
-void parse_arith_command_test()
+void parse_syntax_errors_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
-    Lexemes lexemes = {0};
-    lex(Str_Lit("((x += 2))"), &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-    eassert(!res.parser_errno);
-    auto cmds = res.output.stmts->head->commands;
-    eassert(cmds->count == 1);
-    eassert(cmds->ops[0] == OP_ARITH);
-    eassert(!strcmp(cmds->strs[0].value, "x += 2"));
-    SCRATCH_ARENA_TEST_TEARDOWN;
-}
-
-void parse_for_each_test()
-{
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for fruit in apple banana orange; do echo $fruit; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
+    const char* errors[] = {"fi", "if true; then fi", "| ls", "ls ||| wc", "done", "a && && b", "echo >",
+                            "for 1x in a; do :; done", "case x in esac) ;; esac b", "{ }", "( )", "a;;"};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        Parser_Output out = parse_str(errors[i], &scratch_arena);
+        if (out.parser_errno != PE_SYNTAX) {
+            printf("'%s': expected a syntax error, got %d\n", errors[i], out.parser_errno);
+        }
+        eassert(out.parser_errno == PE_SYNTAX);
+        eassert(out.msg);
     }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR_EACH);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    eassert(cmds->count == 4);
-
-    eassert(!memcmp(cmds->strs[p].value, "fruit", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "apple", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "banana", 6));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "orange", 6));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$fruit", 6));
-    eassert(cmds->strs[p].length == 7);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "fruit", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
-void parse_for_each_expansion_test()
+void parse_incomplete_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for file in src/*.c; do echo $file; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
+    const char* incomplete[] = {"if true; then", "while true; do echo", "ls |", "a &&", "echo 'open", "f() {",
+                                "case x in", "for i in a b", "echo $(ls", "{ echo", "(echo", "[[ x"};
+    for (size_t i = 0; i < sizeof(incomplete) / sizeof(incomplete[0]); ++i) {
+        Parser_Output out = parse_str(incomplete[i], &scratch_arena);
+        if (out.parser_errno != PE_INCOMPLETE) {
+            printf("'%s': expected incomplete, got %d\n", incomplete[i], out.parser_errno);
+        }
+        eassert(out.parser_errno == PE_INCOMPLETE);
     }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR_EACH);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "file", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "src/*.c", 7));
-    eassert(cmds->strs[p].length == 8);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$file", 5));
-    eassert(cmds->strs[p].length == 6);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_EACH_INIT);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "file", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
     SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void parse_deep_nesting_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    // an error, not a stack overflow
+    char input[4096];
+    size_t n = 0;
+    for (size_t i = 0; i < 1000; ++i) {
+        input[n++] = '(';
+    }
+    input[n] = 0;
+    Parser_Output out = parse_str(input, &scratch_arena);
+    eassert(out.parser_errno);
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void parse_ast_copy_test()
+{
+    PARSE_SETUP("f() { for i in a b; do case $i in a) echo \"$i\" > out;; esac; done; }");
+    char* memory = malloc(1 << 20);
+    Arena copy_arena = {.start = memory, .end = memory + (1 << 20)};
+    Node* copy = ast_copy(root, &copy_arena);
+    // the copy doesn't point into the scratch arena
+    memset(scratch_memory, 0, scratch_arena_capacity);
+    eassert(copy->type == N_FUNC);
+    eassert(!strcmp(copy->func.name.value, "f"));
+    Node* loop = copy->func.body->one.child;
+    eassert(loop->type == N_FOR && loop->for_.count == 2);
+    Node* c = loop->for_.body;
+    eassert(c->type == N_CASE);
+    eassert(!strcmp(c->case_.items[0].body->redirs->target.value, "out"));
+    eassert(!strcmp(c->case_.items[0].body->cmd.words[1].value, "\"$i\""));
+    free(memory);
+    PARSE_TEARDOWN;
 }
 
 void parser_tests()
 {
-    // etest_init(true);
     etest_start();
 
-    etest_run(parse_empty_quotes_test);
-    etest_run(parse_many_args_test);
-    etest_run(parse_ls_test);
-    etest_run(parse_ls_dash_l_test);
-
-    etest_run(parse_pipe_test);
-    etest_run(parse_multiple_pipes_test);
-    etest_run(parse_multiple_pipes_multiple_args_test);
-
-    etest_run(parse_double_dash_test);
-
-    etest_run(parse_background_job_test);
-    etest_run(parse_background_job_args_test);
-
-    etest_run(parse_output_redirection_test);
-    etest_run(parse_output_redirection_append_test);
-    etest_run(parse_input_redirection_test);
-    etest_run(parse_input_redirection_append_test);
-    etest_run(parse_stderr_redirection_test);
-    etest_run(parse_stderr_redirection_append_test);
-    etest_run(parse_stdout_and_stderr_redirection_test);
-    etest_run(parse_stdout_and_stderr_redirection_append_test);
-
-    etest_run(parse_assignment_test);
-    etest_run(parse_assignment_spaces_test);
-    etest_run(parse_assignment_spaces_multiple_test);
-    etest_run(parse_variable_test);
-    etest_run(parse_variable_and_test);
-
-    etest_run(parse_home_test);
-    etest_run(parse_home_at_start_test);
-    etest_run(parse_glob_star_test);
-    etest_run(parse_glob_question_test);
-    etest_run(parse_glob_question_midcommand_test);
-    etest_run(parse_glob_star_shouldnt_crash);
-    etest_run(parse_tilde_home_shouldnt_crash);
-    etest_run(parse_glob_question_and_tilde_home_shouldnt_crash);
-
-    etest_run(parse_comment_test);
-
-    etest_run(parse_bool_test);
-
+    etest_run(parse_simple_test);
+    etest_run(parse_assignments_test);
+    etest_run(parse_assignment_only_test);
+    etest_run(parse_list_test);
+    etest_run(parse_and_or_test);
+    etest_run(parse_pipeline_test);
+    etest_run(parse_redirections_test);
+    etest_run(parse_heredoc_test);
     etest_run(parse_if_test);
-    etest_run(parse_if_eq_test);
-    etest_run(parse_if_variable_test);
-    etest_run(parse_if_multiple_conditions_test);
-    etest_run(parse_if_else_test);
-    etest_run(parse_if_elif_test);
-    etest_run(parse_if_elif_else_test);
-    etest_run(parse_if_elif_multiple_else_test);
-
-    etest_run(parse_math_operators_test);
-
-    etest_run(parse_while_test);
+    etest_run(parse_reserved_words_test);
+    etest_run(parse_while_until_test);
     etest_run(parse_for_test);
-    etest_run(parse_for_ending_semic_test);
-    etest_run(parse_for_lt_test);
-    etest_run(parse_for_decrement_test);
-    etest_run(parse_for_decrement_ge_test);
-    etest_run(parse_for_bad_c_style_test);
-    etest_run(parse_arith_command_test);
-    etest_run(parse_for_each_test);
-    etest_run(parse_for_each_expansion_test);
+    etest_run(parse_for_params_test);
+    etest_run(parse_for_arith_test);
+    etest_run(parse_case_test);
+    etest_run(parse_case_last_item_without_dsemi_test);
+    etest_run(parse_group_subshell_test);
+    etest_run(parse_function_test);
+    etest_run(parse_arith_cond_test);
+    etest_run(parse_nested_test);
+    etest_run(parse_empty_test);
+    etest_run(parse_syntax_errors_test);
+    etest_run(parse_incomplete_test);
+    etest_run(parse_deep_nesting_test);
+    etest_run(parse_ast_copy_test);
 
     etest_finish();
 }
 
 #ifndef TEST_ALL
-int main([[maybe_unused]] int argc,
-         [[maybe_unused]] char** argv,
-         char** envp)
+int main(void)
 {
-    envp_ptr = envp;
-
     parser_tests();
-
     return EXIT_SUCCESS;
 }
 #endif /* ifndef TEST_ALL */

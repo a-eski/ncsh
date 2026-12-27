@@ -81,6 +81,7 @@ void lex_many_operators_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
+    // ;; is one operator: 1000 semicolons are 500 lexemes
     char line[NCSH_MAX_INPUT];
     size_t len = 0;
     for (size_t i = 0; i < 1000; ++i) {
@@ -91,7 +92,8 @@ void lex_many_operators_test()
     Lexemes lexemes = {0};
     lex(Str(line, len + 1), &lexemes, &scratch_arena);
     eassert(!lexemes.too_long);
-    eassert(lexemes.count == 1000);
+    eassert(lexemes.count == 500);
+    eassert(lexemes.ops[0] == T_DSEMI);
 
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
@@ -150,15 +152,8 @@ void lex_comment_in_quotes_test()
 // a comment ends at a newline
 void lex_comment_ends_at_newline_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    Lexemes lexemes = {0};
-    lex(Str_Lit("echo a # comment\necho b"), &lexemes, &scratch_arena);
-    eassert(lexemes.count == 4);
-    eassert(!strcmp(lexemes.strs[2].value, "echo"));
-    eassert(!strcmp(lexemes.strs[3].value, "b"));
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo a # comment\necho b", {T_CONST, "echo"}, {T_CONST, "a"}, {T_NEWLINE, "\n"}, {T_CONST, "echo"},
+               {T_CONST, "b"});
 }
 
 void lex_ls_test()
@@ -416,34 +411,7 @@ void lex_output_redirection_test()
 
 void lex_output_redirection_append_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls >> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, ">", 1));
-    eassert(lexemes.ops[1] == T_GT);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, ">", 1));
-    eassert(lexemes.ops[2] == T_GT);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "text.txt", 9));
-    eassert(lexemes.ops[3] == T_CONST);
-    eassert(lexemes.strs[3].length == 9);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls >> text.txt", {T_CONST, "ls"}, {T_DGREAT, ">>"}, {T_CONST, "text.txt"});
 }
 
 void lex_input_redirection_test()
@@ -476,102 +444,18 @@ void lex_input_redirection_test()
 
 void lex_stderr_redirection_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls 2> t.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 2));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "2", 1));
-    eassert(lexemes.ops[1] == T_NUM);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, ">", 1));
-    eassert(lexemes.ops[2] == T_GT);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "t.txt", 6));
-    eassert(lexemes.ops[3] == T_CONST);
-    eassert(lexemes.strs[3].length == 6);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // digits right before > are the file descriptor
+    lex_expect("ls 2> t.txt", {T_CONST, "ls"}, {T_IO_NUMBER, "2"}, {T_GT, ">"}, {T_CONST, "t.txt"});
 }
 
 void lex_stdout_and_stderr_redirection_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls &> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "&", 1));
-    eassert(lexemes.ops[1] == T_AMP);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, ">", 1));
-    eassert(lexemes.ops[2] == T_GT);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "text.txt", 9));
-    eassert(lexemes.ops[3] == T_CONST);
-    eassert(lexemes.strs[3].length == 9);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls &> text.txt", {T_CONST, "ls"}, {T_ANDGREAT, "&>"}, {T_CONST, "text.txt"});
 }
 
 void lex_stdout_and_stderr_redirection_append_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls &>> text.txt");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 5);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "&", 1));
-    eassert(lexemes.ops[1] == T_AMP);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, ">", 1));
-    eassert(lexemes.ops[2] == T_GT);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, ">", 1));
-    eassert(lexemes.ops[3] == T_GT);
-    eassert(lexemes.strs[3].length == 2);
-
-    eassert(!memcmp(lexemes.strs[4].value, "text.txt", 9));
-    eassert(lexemes.ops[4] == T_CONST);
-    eassert(lexemes.strs[4].length == 9);
-
-    eassert(!lexemes.strs[5].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls &>> text.txt", {T_CONST, "ls"}, {T_ANDDGREAT, "&>>"}, {T_CONST, "text.txt"});
 }
 
 void lex_assignment_test()
@@ -591,7 +475,7 @@ void lex_variable_test()
 
 void lex_variable_and_test()
 {
-    lex_expect("STR=hello && echo $STR", {T_ASSIGNMENT, "STR=hello"}, {T_AMP, "&"}, {T_AMP, "&"}, {T_CONST, "echo"},
+    lex_expect("STR=hello && echo $STR", {T_ASSIGNMENT, "STR=hello"}, {T_AND_IF, "&&"}, {T_CONST, "echo"},
                {T_WORD, "$STR"});
 }
 
@@ -688,21 +572,21 @@ void lex_glob_question_and_tilde_home_shouldnt_crash()
 
 void lex_bool_test()
 {
-    lex_expect("false && true || false", {T_FALSE, "false"}, {T_AMP, "&"}, {T_AMP, "&"}, {T_TRUE, "true"},
-               {T_PIPE, "|"}, {T_PIPE, "|"}, {T_FALSE, "false"});
+    lex_expect("false && true || false", {T_FALSE, "false"}, {T_AND_IF, "&&"}, {T_TRUE, "true"},
+               {T_OR_IF, "||"}, {T_FALSE, "false"});
 }
 
 void lex_if_test()
 {
-    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; fi", {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"},
-               {T_NUM, "1"}, {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_WORD, "'hi'"},
+    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; fi", {T_IF, "if"}, {T_WORD, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"},
+               {T_NUM, "1"}, {T_CONST, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_WORD, "'hi'"},
                {T_SEMIC, ";"}, {T_FI, "fi"});
 }
 
 void lex_if_else_test()
 {
-    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; else echo hello; fi", {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"},
-               {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"},
+    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; else echo hello; fi", {T_IF, "if"}, {T_WORD, "["}, {T_NUM, "1"},
+               {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_CONST, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"},
                {T_WORD, "'hi'"}, {T_SEMIC, ";"}, {T_ELSE, "else"}, {T_CONST, "echo"}, {T_CONST, "hello"},
                {T_SEMIC, ";"}, {T_FI, "fi"});
 }
@@ -711,11 +595,11 @@ void lex_if_elif_elif_else_test()
 {
     lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; elif [ 1 -eq 2 ]; then echo hey; elif [ 2 -lt 1 ]; then echo hiya; else "
                "echo hello; fi",
-               {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_C_BRACK, "]"},
+               {T_IF, "if"}, {T_WORD, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_CONST, "]"},
                {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_WORD, "'hi'"}, {T_SEMIC, ";"},
-               {T_ELIF, "elif"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "2"}, {T_C_BRACK, "]"},
+               {T_ELIF, "elif"}, {T_WORD, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "2"}, {T_CONST, "]"},
                {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_CONST, "hey"}, {T_SEMIC, ";"},
-               {T_ELIF, "elif"}, {T_O_BRACK, "["}, {T_NUM, "2"}, {T_LT_A, "-lt"}, {T_NUM, "1"}, {T_C_BRACK, "]"},
+               {T_ELIF, "elif"}, {T_WORD, "["}, {T_NUM, "2"}, {T_LT_A, "-lt"}, {T_NUM, "1"}, {T_CONST, "]"},
                {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_CONST, "hiya"}, {T_SEMIC, ";"},
                {T_ELSE, "else"}, {T_CONST, "echo"}, {T_CONST, "hello"}, {T_SEMIC, ";"}, {T_FI, "fi"});
 }
@@ -740,8 +624,8 @@ void lex_var_increment_test()
 void lex_while_test()
 {
     lex_expect("count=1\nwhile [ $count -lt 3 ]; do echo $count; count=$((count + 1)); done", {T_ASSIGNMENT, "count=1"},
-               {T_WHILE, "while"}, {T_O_BRACK, "["}, {T_WORD, "$count"}, {T_LT_A, "-lt"}, {T_NUM, "3"},
-               {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$count"}, {T_SEMIC, ";"},
+               {T_NEWLINE, "\n"}, {T_WHILE, "while"}, {T_WORD, "["}, {T_WORD, "$count"}, {T_LT_A, "-lt"}, {T_NUM, "3"},
+               {T_CONST, "]"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$count"}, {T_SEMIC, ";"},
                {T_ASSIGNMENT, "count=$((count + 1))"}, {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
@@ -816,6 +700,57 @@ void lex_for_each_expansion_test()
                {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
+void lex_operators_test()
+{
+    lex_expect("a 2>&1 <> f >| g <&- 3<<< w", {T_CONST, "a"}, {T_IO_NUMBER, "2"}, {T_GREATAND, ">&"}, {T_NUM, "1"},
+               {T_LESSGREAT, "<>"}, {T_CONST, "f"}, {T_CLOBBER, ">|"}, {T_CONST, "g"}, {T_LESSAND, "<&"},
+               {T_CONST, "-"}, {T_IO_NUMBER, "3"}, {T_TLESS, "<<<"}, {T_CONST, "w"});
+}
+
+void lex_case_test()
+{
+    lex_expect("case x in a) b;; esac", {T_CONST, "case"}, {T_CONST, "x"}, {T_CONST, "in"}, {T_CONST, "a"},
+               {T_C_PARAN, ")"}, {T_CONST, "b"}, {T_DSEMI, ";;"}, {T_CONST, "esac"});
+}
+
+void lex_heredoc_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("cat <<EOF; cat <<-'E2'\nline $x\nEOF\n\tkept\n\tE2\necho after"), &lexemes, &scratch_arena);
+    eassert(lexemes.heredocs_count == 2);
+    eassert(!strcmp(lexemes.heredocs[0].body.value, "line $x\n"));
+    eassert(!lexemes.heredocs[0].quoted);
+    eassert(!strcmp(lexemes.heredocs[1].body.value, "kept\n")); // <<- removes leading tabs
+    eassert(lexemes.heredocs[1].quoted);
+    eassert(!lexemes.heredoc_eof);
+    // the body isn't lexed: the next lexemes are after the delimiter line
+    eassert(!strcmp(lexemes.strs[lexemes.count - 2].value, "echo"));
+    eassert(!strcmp(lexemes.strs[lexemes.count - 1].value, "after"));
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void lex_incomplete_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+
+    Lexemes lexemes = {0};
+    lex(Str_Lit("echo \"open"), &lexemes, &scratch_arena);
+    eassert(lexemes.incomplete);
+    lex(Str_Lit("echo $(ls"), &lexemes, &scratch_arena);
+    eassert(lexemes.incomplete);
+    lex(Str_Lit("echo a \\\n"), &lexemes, &scratch_arena);
+    eassert(lexemes.incomplete);
+    lex(Str_Lit("cat <<EOF\nno end"), &lexemes, &scratch_arena);
+    eassert(lexemes.heredoc_eof);
+    lex(Str_Lit("echo 'done'"), &lexemes, &scratch_arena);
+    eassert(!lexemes.incomplete);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 // forward declaration: implementation put at the end because it messes with clangd lsp
 void lex_word_quotes_joined_test()
 {
@@ -878,8 +813,8 @@ void lex_not_assignment_test()
 
 void lex_double_brackets_test()
 {
-    lex_expect("[[ $X -eq 1 ]]", {T_O_BRACK, "["}, {T_O_BRACK, "["}, {T_WORD, "$X"}, {T_EQ_A, "-eq"}, {T_NUM, "1"},
-               {T_C_BRACK, "]"}, {T_C_BRACK, "]"});
+    lex_expect("[[ $X -eq 1 ]]", {T_WORD, "[["}, {T_WORD, "$X"}, {T_EQ_A, "-eq"}, {T_NUM, "1"},
+               {T_CONST, "]]"});
 }
 
 void lex_bracket_pattern_test()
@@ -963,6 +898,10 @@ void lexer_tests()
     etest_run(lex_var_increment_test);
 
     etest_run(lex_while_test);
+    etest_run(lex_operators_test);
+    etest_run(lex_case_test);
+    etest_run(lex_heredoc_test);
+    etest_run(lex_incomplete_test);
     etest_run(lex_for_test);
     etest_run(lex_for_ending_semic_test);
     etest_run(lex_for_decrement_test);
