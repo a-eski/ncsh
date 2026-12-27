@@ -9,10 +9,10 @@ Full bash compatibility would take years. The target is **POSIX sh plus the bash
 scripts and at the prompt**:
 
 * `[[ ]]`, `$(( ))`, `${var:-x}` and the other `${}` forms, brace expansion, `local`
-* indexed arrays (done, see "Arrays" below)
+* indexed arrays (done, see "Arrays" below), associative arrays and `mapfile` (step 6)
 
 Out of scope unless something changes: readline (ncsh has bestline and its own completion), `bind`/inputrc,
-programmable completion (`complete`/`compgen`), associative arrays, coprocesses, and the locale/multibyte layer.
+programmable completion (`complete`/`compgen`), coprocesses, and the locale/multibyte layer.
 
 ncsh's own features stay: autosuggestions, z, the history trie, and the prompt options. Where bash parity means
 changing ncsh syntax (like `$(1 + 1)` math becoming `$((1 + 1))`), parity wins and the change is called out in the
@@ -191,8 +191,7 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [x] `unset 'a[i]'`, `unset a`, `local -a`, `local a=(...)`, `declare` (`typeset`) with `-a -r -x -p -g`,
   `declare -p`, `readonly a=(...)`; assignment arguments of these builtins aren't split, like bash
 - [x] `read -a`, `BASH_REMATCH`, `$PIPESTATUS`
-- [ ] associative arrays (`declare -A`): out of scope for now
-- [ ] `mapfile`/`readarray`
+- associative arrays and `mapfile`/`readarray`: step 6
 
 ## Step 5: job control and interactive
 
@@ -200,6 +199,18 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [ ] `trap`, signal handling in scripts
 - [ ] aliases with spaces and arguments
 - [ ] `.ncshrc` uses builtins (`alias`, `export`, `set`) instead of its own format
+
+## Step 6: associative arrays and mapfile
+
+- [ ] associative arrays: `declare -A m`, `m=([key]=value [other]="x y")`, `m[key]=v`, `m[key]+=v`
+  * keys are strings, expanded but not evaluated as arithmetic (`m[$k]`, `m["a b"]`)
+  * `${m[key]}`, `${m[@]}`, `"${m[@]}"`, `${!m[@]}` (the keys), `${#m[@]}`, `unset 'm[key]'`
+  * `local -A`, `declare -p` for them, `-v` tests with `[[ -v m[key] ]]`
+  * a new variable type next to `V_ARRAY`, a hash table per array; the order of `${!m[@]}` can differ from bash's,
+    which is a hash order too
+- [ ] `mapfile`/`readarray`: `-t` (remove the newline), `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`,
+  `mapfile -t lines < file`, `readarray -t lines < <(cmd)` once process substitution exists
+- [ ] process substitution `<(cmd)` and `>(cmd)`, needed for the common `mapfile < <(cmd)` (bash)
 
 ## Memory
 
