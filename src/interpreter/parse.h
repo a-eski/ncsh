@@ -69,6 +69,7 @@ typedef struct {
 
 struct Node {
     enum Node_Type type;
+    uint32_t line; // the line the command starts on ($LINENO), lexemes->line_base for the first line
     Redir* redirs; // simple and compound commands
     union {
         struct {

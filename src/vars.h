@@ -32,3 +32,9 @@ Var* vars_add_or_get(Vars* restrict vars, Str key, Arena* restrict arena);
  * Returns: false when the table is full.
  */
 bool vars_set_str(Shell* restrict shell, Str key, Str value);
+
+/* vars_unset
+ * Remove the variable named key, from the environment too.
+ * Returns: false when it's readonly (the error was printed).
+ */
+bool vars_unset(Shell* restrict shell, Str key);

@@ -18,12 +18,28 @@ typedef struct {
     size_t line;      // line number of the next line, starts at 1
     size_t cmd_line;  // line number the last command returned by script_next started on
     bool unterminated; // the script ended inside a quote or a construct like if without fi
+
+    // reading from a file descriptor (a script on stdin): lines are read when they're needed, so commands in the
+    // script that read stdin (read, cat) get the lines after the command running, like other shells
+    int fd;           // -1 when source is the whole script
+    size_t capacity;  // of source.value, malloc'd
+    bool eof;
 } Script;
 
 /* script_init
  * Start reading source (does not need to be null terminated, source.length is the number of characters).
  */
 Script script_init(Str source);
+
+/* script_init_fd
+ * Read the script from fd as it runs. Free it with script_free.
+ */
+Script script_init_fd(int fd);
+
+/* script_free
+ * Free what script_init_fd allocated.
+ */
+void script_free(Script* restrict script);
 
 /* script_next
  * Get the next complete command: one line, or as many lines as it takes for the parser to see a complete command

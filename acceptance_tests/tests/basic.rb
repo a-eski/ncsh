@@ -22,7 +22,7 @@ def basic_bad_command_test(row)
   @tty.send_return
   @tty.assert_row_ends_with(row, 'lss')
   row += 1
-  @tty.assert_row_starts_with(row, 'ncsh: Could not run command: ')
+  @tty.assert_row_starts_with(row, 'ncsh: lss: command not found')
   row += 1
   test_passed('Bad command test')
   row

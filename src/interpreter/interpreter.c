@@ -29,7 +29,11 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
     }
 
     // the whole line is parsed before anything runs, like other shells: a syntax error anywhere runs nothing
+    lexemes.line_base = shell->line_base ? shell->line_base : 1;
     Parser_Output parsed = parse(&lexemes, &scratch);
+    if (shell->interactive && (parsed.parser_errno == PE_INCOMPLETE || lexemes.heredoc_eof)) {
+        return EXIT_INCOMPLETE; // the prompt reads more lines
+    }
     if (parsed.parser_errno == PE_NOTHING) { // empty line or only a comment
         return EXIT_SUCCESS;
     }
@@ -48,6 +52,7 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
 int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)
 {
     Script script = script_init(source);
+    size_t base = shell->lineno ? shell->lineno : 1; // $( ) on line 5: its first line is line 5
     while (true) {
         Arena cmd_scratch = scratch; // reset for each command
         Str cmd;
@@ -64,6 +69,7 @@ int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)
         size_t pos = shell->input.pos;
         shell->input.buffer = cmd.value;
         shell->input.pos = cmd.length;
+        shell->line_base = base + script.cmd_line - 1;
         int rv = interpreter_run(shell, cmd_scratch);
         shell->input.buffer = buffer;
         shell->input.pos = pos;
@@ -105,6 +111,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         shell->interactive = false;
         shell->pcs.job_number = 0;
         shell->exit_requested = false;
+        shell->opt.errexit = false; // like bash: $( ) doesn't inherit set -e
         Arena child_scratch = *scratch;
         // the source's length is its characters, without cmd's null terminator
         Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};

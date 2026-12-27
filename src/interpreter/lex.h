@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "../arena.h"
 #include "../eskilib/str.h"
@@ -36,6 +37,7 @@ enum Token {
     T_AND_IF,    // &&
     T_OR_IF,     // ||
     T_DSEMI,     // ;; (case)
+    T_SEMI_AND,  // ;& (case: run the next item's commands too)
     T_DGREAT,    // >>
     T_DLESS,     // << (here-document)
     T_DLESSDASH, // <<- (here-document, leading tabs removed)
@@ -85,6 +87,8 @@ typedef struct {
     bool heredoc_eof; // a here-document ended at the end of the input, not at its delimiter
     Heredoc* heredocs;
     size_t heredocs_count;
+    uint32_t* lines; // the line each lexeme starts on, 0 for the first line of the input
+    size_t line_base; // added to lines by the parser: the line number of the input's first line (set by the caller)
 } Lexemes;
 
 /* lex

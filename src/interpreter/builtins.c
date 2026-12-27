@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "builtins.h"
+#include "exec.h"
 #include "../alias.h"
 #include "../arena.h"
 #include "../defines.h"
@@ -601,26 +602,42 @@ static int builtins_cd(Str* restrict strs)
 {
     assert(strs && strs->value);
 
-    // skip first position since we know it is 'cd'
+    // cd: $HOME, cd -: $OLDPWD (and print it), cd DIR. PWD and OLDPWD are updated, like other shells.
     Str* args = strs + 1;
-    if (!args || !args->value) {
-        char* home = getenv("HOME");
-        if (!home) {
-            if (builtins_writeln(STDERR_FILENO, NCSH_COULD_NOT_CD, sizeof(NCSH_COULD_NOT_CD) - 1) == -1)
-                return EXIT_FAILURE;
-        }
-        else if (chdir(home)) {
-            tty_perror("ncsh: could not change directory");
-        }
-
-        return EXIT_SUCCESS;
-    }
-
-    if (chdir(args->value)) {
-        if (builtins_writeln(STDERR_FILENO, NCSH_COULD_NOT_CD, sizeof(NCSH_COULD_NOT_CD) - 1) == -1)
+    const char* dir = args->value;
+    bool print = false;
+    if (!dir) {
+        dir = getenv("HOME");
+        if (!dir) {
+            tty_fprintln(stderr, "ncsh: cd: HOME not set");
             return EXIT_FAILURE;
+        }
+    }
+    else if (!strcmp(dir, "-")) {
+        dir = getenv("OLDPWD");
+        if (!dir) {
+            tty_fprintln(stderr, "ncsh: cd: OLDPWD not set");
+            return EXIT_FAILURE;
+        }
+        print = true;
     }
 
+    char old[PATH_MAX];
+    bool has_old = getcwd(old, sizeof(old)) != NULL;
+    if (chdir(dir)) {
+        tty_fprintln(stderr, "ncsh: cd: %s: %s", dir, strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (has_old) {
+        setenv("OLDPWD", old, 1);
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+        setenv("PWD", cwd, 1);
+        if (print) {
+            tty_dprint(vm_output_fd, "%s\n", cwd);
+        }
+    }
     return EXIT_SUCCESS;
 }
 
@@ -972,31 +989,37 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell)
 {
     assert(strs); assert(strs->value); assert(shell);
 
-    // skip first position since we know it is 'unset'
+    // unset [-v] NAME...: variables, unset -f NAME...: functions
     Str* args = strs + 1;
-    if (!args || !args->value) {
-        if (builtins_writeln(vm_output_fd,
-                           UNSET_NOTHING_TO_UNSET,
-                           sizeof(UNSET_NOTHING_TO_UNSET) - 1) == -1) {
-            return EXIT_FAILURE;
+    bool functions = false;
+    while (args->value && args->value[0] == '-' && args->value[1]) {
+        if (!strcmp(args->value, "-f")) {
+            functions = true;
         }
-
-        return EXIT_SUCCESS;
+        else if (strcmp(args->value, "-v")) {
+            tty_fprintln(stderr, "ncsh: unset: %s: invalid option", args->value);
+            return 2;
+        }
+        ++args;
     }
 
+    int status = EXIT_SUCCESS;
     for (; args->value; ++args) {
-        Var* var = vars_get(shell->vars, *args);
-        if (var) {
-            *var = (Var){0};
+        if (functions) {
+            exec_unset_function(shell, *args);
+            continue;
         }
-        unsetenv(args->value);
+        if (!vars_unset(shell, *args)) {
+            status = EXIT_FAILURE;
+            continue;
+        }
         Str* val = env_add_or_get(shell->env, *args);
         if (val && val->value) {
             val->value = NULL;
             val->length = 0;
         }
     }
-    return EXIT_SUCCESS;
+    return status;
 }
 
 /* builtins_check_and_run
@@ -1037,14 +1060,48 @@ static bool builtins_is_exit(Str cmd)
     return estrcmp(cmd, Str_Lit(NCSH_EXIT)) || estrcmp(cmd, Str_Lit(NCSH_QUIT)) || estrcmp(cmd, Str_Lit(NCSH_Q));
 }
 
+/* Set_Option
+ * The options set can change: set -e, set -o errexit, set +e ...
+ */
+typedef struct {
+    const char* name;
+    char letter; // 0 when there's only the long name
+    size_t offset;
+} Set_Option;
+
+static const Set_Option set_options[] = {
+    {"allexport", 'a', offsetof(Shell, opt.allexport)}, {"errexit", 'e', offsetof(Shell, opt.errexit)},
+    {"noclobber", 'C', offsetof(Shell, opt.noclobber)}, {"noglob", 'f', offsetof(Shell, opt.noglob)},
+    {"nounset", 'u', offsetof(Shell, opt.nounset)},     {"pipefail", 0, offsetof(Shell, opt.pipefail)},
+    {"xtrace", 'x', offsetof(Shell, opt.xtrace)},
+};
+
+[[nodiscard]]
+static bool* set_option_flag(Shell* restrict shell, const Set_Option* restrict option)
+{
+    return (bool*)((char*)shell + option->offset);
+}
+
+static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
+{
+    for (size_t i = 0; i < sizeof(set_options) / sizeof(set_options[0]); ++i) {
+        bool on = *set_option_flag(shell, &set_options[i]);
+        if (as_commands) {
+            tty_dprint(vm_output_fd, "set %co %s\n", on ? '-' : '+', set_options[i].name);
+        }
+        else {
+            tty_dprint(vm_output_fd, "%-15s\t%s\n", set_options[i].name, on ? "on" : "off");
+        }
+    }
+}
+
 /* builtins_set
- * set -- ARGS and set ARGS: replace the positional parameters. Options (set -e ...) aren't supported yet.
- * Without arguments, prints the shell's variables.
+ * set [-+aeCfux] [-+o NAME] [--] [ARGS]: change options, and replace the positional parameters with ARGS.
+ * set -o and set +o list the options. Without arguments, prints the shell's variables.
  */
 [[nodiscard]]
 static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
-    size_t i = 1;
     if (argc < 2) {
         for (size_t k = 0; k < var_size; ++k) {
             Var* var = &shell->vars->vals[k];
@@ -1061,20 +1118,71 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
         return EXIT_SUCCESS;
     }
 
-    if (estrcmp(argv[1], Str_Lit("--"))) {
-        i = 2;
+    size_t i = 1;
+    bool params = false; // the rest of the arguments replace the positional parameters
+    while (i < argc) {
+        const char* a = argv[i].value;
+        if (!strcmp(a, "--")) {
+            ++i;
+            params = true;
+            break;
+        }
+        if (!strcmp(a, "-")) { // like bash: the rest are parameters, -x is turned off
+            shell->opt.xtrace = false;
+            ++i;
+            params = true;
+            break;
+        }
+        if ((a[0] != '-' && a[0] != '+') || !a[1]) {
+            params = true;
+            break;
+        }
+        bool on = a[0] == '-';
+        if (a[1] == 'o' && !a[2]) { // -o NAME
+            if (i + 1 >= argc) {
+                builtins_set_print_options(shell, !on);
+                return EXIT_SUCCESS;
+            }
+            const char* name = argv[++i].value;
+            bool found = false;
+            for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+                if (!strcmp(name, set_options[k].name)) {
+                    *set_option_flag(shell, &set_options[k]) = on;
+                    found = true;
+                }
+            }
+            if (!found) {
+                tty_fprintln(stderr, "ncsh: set: %s: invalid option name", name);
+                return 2;
+            }
+            ++i;
+            continue;
+        }
+        for (const char* c = a + 1; *c; ++c) {
+            bool found = false;
+            for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+                if (set_options[k].letter && set_options[k].letter == *c) {
+                    *set_option_flag(shell, &set_options[k]) = on;
+                    found = true;
+                }
+            }
+            if (!found) {
+                tty_fprintln(stderr, "ncsh: set: %c%c: invalid option", a[0], *c);
+                return 2;
+            }
+        }
+        ++i;
     }
-    else if (argv[1].value[0] == '-' || argv[1].value[0] == '+') {
-        tty_fprintln(stderr, "ncsh: set: %s: options are not supported yet", argv[1].value);
-        return 2;
+    if (!params) {
+        return EXIT_SUCCESS;
     }
 
     size_t count = argc > i ? argc - i : 0;
-    Str* params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
+    Str* new_params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
     for (size_t k = 0; k < count; ++k) {
-        params[k] = *estrdup(&argv[i + k], &shell->arena);
+        new_params[k] = *estrdup(&argv[i + k], &shell->arena);
     }
-    shell->params = params;
+    shell->params = new_params;
     shell->params_count = count;
     return EXIT_SUCCESS;
 }

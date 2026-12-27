@@ -177,6 +177,7 @@ void lexemes_init(Lexemes* restrict lexemes, size_t capacity, Arena* restrict sc
 
     lexemes->ops = arena_malloc(scratch, capacity, uint8_t);
     lexemes->strs = arena_malloc(scratch, capacity, Str);
+    lexemes->lines = arena_malloc(scratch, capacity, uint32_t);
     lexemes->count = 0;
     lexemes->too_long = false;
     lexemes->incomplete = false;
@@ -199,6 +200,10 @@ typedef struct {
     size_t word_len;
     bool word_expands;   // it has quotes, backslashes, $, `, unquoted * ? [, or starts with ~
     bool word_started;   // '' and "" start a word even though they add no characters to it
+    size_t word_start;   // where the word starts in line
+
+    size_t line_scanned; // newlines before this position are counted in line_count
+    uint32_t line_count;
 
     bool cmd_pos;        // the next word is in command position: reserved words and assignments are only found there
     bool full;           // more lexemes than capacity
@@ -220,6 +225,16 @@ static void lexer_push(Lexer* restrict lx, const char* restrict value, size_t le
         lx->full = true;
         return;
     }
+
+    // the line the lexeme starts on: a word started at word_start, an operator at pos
+    size_t start = lx->word_started ? lx->word_start : lx->pos;
+    if (start > lx->line.length) {
+        start = lx->line.length;
+    }
+    for (; lx->line_scanned < start; ++lx->line_scanned) {
+        lx->line_count += lx->line.value[lx->line_scanned] == '\n';
+    }
+    lexemes->lines[lexemes->count] = lx->line_count;
 
     Str* s = &lexemes->strs[lexemes->count];
     s->length = len + 1;
@@ -298,6 +313,9 @@ static bool lex_is_reserved(enum Token tok)
 
 static inline void word_add(Lexer* restrict lx, char c)
 {
+    if (!lx->word_started) {
+        lx->word_start = lx->pos;
+    }
     lx->word[lx->word_len++] = c;
     lx->word_started = true;
 }
@@ -656,7 +674,7 @@ static size_t operator_add(Lexer* restrict lx)
         enum Token tok;
     } ops[] = {
         {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},   {"||", T_OR_IF},
-        {";;", T_DSEMI},      {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
+        {";;", T_DSEMI},      {";&", T_SEMI_AND}, {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
         {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},  {"|", T_PIPE},      {"&", T_AMP},
         {";", T_SEMIC},       {"(", T_O_PARAN},  {")", T_C_PARAN},     {"<", T_LT},        {">", T_GT},
     };

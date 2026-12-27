@@ -25,3 +25,8 @@ void exec_check_background(Processes* restrict pcs, bool report);
  */
 [[nodiscard]]
 bool exec_is_function(Shell* restrict shell, Str name);
+
+/* exec_unset_function
+ * Remove the function named name (unset -f).
+ */
+void exec_unset_function(Shell* restrict shell, Str name);

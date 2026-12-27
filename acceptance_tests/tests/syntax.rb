@@ -27,7 +27,6 @@ def operators_invalid_syntax_first_position_test(row)
 end
 
 def operators_invalid_syntax_last_position_test(row)
-  row = assert_check_syntax_error(row, 'ls |') # pipe
   row = assert_check_syntax_error(row, 'ls >') # output redirection
   row = assert_check_syntax_error(row, 'ls >>') # output redirection append
   row = assert_check_syntax_error(row, 'sort <') # input redirection
@@ -35,8 +34,6 @@ def operators_invalid_syntax_last_position_test(row)
   row = assert_check_syntax_error(row, 'ls 2>>') # error redirection append
   row = assert_check_syntax_error(row, 'ls &>') # output and error redirection
   row = assert_check_syntax_error(row, 'ls &>>') # output and error redirection append
-  row = assert_check_syntax_error(row, 'ls &&') # and
-  row = assert_check_syntax_error(row, 'ls ||') # or
   test_passed('Invalid syntax in last position test')
   row
 end
@@ -48,13 +45,67 @@ def operators_invalid_syntax_not_last_position_test(row)
   row
 end
 
+# a command that isn't finished (a trailing | && ||, if without fi) continues on the next line, after a > prompt
+def continuation_pipe_test(row)
+  assert_check_new_row(row)
+  @tty.send_line('echo continued |')
+  row += 1
+  @tty.assert_row_starts_with(row, '>')
+  @tty.send_line_then_sleep('cat', SLEEP_TIME)
+  @tty.assert_row(row, '> cat')
+  row += 1
+  @tty.assert_row(row, 'continued')
+  row += 1
+  test_passed('Continuation after | test')
+  row
+end
+
+def continuation_and_or_test(row)
+  assert_check_new_row(row)
+  @tty.send_line('true &&')
+  row += 1
+  @tty.send_line_then_sleep('echo and ||', SLEEP_TIME)
+  @tty.assert_row(row, '> echo and ||')
+  row += 1
+  @tty.send_line_then_sleep('echo or', SLEEP_TIME)
+  @tty.assert_row(row, '> echo or')
+  row += 1
+  @tty.assert_row(row, 'and')
+  row += 1
+  test_passed('Continuation after && and || test')
+  row
+end
+
+def continuation_if_test(row)
+  assert_check_new_row(row)
+  # no ; in the lines: tmux send-keys treats a ; as the end of its command
+  @tty.send_line('if true')
+  row += 1
+  @tty.send_line('then')
+  @tty.assert_row(row, '> then')
+  row += 1
+  @tty.send_line('echo multi')
+  @tty.assert_row(row, '> echo multi')
+  row += 1
+  @tty.send_line_then_sleep('fi', SLEEP_TIME)
+  @tty.assert_row(row, '> fi')
+  row += 1
+  @tty.assert_row(row, 'multi')
+  row += 1
+  test_passed('Continuation of if test')
+  row
+end
+
 # invalid operator usage to ensure invalid syntax is shown to user
 def syntax_error_tests(row)
   starting_tests('syntax errors')
 
   row = operators_invalid_syntax_first_position_test row
   row = operators_invalid_syntax_last_position_test row
-  operators_invalid_syntax_not_last_position_test row
+  row = operators_invalid_syntax_not_last_position_test row
+  row = continuation_pipe_test row
+  row = continuation_and_or_test row
+  continuation_if_test row
 end
 
 def basic_stderr_redirection_test(row)
@@ -63,7 +114,7 @@ def basic_stderr_redirection_test(row)
   row += 1
   @tty.send_line('cat t4.txt')
   row += 1
-  @tty.assert_row_starts_with(row, 'ncsh: Could not run command: ')
+  @tty.assert_row_starts_with(row, 'ncsh: lss: command not found')
   row += 1
   @tty.send_line('rm t4.txt')
   row += 1
@@ -92,7 +143,7 @@ def basic_stdout_and_stderr_redirection_stderr_test(row)
   row += 1
   @tty.send_line('cat t4.txt')
   row += 1
-  @tty.assert_row_starts_with(row, 'ncsh: Could not run command: ')
+  @tty.assert_row_starts_with(row, 'ncsh: lss: command not found')
   row += 1
   @tty.send_line('rm t4.txt')
   row += 1

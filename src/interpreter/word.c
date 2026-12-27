@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../ttyio/ttyio.h"
@@ -270,12 +271,42 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
             }
             *value = word_str_num(sh->last_bg_pid, ctx->scratch);
             return true;
-        case '-':
-            *value = sh->interactive ? Str_Lit("i") : Str_Lit("");
+        case '-': { // the set options that are on
+            char flags[16];
+            size_t f = 0;
+            if (sh->opt.allexport) flags[f++] = 'a';
+            if (sh->opt.errexit) flags[f++] = 'e';
+            if (sh->opt.noglob) flags[f++] = 'f';
+            if (sh->interactive) flags[f++] = 'i';
+            if (sh->opt.nounset) flags[f++] = 'u';
+            if (sh->opt.xtrace) flags[f++] = 'x';
+            if (sh->opt.noclobber) flags[f++] = 'C';
+            *value = word_str_dup_n(flags, f, ctx->scratch);
             return true;
+        }
         default:
             break;
         }
+    }
+
+    // bash's dynamic variables
+    if (n == 6 && !memcmp(name, "LINENO", 6)) {
+        *value = word_str_num((long long)sh->lineno, ctx->scratch);
+        return true;
+    }
+    if (n == 6 && !memcmp(name, "RANDOM", 6)) {
+        static bool seeded;
+        if (!seeded) {
+            srand((unsigned)time(NULL) ^ (unsigned)getpid());
+            seeded = true;
+        }
+        *value = word_str_num(rand() % 32768, ctx->scratch);
+        return true;
+    }
+    if (n == 7 && !memcmp(name, "SECONDS", 7)) {
+        long now = (long)time(NULL);
+        *value = word_str_num(sh->start_time ? now - sh->start_time : 0, ctx->scratch);
+        return true;
     }
 
     Var* var = vars_get(sh->vars, (Str){.value = (char*)name, .length = n + 1});
@@ -296,6 +327,20 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
         return true;
     }
     return false;
+}
+
+/* param_get_strict
+ * param_get for a plain expansion like $X or ${#X}: with set -u, an unset parameter is an error.
+ */
+static bool param_get_strict(Wctx* restrict ctx, const char* restrict name, size_t n, Str* restrict value)
+{
+    bool set = param_get(ctx, name, n, value);
+    if (!set && ctx->sh->opt.nounset && !ctx->failed) {
+        tty_fprintln(stderr, "ncsh: %.*s: unbound variable", (int)n, name);
+        ctx->failed = true;
+        ctx->status = 127; // like bash
+    }
+    return set;
 }
 
 [[nodiscard]]
@@ -735,7 +780,7 @@ static void substring(Wctx* restrict ctx, Wbuf* restrict out, const char* restri
     }
 
     Str value;
-    (void)param_get(ctx, name, name_len, &value);
+    (void)param_get_strict(ctx, name, name_len, &value);
     int64_t len = (int64_t)word_str_len(value);
     if (off < 0) {
         off += len;
@@ -806,7 +851,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             return;
         }
         Str value;
-        (void)param_get(ctx, name, name_len, &value);
+        (void)param_get_strict(ctx, name, name_len, &value);
         push_value(out, word_str_num((long long)word_str_len(value), ctx->scratch), in_dq);
         return;
     }
@@ -817,7 +862,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             return;
         }
         Str value;
-        (void)param_get(ctx, name, name_len, &value);
+        (void)param_get_strict(ctx, name, name_len, &value);
         push_value(out, value, in_dq);
         return;
     }
@@ -873,7 +918,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             return;
         }
         Str value;
-        (void)param_get(ctx, name, name_len, &value);
+        (void)param_get_strict(ctx, name, name_len, &value);
         push_value(out, transform_apply(value, &t, ctx->scratch), in_dq);
         return;
     }
@@ -1134,7 +1179,7 @@ static size_t expand_dollar(Wctx* restrict ctx, Wbuf* restrict out, const char* 
             ++k;
         }
         Str value;
-        (void)param_get(ctx, w + j, k - j, &value);
+        (void)param_get_strict(ctx, w + j, k - j, &value);
         push_value(out, value, in_dq);
         return k;
     }
@@ -1146,7 +1191,7 @@ static size_t expand_dollar(Wctx* restrict ctx, Wbuf* restrict out, const char* 
 
     if (word_is_digit(c) || word_is_special_param(c)) {
         Str value;
-        (void)param_get(ctx, w + j, 1, &value);
+        (void)param_get_strict(ctx, w + j, 1, &value);
         push_value(out, value, in_dq);
         return j + 1;
     }
@@ -1400,6 +1445,7 @@ static void field_end(Wbuf* restrict b, size_t start, size_t end, bool split, Fi
 static void fields_split(Wctx* restrict ctx, Wbuf* restrict b, bool split, Fields* restrict out)
 {
     Str ifs = split ? ifs_get(ctx->sh) : Str_Lit("");
+    bool glob_ok = split && !ctx->sh->opt.noglob; // set -f: fields aren't globbed
     size_t ifs_len = word_str_len(ifs);
 
     size_t start = 0;
@@ -1418,7 +1464,7 @@ static void fields_split(Wctx* restrict ctx, Wbuf* restrict b, bool split, Field
                 continue; // "$@" in an assignment: joined with spaces by wb_to_str
             }
             if (exists || m == M_BREAK) {
-                field_end(b, start, i, split, out, ctx->scratch);
+                field_end(b, start, i, glob_ok, out, ctx->scratch);
             }
             start = i + 1;
             exists = false;
@@ -1433,13 +1479,13 @@ static void fields_split(Wctx* restrict ctx, Wbuf* restrict b, bool split, Field
             bool ws = c == ' ' || c == '\t' || c == '\n';
             if (ws) {
                 if (exists) {
-                    field_end(b, start, i, split, out, ctx->scratch);
+                    field_end(b, start, i, glob_ok, out, ctx->scratch);
                     ws_ended = true;
                 }
             }
             else {
                 if (exists || !ws_ended) {
-                    field_end(b, start, i, split, out, ctx->scratch); // a: :b has an empty field
+                    field_end(b, start, i, glob_ok, out, ctx->scratch); // a: :b has an empty field
                 }
                 ws_ended = false;
             }
@@ -1453,7 +1499,7 @@ static void fields_split(Wctx* restrict ctx, Wbuf* restrict b, bool split, Field
     }
 
     if (exists || !split) {
-        field_end(b, start, b->len, split, out, ctx->scratch);
+        field_end(b, start, b->len, glob_ok, out, ctx->scratch);
     }
 }
 

@@ -27,6 +27,7 @@
 #define EXIT_SUCCESS_END 2
 #define EXIT_SUCCESS_EXECUTE 3
 #define EXIT_CONTINUE 4
+#define EXIT_INCOMPLETE 5 // the interactive input needs more lines: if without fi, an open quote, a trailing |
 
 /* NCSH_ERROR_*
  * Common error messages (in the amount of times they occur in code, not in use), used to give user some info like in

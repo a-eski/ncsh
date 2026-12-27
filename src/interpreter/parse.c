@@ -73,6 +73,7 @@ static bool p_is_word(enum Token tok)
     case T_AND_IF:
     case T_OR_IF:
     case T_DSEMI:
+    case T_SEMI_AND:
     case T_DGREAT:
     case T_DLESS:
     case T_DLESSDASH:
@@ -185,6 +186,11 @@ static Node* node_new(Parser* restrict p, enum Node_Type type)
 {
     Node* n = arena_malloc(p->s, 1, Node);
     n->type = type;
+    Lexemes* lx = p->lx;
+    if (lx->lines && lx->count) {
+        size_t i = p->i < lx->count ? p->i : lx->count - 1;
+        n->line = (uint32_t)(lx->line_base + lx->lines[i]);
+    }
     return n;
 }
 
@@ -288,7 +294,7 @@ static bool p_at_list_end(Parser* restrict p)
         return true;
     }
     enum Token tok = p_peek(p);
-    if (tok == T_C_PARAN || tok == T_DSEMI) {
+    if (tok == T_C_PARAN || tok == T_DSEMI || tok == T_SEMI_AND) {
         return true;
     }
     static const char* closers[] = {"then", "elif", "else", "fi", "do", "done", "esac", "}"};
@@ -660,6 +666,10 @@ static Node* parse_case(Parser* restrict p)
                 item->end = CASE_CONTINUE;
             }
         }
+        else if (p_peek(p) == T_SEMI_AND) { // ;&
+            ++p->i;
+            item->end = CASE_FALLTHROUGH;
+        }
         else if (!p_is_kw(p, "esac")) {
             p_error(p, "';;' or 'esac'");
             return NULL;
@@ -689,7 +699,7 @@ static Node* parse_cond(Parser* restrict p)
             ++p->i;
             continue;
         }
-        if (tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_DSEMI || tok == T_ARITH) {
+        if (tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_DSEMI || tok == T_SEMI_AND || tok == T_ARITH) {
             p_error(p, NULL);
             return NULL;
         }

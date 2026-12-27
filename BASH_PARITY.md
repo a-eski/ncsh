@@ -156,11 +156,18 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   `||`, `!`, `( )`, `==`/`!=` patterns, `=~`, arithmetic operands for `-eq` and the others
 - [x] `.`/`source`, `eval`, `exec`, `command` (`-v`), `type`, `wait`, `read` (`-r`, `-p`, `IFS=`), `export`
 - [x] `NAME=value` before a builtin or function applies only while it runs
-- [ ] `set` (`-e`, `-u`, `-x`, `-o pipefail`), `readonly`
-- [ ] `$-` with the `set` options
-- [ ] `$PIPESTATUS`, `$LINENO`, `$RANDOM`, `$SECONDS` (bash)
-- [ ] scripts on stdin are read and run command by command, not read completely first (needed for `read` in scripts)
-- [ ] `;&` in `case`, `type` printing a function's body
+- [x] `set -e` (not in conditions, `&&`/`||` lists, `!`, or `$( )`), `-u`, `-x` (with `PS4`), `-f`, `-C`, `-a`,
+  `-o pipefail`, `-o NAME`/`+o NAME`, `set -o` listing
+- [x] `readonly`, `unset -f`; assigning a readonly variable stops a script, like bash
+- [x] `$-` with the `set` options
+- [x] `$LINENO`, `$RANDOM`, `$SECONDS` (bash)
+- [x] scripts on stdin are read as they run, a line at a time: commands in the script can read the lines after them
+- [x] `;&` in `case`
+- [x] the interactive prompt continues an unfinished command on the next line with `> ` (`if` without `fi`, a
+  trailing `|`, `&&` or `||`, an open quote, a here-document)
+- [x] `cd -`, `PWD`/`OLDPWD`, a failing `cd` returns 1; `command not found` messages like bash
+- [ ] `$PIPESTATUS` (needs arrays)
+- [ ] `type` printing a function's body
 
 ## Step 4: ported pieces
 
@@ -191,8 +198,8 @@ its old value in the shell arena.
 
 ## Known differences, not scheduled yet
 
-* The interactive line editor's handling of multi-line input: `if true; then` on its own is a syntax error at the
-  prompt instead of asking for more lines.
+* `$LINENO` in a command whose quoted word spans lines is the first line, bash uses the line where the word ends.
+* Multi-line commands are added to the history with their newlines.
 
 ## ncsh behavior that changed for parity
 
@@ -203,3 +210,5 @@ its old value in the shell arena.
 * Redirections belong to the command they're written on: `sort | wc -c < file` used to redirect the whole line.
 * `[ ... ]` is the `test` command: `if [ true ]` is true because `true` is a non-empty string, it used to run `true`.
 * `ls & ss` runs `ls` in the background and then `ss`, it used to be a syntax error.
+* At the prompt, `ls |`, `ls &&` and `if true; then` continue on the next line, they used to be syntax errors.
+* A command that isn't found prints `ncsh: NAME: command not found`, it used to print `ncsh: Could not run command`.
