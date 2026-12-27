@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "../debug.h"
@@ -25,11 +26,8 @@ typedef struct {
 // clang-format off
 enum Parser_State: size_t {
     PS_NONE =                    0,
-    IN_SINGLE_QUOTES =           1 << 0,
-    IN_DOUBLE_QUOTES =           1 << 1,
-    IN_BACKTICK_QUOTES =         1 << 2,
-    IN_FOR_C_STYLE =             1 << 3,
-    IN_MATH_EXPR =               1 << 4,
+    IN_FOR_C_STYLE =             1 << 0,
+    IN_MATH_EXPR =               1 << 1,
 };
 // clang-format on
 
@@ -182,25 +180,6 @@ static void data_cmd_update(Parser_Data* restrict data, Str s, enum Ops op) {
     data->cur_cmds->strs[data->cur_cmds->pos] = s;
     data->cur_cmds->ops[data->cur_cmds->pos] = op;
     ++data->cur_cmds->pos;
-}
-
-static inline bool is_in_quotes()
-{
-    return parser_state & IN_SINGLE_QUOTES || parser_state & IN_DOUBLE_QUOTES || parser_state & IN_BACKTICK_QUOTES;
-}
-
-static void handle_quotes(Parser_Data* restrict data, enum Parser_State in_state, Str_Builder* restrict sb)
-{
-    if (!(parser_state & in_state)) {
-        parser_state |= in_state;
-    } else {
-        parser_state &= ~in_state;
-
-        data->cur_cmds->strs[data->cur_cmds->pos] = *sb_to_joined_str(sb, ' ', data->s);
-        data->sb->n = 0; // zero out the string builder
-        data->cur_cmds->ops[data->cur_cmds->pos] = OP_CONST;
-        ++data->cur_cmds->pos;
-    }
 }
 
 static bool is_end_of_stmt(enum Token op)
@@ -805,37 +784,27 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
 
     switch (lexemes->ops[*i]) {
     case T_PIPE: {
-        if (is_in_quotes())
-            goto quoted;
 
         return parse_pipe(data, lexemes, i);
     }
 
     case T_AMP: {
-        if (is_in_quotes())
-            goto quoted;
 
         return parse_amp(data, lexemes, i);
     }
 
     case T_GT: {
-        if (is_in_quotes())
-            goto quoted;
 
         return parse_gt(data, lexemes, i);
     }
 
     case T_LT: {
-        if (is_in_quotes())
-            goto quoted;
 
         return parse_lt(data, lexemes, i);
     }
 
     case T_NUM: {
         const_op = OP_NUM;
-        if (is_in_quotes())
-            goto quoted;
         if (lexemes->strs[*i].length > 2 || *lexemes->strs[*i].value != '2')
             break;
 
@@ -870,13 +839,10 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         return (Parser_Internal){};
     }
 
-    case T_EQ: {
-        if (is_in_quotes())
-            goto quoted;
-
+    case T_EQ: { // only inside (( )): for ((i = 0; ...
         if (*i > 0 && lexemes->ops[*i - 1] == T_CONST) {
             peeked = peek(lexemes, *i + 1);
-            if (peeked == T_CONST || peeked == T_NUM || peeked == T_QUOTE || peeked == T_D_QUOTE || peeked == T_BACKTICK || peeked == T_DOLLAR) {
+            if (peeked == T_CONST || peeked == T_NUM || peeked == T_WORD) {
                 data->cur_cmds->op = OP_ASSIGNMENT;
                 data_cmd_update(data, lexemes->strs[*i], OP_ASSIGNMENT);
                 return (Parser_Internal){};
@@ -885,80 +851,52 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         break;
     }
 
-    case T_D_QUOTE: {
-        handle_quotes(data, IN_DOUBLE_QUOTES, data->sb);
-        return (Parser_Internal){};
-    }
-    case T_QUOTE: {
-        handle_quotes(data, IN_SINGLE_QUOTES, data->sb);
-        return (Parser_Internal){};
-    }
-    case T_BACKTICK: {
-        handle_quotes(data, IN_BACKTICK_QUOTES, data->sb);
-        return (Parser_Internal){};
-    }
+    case T_ASSIGNMENT: {
+        // NAME=value: three commands like before, NAME, =, and the value (expanded when the command runs)
+        Str* s = &lexemes->strs[*i];
+        char* eq = memchr(s->value, '=', s->length - 1);
+        assert(eq);
+        size_t name_len = (size_t)(eq - s->value);
+        Str name = {.value = arena_malloc(data->s, name_len + 1, char), .length = name_len + 1};
+        memcpy(name.value, s->value, name_len);
+        Str value = {.value = eq + 1, .length = s->length - name_len - 1};
 
-    case T_DOLLAR: {
-        if (is_in_quotes()) {
-            const_op = OP_STR_EXPANSION;
-            goto quoted;
+        enum Ops value_op = OP_WORD;
+        if (!memchr(value.value, '\'', value.length - 1) && !strpbrk(value.value, "\"\\$`~*?[")) {
+            value_op = estrisnum(value) && strpbrk(value.value, "0123456789") ? OP_NUM : OP_CONST;
         }
 
-        peeked = peek(lexemes, *i + 1);
-        if (peeked == T_CONST) {
-            ++*i;
-            data_cmd_update(data, lexemes->strs[*i], OP_VARIABLE);
-            return (Parser_Internal){};
+        if (data->cur_cmds->pos + 4 >= data->cur_cmds->cap) {
+            cmd_realloc(data->cur_cmds, data->s);
         }
-        if (peeked == T_O_PARAN) {
-            consume(lexemes, i, T_O_PARAN);
-            ++*i;
-            if (data->cur_cmds->pos > 0)
-                data->cur_cmds = cmd_next(data->cur_cmds, data->s);
-
-            parser_state |= IN_MATH_EXPR;
-            data_cmd_update(data, Str_Lit("$("), OP_MATH_EXPR_START);
-            return (Parser_Internal){};
-        }
-
-        break;
-    }
-
-    case T_HOME: {
-        if (is_in_quotes())
-            goto quoted;
-
-        data_cmd_update(data, lexemes->strs[*i], OP_HOME_EXPANSION);
+        data->cur_cmds->op = OP_ASSIGNMENT;
+        data_cmd_update(data, name, OP_CONST);
+        data_cmd_update(data, Str_Lit("="), OP_ASSIGNMENT);
+        data_cmd_update(data, value, value_op);
         return (Parser_Internal){};
     }
 
-    case T_GLOB: {
-        if (is_in_quotes())
-            goto quoted;
-
-        data_cmd_update(data, lexemes->strs[*i], OP_GLOB_EXPANSION);
+    case T_WORD: {
+        if (parser_state & IN_FOR_C_STYLE) {
+            break; // expanded like any word, then used as a number
+        }
+        data_cmd_update(data, lexemes->strs[*i], OP_WORD);
         return (Parser_Internal){};
     }
 
     case T_TRUE: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_TRUE);
         return (Parser_Internal){};
     }
 
     case T_FALSE: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_FALSE);
         return (Parser_Internal){};
     }
 
     case T_IF: {
-        if (is_in_quotes())
-            goto quoted;
 
         Parser_Internal rv = parse_if(data, i);
         if (rv.parser_errno)
@@ -968,8 +906,6 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
     }
 
     case T_WHILE: {
-        if (is_in_quotes())
-            goto quoted;
 
         Parser_Internal rv = parse_while(data, i);
         if (rv.parser_errno)
@@ -979,8 +915,6 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
     }
 
     case T_FOR: {
-        if (is_in_quotes())
-            goto quoted;
 
         Parser_Internal rv = parse_for(data, i);
         if (rv.parser_errno)
@@ -989,48 +923,36 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         return (Parser_Internal){};
     }
     case T_IN: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_IN);
         return (Parser_Internal){};
     }
 
     case T_EQ_A: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_EQ_A);
         data->cur_cmds->prev_op = OP_EQ_A;
         return (Parser_Internal){};
     }
     case T_LT_A: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_LT_A);
         data->cur_cmds->prev_op = OP_LT_A;
         return (Parser_Internal){};
     }
     case T_LE_A: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_LE_A);
         data->cur_cmds->prev_op = OP_LE_A;
         return (Parser_Internal){};
     }
     case T_GT_A: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_GT_A);
         data->cur_cmds->prev_op = OP_GT_A;
         return (Parser_Internal){};
     }
     case T_GE_A: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_GE_A);
         data->cur_cmds->prev_op = OP_GE_A;
@@ -1038,8 +960,6 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
     }
 
     case T_PLUS: {
-        if (is_in_quotes())
-            goto quoted;
 
         if (parser_state & IN_FOR_C_STYLE && peek(lexemes, *i + 1) == T_PLUS) {
             ++*i;
@@ -1053,8 +973,6 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         return (Parser_Internal){};
     }
     case T_MINUS: {
-        if (is_in_quotes())
-            goto quoted;
 
         if (!(parser_state & IN_FOR_C_STYLE || parser_state & IN_MATH_EXPR))
             break;
@@ -1071,24 +989,18 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         return (Parser_Internal){};
     }
     case T_MOD: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_MOD);
         data->cur_cmds->prev_op = OP_MOD;
         return (Parser_Internal){};
     }
     case T_FSLASH: {
-        if (is_in_quotes())
-            goto quoted;
 
         data_cmd_update(data, lexemes->strs[*i], OP_DIV);
         data->cur_cmds->prev_op = OP_DIV;
         return (Parser_Internal){};
     }
     case T_STAR: {
-        if (is_in_quotes())
-            goto quoted;
 
         if (peek(lexemes, *i + 1) == T_STAR) {
             consume(lexemes, i, T_STAR);
@@ -1102,29 +1014,24 @@ static Parser_Internal parse_token(Parser_Data* restrict data, Lexemes* restrict
         return (Parser_Internal){};
     }
     case T_C_PARAN: {
-        if (is_in_quotes())
-            goto quoted;
 
         parser_state &= ~IN_MATH_EXPR;
         data_cmd_update(data, lexemes->strs[*i], OP_MATH_EXPR_END);
         return (Parser_Internal){};
     }
     case T_SEMIC: {
-        if (is_in_quotes())
-            goto quoted;
 
         return (Parser_Internal){};
     }
 
     default: {
-    quoted:
-        if (is_in_quotes()) {
-            if (lexemes->strs[*i].length > 1) // found by fuzz_vm_math: empty lexemes broke joining the quoted string
-                sb_add(&lexemes->strs[*i], data->sb, data->s);
-            return (Parser_Internal){};
-        }
         break;
     }
+    }
+
+    if (lexemes->ops[*i] == T_WORD) {
+        data_cmd_update(data, lexemes->strs[*i], OP_WORD);
+        return (Parser_Internal){};
     }
 
     if (const_op == OP_CONST && parser_state & IN_FOR_C_STYLE) {

@@ -7,6 +7,7 @@
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/parse.h"
 #include "../../src/interpreter/vm.h"
+#include "../../src/vars.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../lib/arena_test_helper.h"
 
@@ -16,15 +17,19 @@ volatile int sigwinch_caught;
 
 // use a macro so line numbers are preserved
 #define vm_tester(input)                                                                                               \
+    ARENA_TEST_SETUP;                                                                                                  \
     SCRATCH_ARENA_TEST_SETUP;                                                                                          \
+    Shell shell = {.arena = a};                                                                                        \
+    vars_new(&shell);                                                                                                  \
                                                                                                                        \
     Lexemes lexemes = {0};                                                                                             \
     lex(Str_Get(input), &lexemes, &scratch_arena);                                                                     \
     auto parse_rv = parse(&lexemes, &scratch_arena);                                                                   \
     eassert(!parse_rv.parser_errno);                                                                                   \
-    int res = vm_execute(parse_rv.output.stmts, &(Shell){}, &scratch_arena);                                           \
+    int res = vm_execute(parse_rv.output.stmts, &shell, &scratch_arena);                                               \
     eassert(res == EXIT_SUCCESS || res == EXIT_FAILURE_CONTINUE);                                                      \
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    SCRATCH_ARENA_TEST_TEARDOWN;                                                                                       \
+    ARENA_TEST_TEARDOWN;
 
 void vm_tests()
 {

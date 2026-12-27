@@ -21,33 +21,28 @@
 
 enum Token {
     T_NONE,
-    T_CONST,
-    T_NUM,
-    T_QUOTE,     // '
-    T_D_QUOTE,   // "
-    T_BACKTICK,  // `
+    T_CONST,     // a word without quotes, expansions, or pattern characters
+    T_NUM,       // a word that is a number
+    T_WORD,      // a word that needs expanding: quotes, backslashes, $, `, unquoted * ? [, or a leading ~
+    T_ASSIGNMENT,// NAME=value in command position (the value can need expanding)
     T_O_PARAN,   // (
     T_C_PARAN,   // )
-    T_O_BRACK,   // [
-    T_C_BRACK,   // ]
-    T_FSLASH,    // /
-    // T_BSLASH,    // '\'
+    T_O_BRACK,   // [ (the whole word [ or [[, test conditions)
+    T_C_BRACK,   // ] (the whole word ] or ]])
     T_SEMIC,     // ;
-    T_STAR,      // *
-    T_QUESTION,  // ?
-    T_GLOB,      // *, ?
-    T_BANG,      // !
-    T_EQ,        // =
+    T_PIPE,      // |
+    T_AMP,       // &
     T_GT,        // >
     T_LT,        // <
+    // operators only produced inside (( )), like for ((i = 0; i < 3; i++))
+    T_FSLASH,    // /
+    T_STAR,      // *
+    T_BANG,      // !
+    T_EQ,        // =
     T_PLUS,      // +
     T_MINUS,     // -
     T_MOD,       // %
-    T_DOLLAR,    // $
-    T_HOME,      // ~
-    T_WS,        // whitespace \t, \r, \n, \0, ' '
-    T_PIPE,      // |
-    T_AMP,       // &
+    // reserved words, only in command position (echo if prints if)
     T_IF,
     T_FI,
     T_THEN,
@@ -57,7 +52,7 @@ enum Token {
     T_FOR,
     T_WHILE,
     T_DONE,
-    T_IN,
+    T_IN,        // only after for NAME
     T_EQ_A,     // -eq
     T_GT_A,     // -gt
     T_GE_A,     // -ge
@@ -75,7 +70,10 @@ typedef struct {
 } Lexemes;
 
 /* lex
- * Turns the inputted line into values, lengths, and bytecodes that can be parsed.
+ * Splits the line into words and operators, like other shells: only unquoted blanks and | & ; ( ) < > separate words.
+ * Words keep their quotes, backslashes, and $ expressions, they're expanded when the command runs (word.h):
+ * echo "a  b"$X'c d' is two lexemes, echo and "a  b"$X'c d' (T_WORD).
+ * Inside (( )) (C style for loops) arithmetic operators are separate lexemes too.
  * Populates lexemes with the output.
  */
 void lex(Str line, Lexemes* lexemes, Arena* restrict scratch);

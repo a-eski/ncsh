@@ -44,9 +44,7 @@ enum Ops : uint8_t {
     // Expansions
     OP_VARIABLE,                              // (starting with $, $VAR)
     OP_ASSIGNMENT,                            // (var=val)
-    OP_HOME_EXPANSION,                        // ~
-    OP_GLOB_EXPANSION,                        // * or ?
-    OP_STR_EXPANSION,                         // "file: $file"
+    OP_WORD,                                  // a word expanded when the command runs: "a $b", ~/x, *.c (word.h)
 
     OP_JUMP,
     OP_JUMP_IF_FALSE,

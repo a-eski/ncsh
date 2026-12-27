@@ -117,13 +117,14 @@ make test_script # or make tsc, splitting scripts into commands for noninteracti
 make test_parse # or make tp
 make test_expand # or make te
 make test_vm # or make tvm
-make test_vm_math # or make tvmm
+make test_arith # or make tari, $(( )) arithmetic
 make test_conf # or make tc
 make test_fzf # or make tf
 make test_z # or make tz
 make test_arena # or make ta
 make test_ncsh_bash # or make tnb
 make test_noninteractive # or make tni, end to end: ncsh -c, script files, scripts on stdin (builds debug first)
+make test_compare # or make tcmp, compares ncsh -c with bash -c on the snippets in tests/compare/cases.sh
 ```
 
 Test executables exit with a failure when a test fails, so `make check` stops at the first failing suite.
@@ -137,7 +138,7 @@ make fuzz_ac # or make fac, autocompletion trie
 make fuzz_lex # or make fp, lexer
 make fuzz_parse # or make fpa, lexer + parser
 make fuzz_expand # or make fex, variable/home/glob/alias expansion
-make fuzz_vm_math # or make fvm, math expressions and conditions
+make fuzz_vm_math # or make fvm, $(( )) arithmetic and numeric conditions
 make fuzz_conf # or make fcf, rc file (ncshrc) processing
 make fuzz_script # or make fsc, noninteractive mode: scripts split into commands, lexed and parsed (nothing runs)
 make fuzz_history # or make fh, history file loading + autocompletion hints

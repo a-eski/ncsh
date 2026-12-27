@@ -72,6 +72,9 @@ typedef struct {
     Commands* next_cmds;
     size_t pos;
 
+    Commands* prefix;    // X=1 cmd: the assignments for cmd's environment, NAME = value three commands each
+    size_t prefix_count;
+
     Shell* sh;
     Arena* s;
 

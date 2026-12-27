@@ -4,7 +4,7 @@ require './acceptance_tests/tests/common'
 
 def for_expansion_test(row)
   assert_check_new_row(row)
-  @tty.send_line_exact('for file in src/*.c; do echo $file done')
+  @tty.send_line_exact('for file in src/*.c; do echo "$file"; done')
   row += 1
   @tty.assert_row(row, 'src/alias.c')
   row += 1

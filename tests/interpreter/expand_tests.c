@@ -1,4 +1,7 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdlib.h>
+#include <string.h>
 
 #include "../lib/arena_test_helper.h"
 #include "../lib/shell_test_helper.h"
@@ -31,9 +34,9 @@ void expand_home_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     eassert(!memcmp(cmds->strs[1].value, home.value, home.length - 1));
     eassert(cmds->strs[1].length == home.length);
     eassert(cmds->ops[1] == OP_CONST);
@@ -53,6 +56,11 @@ void expand_home_with_xdg_config_home_test()
     char* envp[] = {home_var, xdg_var, NULL};
     Shell shell = {0};
     shell_init(&shell, &a, envp);
+    // ~ is HOME from the environment, like other shells
+    char* original_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+    char* original_xdg = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    setenv("HOME", "/home/expand_test", 1);
+    setenv("XDG_CONFIG_HOME", "/home/expand_test/.config", 1);
 
     auto line = Str_Lit("ls ~/snap");
 
@@ -64,11 +72,23 @@ void expand_home_with_xdg_config_home_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
-    eassert(!strcmp(cmds->strs[1].value, "/home/expand_test/snap"));
-    eassert(cmds->ops[1] == OP_CONST);
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
+    bool expanded = !strcmp(cmds->strs[1].value, "/home/expand_test/snap") && cmds->ops[1] == OP_CONST;
+
+    if (original_home) {
+        setenv("HOME", original_home, 1);
+    }
+    if (original_xdg) {
+        setenv("XDG_CONFIG_HOME", original_xdg, 1);
+    }
+    else {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+    free(original_home);
+    free(original_xdg);
+    eassert(expanded);
 
     SCRATCH_ARENA_TEST_TEARDOWN;
     ARENA_TEST_TEARDOWN;
@@ -93,11 +113,11 @@ void expand_home_suffix_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
     auto res = estrcat(&home, &Str_Lit("/snap"), &s);
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds;
     eassert(!memcmp(cmds->strs[1].value, res->value, res->length - 1));
     eassert(cmds->strs[1].length == res->length);
     eassert(cmds->ops[1] == OP_CONST);
@@ -124,25 +144,17 @@ void expand_glob_star_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
-    auto compile = Str_Lit("COMPILE.md");
-    eassert(!memcmp(cmds->strs[1].value, compile.value, compile.length - 1));
-    eassert(cmds->strs[1].length == compile.length);
-    eassert(cmds->ops[1] == OP_CONST);
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
+    const char* expected[] = {"BASH_PARITY.md", "COMPILE.md", "NOTES.md", "README.md"};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        eassert(!strcmp(cmds->strs[i + 1].value, expected[i]));
+        eassert(cmds->strs[i + 1].length == strlen(expected[i]) + 1);
+        eassert(cmds->ops[i + 1] == OP_CONST);
+    }
 
-    auto notes = Str_Lit("NOTES.md");
-    eassert(!memcmp(cmds->strs[2].value, notes.value, notes.length - 1));
-    eassert(cmds->strs[2].length == notes.length);
-    eassert(cmds->ops[2] == OP_CONST);
-
-    auto readme = Str_Lit("README.md");
-    eassert(!memcmp(cmds->strs[3].value, readme.value, readme.length - 1));
-    eassert(cmds->strs[3].length == readme.length);
-    eassert(cmds->ops[3] == OP_CONST);
-
-    eassert(!cmds->strs[4].value);
+    eassert(!cmds->strs[5].value);
     eassert(!cmds->next);
 
     SCRATCH_ARENA_TEST_TEARDOWN;
@@ -167,9 +179,9 @@ void expand_glob_question_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     auto z = Str_Lit("src/z/z.c");
     eassert(!memcmp(cmds->strs[1].value, z.value, z.length - 1));
     eassert(cmds->strs[1].length == z.length);
@@ -200,9 +212,9 @@ void expand_glob_multiple_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     eassert(cmds->count >= 18);
 
     eassert(!memcmp(cmds->strs[0].value, LS.value, LS.length - 1));
@@ -221,7 +233,7 @@ void expand_var_test()
     Shell shell = {0};
     shell_init(&shell, &a, envp_ptr);
     auto one = Str_Lit("1");
-    *vars_add_or_get(shell.vars, Str_Lit("VAL")) = Var_s(one);
+    *vars_add_or_get(shell.vars, Str_Lit("VAL"), &a) = Var_s(one);
 
     auto line = Str_Lit("echo $VAL");
 
@@ -233,12 +245,12 @@ void expand_var_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     eassert(!memcmp(cmds->strs[1].value, one.value, one.length - 1));
     eassert(cmds->strs[1].length == one.length);
-    eassert(cmds->ops[1] == OP_VARIABLE);
+    eassert(cmds->ops[1] == OP_NUM);
 
     eassert(!cmds->strs[2].value);
     eassert(!cmds->next);
@@ -265,9 +277,9 @@ void expand_var_path_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     auto path = *env_add_or_get(shell.env, Str_Lit("PATH"));
     eassert(!memcmp(cmds->strs[1].value, path.value, path.length - 1));
     eassert(cmds->strs[1].length == path.length);
@@ -298,9 +310,9 @@ void expand_var_home_test()
     vm.sh = &shell;
     vm.cmds = vm.next_cmds;
 
-    expand(&vm, &s);
+    eassert(expand(&vm, &s));
 
-    auto cmds = rv.output.stmts->head->commands;
+    auto cmds = vm.cmds; // the expanded copy, the parsed commands don't change
     auto home = *env_home_get(shell.env);
     eassert(!memcmp(cmds->strs[1].value, home.value, home.length - 1));
     eassert(cmds->strs[1].length == home.length);

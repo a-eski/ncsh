@@ -41,10 +41,15 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     Shell shell = {0};
     shell_init(&shell, &arena, environ);
     // some variables and an alias for the input to refer to
-    *vars_add_or_get(shell.vars, Str_Lit("VAR")) = Var_s(Str_Lit("value"));
+    vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
     Num forty_two = estrtonum(Str_Lit("42")); // not inside Var_n: the macro would split Str_Lit's commas
-    *vars_add_or_get(shell.vars, Str_Lit("NUM")) = Var_n(forty_two);
-    *vars_add_or_get(shell.vars, Str_Lit("EMPTY")) = Var_s(Str_Lit(""));
+    *vars_add_or_get(shell.vars, Str_Lit("NUM"), &shell.arena) = Var_n(forty_two);
+    vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
+    vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
+    shell.params_count = 2;
+    shell.params = arena_malloc(&shell.arena, 2, Str);
+    shell.params[0] = Str_Lit("p 1");
+    shell.params[1] = Str_Lit("");
     alias_add(*estrdup(&Str_Lit("ll=ls -l"), &shell.arena), &shell.arena);
 
     Str line = {.value = arena_malloc(&scratch_arena, Size + 1, char), .length = Size + 1};
@@ -62,7 +67,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         // expand every command group in the first statement
         for (Commands* cmds = vm.next_cmds; cmds; cmds = cmds->next) {
             vm.cmds = cmds;
-            expand(&vm, &scratch_arena);
+            (void)expand(&vm, &scratch_arena); // expansion errors (${X:?}) are fine
         }
     }
 

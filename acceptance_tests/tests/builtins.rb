@@ -57,7 +57,7 @@ def quote_echo_test(row)
   @tty.assert_row(row, 'hello')
   row += 1
 
-  @tty.send_line('echo `hello`')
+  @tty.send_line('echo `echo hello`')
   row += 1
   @tty.assert_row(row, 'hello')
   row += 1

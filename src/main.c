@@ -53,7 +53,9 @@ Config* conf_;
 static char* arena_init(Shell* restrict shell)
 {
     constexpr int arena_capacity = 1 << 24;
-    constexpr int scratch_capacity = 1 << 20;
+    // the VM resets half of scratch for every command (loops), the other half holds the parsed line.
+    // Untouched pages of the block aren't backed by memory, the size only limits large expansions like $(seq 100000).
+    constexpr int scratch_capacity = 1 << 24;
     constexpr int total_capacity = arena_capacity + scratch_capacity;
 
     char* memory = malloc(total_capacity);
@@ -62,7 +64,7 @@ static char* arena_init(Shell* restrict shell)
     }
 
     shell->arena = (Arena){.start = memory, .end = memory + (arena_capacity)};
-    char* scratch_memory_start = memory + (arena_capacity + 1);
+    char* scratch_memory_start = memory + arena_capacity; // was + 1: the end was a byte past the block
     shell->scratch =
         (Arena){.start = scratch_memory_start, .end = scratch_memory_start + (scratch_capacity)};
 
@@ -218,6 +220,8 @@ static char* init(Shell* restrict shell, char** restrict envp)
     }
 
     shell->interactive = true;
+    shell->pid = getpid();
+    shell->name = Str_Lit("ncsh");
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
 
@@ -458,6 +462,22 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
         file = argv[i];
     }
 
+    // $0 and the positional parameters: ncsh -c CMD NAME ARGS..., ncsh FILE ARGS..., ncsh - ARGS...
+    const char* param_name = argv[0];
+    int params_start = i;
+    if (command) {
+        if (i < argc) {
+            param_name = argv[i];
+            params_start = i + 1;
+        }
+    }
+    else if (i < argc) {
+        if (file) {
+            param_name = file;
+        }
+        params_start = i + 1;
+    }
+
     // the script
     const char* name = command ? "-c" : file ? file : "stdin";
     char* buffer = NULL;
@@ -499,6 +519,15 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     shell.interactive = false;
     env_new(&shell, envp, &shell.arena);
     vars_new(&shell);
+    shell.pid = getpid();
+    shell.name = Str_Get((char*)param_name);
+    if (params_start < argc) {
+        shell.params_count = (size_t)(argc - params_start);
+        shell.params = arena_malloc(&shell.arena, shell.params_count, Str);
+        for (size_t p = 0; p < shell.params_count; ++p) {
+            shell.params[p] = Str_Get(argv[params_start + (int)p]);
+        }
+    }
 
     int rv = noninteractive_run(source, name, &shell);
 

@@ -9,6 +9,39 @@
 #include "../lib/test_defines.h"
 
 [[maybe_unused]]
+typedef struct {
+    enum Token tok;
+    const char* str;
+} Lex_Expect;
+
+// lexes line, checks the lexemes are expected (token and string), prints the first difference
+static bool lex_check(const char* line, const Lex_Expect* expected, size_t n, Arena* scratch)
+{
+    Lexemes lexemes = {0};
+    lex(Str_Get((char*)line), &lexemes, scratch);
+    bool ok = lexemes.count == n;
+    for (size_t i = 0; ok && i < n; ++i) {
+        ok = lexemes.ops[i] == expected[i].tok && !strcmp(lexemes.strs[i].value, expected[i].str) &&
+             lexemes.strs[i].length == strlen(expected[i].str) + 1;
+    }
+    if (!ok) {
+        printf("lex '%s': expected %zu lexemes, got %zu\n", line, n, lexemes.count);
+        for (size_t i = 0; i < lexemes.count; ++i) {
+            printf("  %zu: %d '%s'%s\n", i, lexemes.ops[i], lexemes.strs[i].value,
+                   i < n && (lexemes.ops[i] != expected[i].tok || strcmp(lexemes.strs[i].value, expected[i].str))
+                       ? "  <- different"
+                       : "");
+        }
+    }
+    return ok;
+}
+
+#define lex_expect(line, ...)                                                                                          \
+    SCRATCH_ARENA_TEST_SETUP;                                                                                          \
+    const Lex_Expect expected[] = {__VA_ARGS__};                                                                       \
+    eassert(lex_check(line, expected, sizeof(expected) / sizeof(expected[0]), &scratch_arena));                        \
+    SCRATCH_ARENA_TEST_TEARDOWN;
+
 void lex_print(Lexemes* lexemes)
 {
     printf("count %zu\n", lexemes->count);
@@ -110,17 +143,8 @@ void lex_comment_mid_word_test()
 // # inside quotes isn't a comment
 void lex_comment_in_quotes_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    Lexemes lexemes = {0};
-    lex(Str_Lit("echo \"a # b\" 'c # d'"), &lexemes, &scratch_arena);
-    // echo " a # b " ' c # d '
-    eassert(lexemes.count == 11);
-    eassert(lexemes.ops[1] == T_D_QUOTE);
-    eassert(!strcmp(lexemes.strs[3].value, "#"));
-    eassert(lexemes.ops[10] == T_QUOTE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // # inside quotes isn't a comment, quotes stay in the word
+    lex_expect("echo \"a # b\" 'c # d'", {T_CONST, "echo"}, {T_WORD, "\"a # b\""}, {T_WORD, "'c # d'"});
 }
 
 // a comment ends at a newline
@@ -552,371 +576,63 @@ void lex_stdout_and_stderr_redirection_append_test()
 
 void lex_assignment_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=\"Hello\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 5);
-
-    eassert(!memcmp(lexemes.strs[0].value, "STR", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 4);
-
-    eassert(!memcmp(lexemes.strs[1].value, "=", 1));
-    eassert(lexemes.ops[1] == T_EQ);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "\"", 1));
-    eassert(lexemes.ops[2] == T_D_QUOTE);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "Hello", 6));
-    eassert(lexemes.ops[3] == T_CONST);
-    eassert(lexemes.strs[3].length == 6);
-
-    eassert(!memcmp(lexemes.strs[4].value, "\"", 1));
-    eassert(lexemes.ops[4] == T_D_QUOTE);
-    eassert(lexemes.strs[4].length == 2);
-
-    eassert(!lexemes.strs[5].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("STR=\"Hello\"", {T_ASSIGNMENT, "STR=\"Hello\""});
 }
 
 void lex_assignment_spaces_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=\"ls -a\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 6);
-
-    eassert(!memcmp(lexemes.strs[0].value, "STR", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 4);
-
-    eassert(!memcmp(lexemes.strs[1].value, "=", 1));
-    eassert(lexemes.ops[1] == T_EQ);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "\"", 1));
-    eassert(lexemes.ops[2] == T_D_QUOTE);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "ls", 2));
-    eassert(lexemes.ops[3] == T_CONST);
-    eassert(lexemes.strs[3].length == 3);
-
-    eassert(!memcmp(lexemes.strs[4].value, "-a", 2));
-    eassert(lexemes.ops[4] == T_CONST);
-    eassert(lexemes.strs[4].length == 3);
-
-    eassert(!memcmp(lexemes.strs[5].value, "\"", 1));
-    eassert(lexemes.ops[5] == T_D_QUOTE);
-    eassert(lexemes.strs[5].length == 2);
-
-    eassert(!lexemes.strs[6].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("STR=\"ls -a\"", {T_ASSIGNMENT, "STR=\"ls -a\""});
 }
 
 void lex_variable_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo $STR");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 3);
-
-    eassert(!memcmp(lexemes.strs[0].value, "echo", 5));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length = 5);
-
-    eassert(!memcmp(lexemes.strs[1].value, "$", 1));
-    eassert(lexemes.ops[1] == T_DOLLAR);
-    eassert(lexemes.strs[1].length = 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "STR", 3));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length = 4);
-
-    eassert(!lexemes.strs[3].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo $STR", {T_CONST, "echo"}, {T_WORD, "$STR"});
 }
 
 void lex_variable_and_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("STR=hello && echo $STR");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 8);
-
-    eassert(!memcmp(lexemes.strs[0].value, "STR", sizeof("STR")));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == sizeof("STR"));
-
-    eassert(!memcmp(lexemes.strs[1].value, "=", sizeof("=")));
-    eassert(lexemes.ops[1] == T_EQ);
-    eassert(lexemes.strs[1].length == sizeof("="));
-
-    eassert(!memcmp(lexemes.strs[2].value, "hello", sizeof("hello")));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length == sizeof("hello"));
-
-    eassert(!memcmp(lexemes.strs[3].value, "&", sizeof("&")));
-    eassert(lexemes.ops[3] == T_AMP);
-    eassert(lexemes.strs[3].length == sizeof("&"));
-
-    eassert(!memcmp(lexemes.strs[4].value, "&", sizeof("&")));
-    eassert(lexemes.ops[4] == T_AMP);
-    eassert(lexemes.strs[4].length == sizeof("&"));
-
-    eassert(!memcmp(lexemes.strs[5].value, "echo", sizeof("echo")));
-    eassert(lexemes.ops[5] == T_CONST);
-    eassert(lexemes.strs[5].length = sizeof("echo"));
-
-    eassert(!memcmp(lexemes.strs[6].value, "$", sizeof("$")));
-    eassert(lexemes.ops[6] == T_DOLLAR);
-    eassert(lexemes.strs[6].length = sizeof("$"));
-
-    eassert(!memcmp(lexemes.strs[7].value, "STR", sizeof("STR")));
-    eassert(lexemes.ops[7] == T_CONST);
-    eassert(lexemes.strs[7].length = sizeof("STR"));
-
-    eassert(!lexemes.strs[8].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("STR=hello && echo $STR", {T_ASSIGNMENT, "STR=hello"}, {T_AMP, "&"}, {T_AMP, "&"}, {T_CONST, "echo"},
+               {T_WORD, "$STR"});
 }
 
 void lex_double_quotes_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo \"hello\"");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "echo", 5));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 5);
-
-    eassert(!memcmp(lexemes.strs[1].value, "\"", 1));
-    eassert(lexemes.ops[1] == T_D_QUOTE);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "hello", 6));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length == 6);
-
-    eassert(!memcmp(lexemes.strs[3].value, "\"", 1));
-    eassert(lexemes.ops[3] == T_D_QUOTE);
-    eassert(lexemes.strs[3].length == 2);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo \"hello\"", {T_CONST, "echo"}, {T_WORD, "\"hello\""});
 }
 
 void lex_single_quotes_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo \'hello\'");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "echo", 5));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 5);
-
-    eassert(!memcmp(lexemes.strs[1].value, "'", 1));
-    eassert(lexemes.ops[1] == T_QUOTE);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "hello", 6));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length == 6);
-
-    eassert(!memcmp(lexemes.strs[3].value, "'", 1));
-    eassert(lexemes.ops[3] == T_QUOTE);
-    eassert(lexemes.strs[3].length == 2);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo 'hello'", {T_CONST, "echo"}, {T_WORD, "'hello'"});
 }
 
 void lex_backtick_quotes_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo `hello`");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "echo", 5));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 5);
-
-    eassert(!memcmp(lexemes.strs[1].value, "`", 1));
-    eassert(lexemes.ops[1] == T_BACKTICK);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "hello", 6));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length == 6);
-
-    eassert(!memcmp(lexemes.strs[3].value, "`", 1));
-    eassert(lexemes.ops[3] == T_BACKTICK);
-    eassert(lexemes.strs[3].length == 2);
-
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo `hello`", {T_CONST, "echo"}, {T_WORD, "`hello`"});
 }
 
 void lex_home_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ~");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 2);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "~", 2));
-    eassert(lexemes.ops[1] == T_HOME);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!lexemes.strs[2].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls ~", {T_CONST, "ls"}, {T_WORD, "~"});
 }
 
 void lex_home_at_start_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ~/tmp");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 2);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "~/tmp", sizeof("~/tmp") - 1));
-    eassert(lexemes.ops[1] == T_HOME);
-    eassert(lexemes.strs[1].length == sizeof("~/tmp"));
-
-    eassert(!lexemes.strs[2].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls ~/tmp", {T_CONST, "ls"}, {T_WORD, "~/tmp"});
 }
 
 void lex_glob_star_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls *.md");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 2);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "*.md", sizeof("*.md") - 1));
-    eassert(lexemes.strs[1].length == sizeof("*.md"));
-    eassert(lexemes.ops[1] == T_GLOB);
-
-    eassert(!lexemes.strs[2].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls *.md", {T_CONST, "ls"}, {T_WORD, "*.md"});
 }
 
 void lex_glob_star_middle_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls src/*.c");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 2);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    auto src = Str_Lit("src/*.c");
-    eassert(!memcmp(lexemes.strs[1].value, src.value, src.length - 1));
-    eassert(lexemes.strs[1].length == src.length);
-    eassert(lexemes.ops[1] == T_GLOB);
-
-    eassert(!lexemes.strs[2].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls src/*.c", {T_CONST, "ls"}, {T_WORD, "src/*.c"});
 }
 
 void lex_glob_question_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("ls ?.md");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 2);
-
-    eassert(!memcmp(lexemes.strs[0].value, "ls", 3));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == 3);
-
-    eassert(!memcmp(lexemes.strs[1].value, "?.md", sizeof("?.md") - 1));
-    eassert(lexemes.strs[1].length == sizeof("?.md"));
-    eassert(lexemes.ops[1] == T_GLOB);
-
-    eassert(!lexemes.strs[2].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("ls ?.md", {T_CONST, "ls"}, {T_WORD, "?.md"});
 }
 
 void lex_glob_star_shouldnt_crash()
@@ -972,758 +688,192 @@ void lex_glob_question_and_tilde_home_shouldnt_crash()
 
 void lex_bool_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("false && true || false");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 7);
-
-    eassert(!memcmp(lexemes.strs[0].value, "false", 6));
-    eassert(lexemes.ops[0] == T_FALSE);
-    eassert(lexemes.strs[0].length == 6);
-
-    eassert(!memcmp(lexemes.strs[1].value, "&", 1));
-    eassert(lexemes.ops[1] == T_AMP);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "&", 1));
-    eassert(lexemes.ops[2] == T_AMP);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "true", 5));
-    eassert(lexemes.ops[3] == T_TRUE);
-    eassert(lexemes.strs[3].length == 5);
-
-    eassert(!memcmp(lexemes.strs[4].value, "|", 1));
-    eassert(lexemes.ops[4] == T_PIPE);
-    eassert(lexemes.strs[4].length == 2);
-
-    eassert(!memcmp(lexemes.strs[5].value, "|", 1));
-    eassert(lexemes.ops[5] == T_PIPE);
-    eassert(lexemes.strs[5].length == 2);
-
-    eassert(!memcmp(lexemes.strs[6].value, "false", 6));
-    eassert(lexemes.ops[6] == T_FALSE);
-    eassert(lexemes.strs[6].length == 6);
-
-    eassert(!lexemes.strs[7].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("false && true || false", {T_FALSE, "false"}, {T_AMP, "&"}, {T_AMP, "&"}, {T_TRUE, "true"},
+               {T_PIPE, "|"}, {T_PIPE, "|"}, {T_FALSE, "false"});
 }
 
 void lex_if_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    // eassert(lexemes.count == 14);
-
-    eassert(lexemes.ops[0] == T_IF);
-    eassert(lexemes.ops[1] == T_O_BRACK);
-    eassert(lexemes.ops[2] == T_NUM);
-    eassert(lexemes.ops[3] == T_EQ_A);
-    eassert(lexemes.ops[4] == T_NUM);
-    eassert(lexemes.ops[5] == T_C_BRACK);
-    eassert(lexemes.ops[6] == T_SEMIC);
-    eassert(lexemes.ops[7] == T_THEN);
-    eassert(lexemes.ops[8] == T_CONST);
-    eassert(lexemes.ops[9] == T_QUOTE);
-    eassert(lexemes.ops[10] == T_CONST);
-    eassert(lexemes.ops[11] == T_QUOTE);
-    eassert(lexemes.ops[12] == T_SEMIC);
-    eassert(lexemes.ops[13] == T_FI);
-    eassert(!lexemes.ops[14])
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; fi", {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"},
+               {T_NUM, "1"}, {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_WORD, "'hi'"},
+               {T_SEMIC, ";"}, {T_FI, "fi"});
 }
 
 void lex_if_else_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; else echo hello; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 18);
-
-    eassert(lexemes.ops[0] == T_IF);
-    eassert(lexemes.ops[1] == T_O_BRACK);
-    eassert(lexemes.ops[2] == T_NUM);
-    eassert(lexemes.ops[3] == T_EQ_A);
-    eassert(lexemes.ops[4] == T_NUM);
-    eassert(lexemes.ops[5] == T_C_BRACK);
-    eassert(lexemes.ops[6] == T_SEMIC);
-    eassert(lexemes.ops[7] == T_THEN);
-    eassert(lexemes.ops[8] == T_CONST);
-    eassert(lexemes.ops[9] == T_QUOTE);
-    eassert(lexemes.ops[10] == T_CONST);
-    eassert(lexemes.ops[11] == T_QUOTE);
-    eassert(lexemes.ops[12] == T_SEMIC);
-    eassert(lexemes.ops[13] == T_ELSE);
-    eassert(lexemes.ops[14] == T_CONST);
-    eassert(lexemes.ops[15] == T_CONST);
-    eassert(lexemes.ops[16] == T_SEMIC);
-    eassert(lexemes.ops[17] == T_FI);
-    eassert(!lexemes.ops[18])
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; else echo hello; fi", {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"},
+               {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"},
+               {T_WORD, "'hi'"}, {T_SEMIC, ";"}, {T_ELSE, "else"}, {T_CONST, "echo"}, {T_CONST, "hello"},
+               {T_SEMIC, ";"}, {T_FI, "fi"});
 }
 
 void lex_if_elif_elif_else_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; elif [ 1 -eq 2 ]; then echo hey; elif [ 2 -lt 1 ]; then echo hiya; else echo hello; fi");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 40);
-    size_t i = 0;
-
-    eassert(lexemes.ops[i++] == T_IF);
-    eassert(lexemes.ops[i++] == T_O_BRACK);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_EQ_A);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_C_BRACK);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-    eassert(lexemes.ops[i++] == T_THEN);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_QUOTE);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_QUOTE);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-
-    eassert(lexemes.ops[i++] == T_ELIF);
-    eassert(lexemes.ops[i++] == T_O_BRACK);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_EQ_A);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_C_BRACK);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-    eassert(lexemes.ops[i++] == T_THEN);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-
-    eassert(lexemes.ops[i++] == T_ELIF);
-    eassert(lexemes.ops[i++] == T_O_BRACK);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_LT_A);
-    eassert(lexemes.ops[i++] == T_NUM);
-    eassert(lexemes.ops[i++] == T_C_BRACK);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-    eassert(lexemes.ops[i++] == T_THEN);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-
-    eassert(lexemes.ops[i++] == T_ELSE);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_CONST);
-    eassert(lexemes.ops[i++] == T_SEMIC);
-    eassert(lexemes.ops[i++] == T_FI);
-
-    eassert(!lexemes.ops[i])
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("if [ 1 -eq 1 ]; then echo 'hi'; elif [ 1 -eq 2 ]; then echo hey; elif [ 2 -lt 1 ]; then echo hiya; else "
+               "echo hello; fi",
+               {T_IF, "if"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "1"}, {T_C_BRACK, "]"},
+               {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_WORD, "'hi'"}, {T_SEMIC, ";"},
+               {T_ELIF, "elif"}, {T_O_BRACK, "["}, {T_NUM, "1"}, {T_EQ_A, "-eq"}, {T_NUM, "2"}, {T_C_BRACK, "]"},
+               {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_CONST, "hey"}, {T_SEMIC, ";"},
+               {T_ELIF, "elif"}, {T_O_BRACK, "["}, {T_NUM, "2"}, {T_LT_A, "-lt"}, {T_NUM, "1"}, {T_C_BRACK, "]"},
+               {T_SEMIC, ";"}, {T_THEN, "then"}, {T_CONST, "echo"}, {T_CONST, "hiya"}, {T_SEMIC, ";"},
+               {T_ELSE, "else"}, {T_CONST, "echo"}, {T_CONST, "hello"}, {T_SEMIC, ";"}, {T_FI, "fi"});
 }
 
 void lex_comment_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("echo \"hello\" # this is a comment");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 4);
-
-    eassert(!memcmp(lexemes.strs[0].value, "echo", sizeof("echo")));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == sizeof("echo"));
-
-    eassert(!memcmp(lexemes.strs[1].value, "\"", 1));
-    eassert(lexemes.ops[1] == T_D_QUOTE);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "hello", sizeof("hello")));
-    eassert(lexemes.ops[2] == T_CONST);
-    eassert(lexemes.strs[2].length == sizeof("hello"));
-
-    eassert(!memcmp(lexemes.strs[3].value, "\"", 1));
-    eassert(lexemes.ops[3] == T_D_QUOTE);
-    eassert(lexemes.strs[3].length == 2);
-
-    // comment is stripped by the lexer
-    eassert(!lexemes.strs[4].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("echo \"hello\" # this is a comment", {T_CONST, "echo"}, {T_WORD, "\"hello\""});
 }
 
 void lex_math_operators_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("$( 1 + 1 - 1 * 1 / 1 % 1 ** 1 )");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-    eassert(lexemes.ops[p++] == T_DOLLAR);
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_PLUS);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_MINUS);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_STAR);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_FSLASH);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_MOD);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_STAR);
-    eassert(lexemes.ops[p++] == T_STAR);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p++] == T_NUM);
-
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-
-    eassert(!lexemes.strs[p].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // $(( )) is part of the word, expanded when the command runs
+    lex_expect("echo $(( 1 + 1 - 1 * 1 / 1 % 1 ** 1 )) x", {T_CONST, "echo"},
+               {T_WORD, "$(( 1 + 1 - 1 * 1 / 1 % 1 ** 1 ))"}, {T_CONST, "x"});
 }
 
 void lex_var_increment_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("count=$((count + 1))");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 10);
-
-    eassert(!memcmp(lexemes.strs[0].value, "count", sizeof("count")));
-    eassert(lexemes.ops[0] == T_CONST);
-    eassert(lexemes.strs[0].length == sizeof("count"));
-
-    eassert(!memcmp(lexemes.strs[1].value, "=", 1));
-    eassert(lexemes.ops[1] == T_EQ);
-    eassert(lexemes.strs[1].length == 2);
-
-    eassert(!memcmp(lexemes.strs[2].value, "$", 1));
-    eassert(lexemes.ops[2] == T_DOLLAR);
-    eassert(lexemes.strs[2].length == 2);
-
-    eassert(!memcmp(lexemes.strs[3].value, "(", 1));
-    eassert(lexemes.ops[3] == T_O_PARAN);
-    eassert(lexemes.strs[3].length == 2);
-
-    eassert(!memcmp(lexemes.strs[4].value, "(", 1));
-    eassert(lexemes.ops[4] == T_O_PARAN);
-    eassert(lexemes.strs[4].length == 2);
-
-    eassert(!memcmp(lexemes.strs[5].value, "count", sizeof("count")));
-    eassert(lexemes.ops[5] == T_CONST);
-    eassert(lexemes.strs[5].length == sizeof("count"));
-
-
-    eassert(!memcmp(lexemes.strs[6].value, "+", 1));
-    eassert(lexemes.ops[6] == T_PLUS);
-    eassert(lexemes.strs[6].length == 2);
-
-    eassert(!memcmp(lexemes.strs[7].value, "1", 1));
-    eassert(lexemes.ops[7] == T_NUM);
-    eassert(lexemes.strs[7].length == 2);
-
-    eassert(!memcmp(lexemes.strs[8].value, ")", 1));
-    eassert(lexemes.ops[8] == T_C_PARAN);
-    eassert(lexemes.strs[8].length == 2);
-
-    eassert(!memcmp(lexemes.strs[9].value, ")", 1));
-    eassert(lexemes.ops[9] == T_C_PARAN);
-    eassert(lexemes.strs[9].length == 2);
-
-    eassert(!lexemes.strs[10].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("count=$((count + 1))", {T_ASSIGNMENT, "count=$((count + 1))"});
 }
 
 void lex_while_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("count=1\nwhile [ $count -lt 3 ]; do echo $count; count=$(count + 1) done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    eassert(lexemes.count == 25);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "count", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "while", 5));
-    eassert(lexemes.ops[p] == T_WHILE);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_O_BRACK);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "count", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_LT_A);
-
-    eassert(!memcmp(lexemes.strs[p].value, "3", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_C_BRACK);
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "count", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "count", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_EQ);
-    eassert(lexemes.ops[p++] == T_DOLLAR);
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-
-    eassert(!memcmp(lexemes.strs[p].value, "count", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_PLUS);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    eassert(!lexemes.strs[p].value);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("count=1\nwhile [ $count -lt 3 ]; do echo $count; count=$((count + 1)); done", {T_ASSIGNMENT, "count=1"},
+               {T_WHILE, "while"}, {T_O_BRACK, "["}, {T_WORD, "$count"}, {T_LT_A, "-lt"}, {T_NUM, "3"},
+               {T_C_BRACK, "]"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$count"}, {T_SEMIC, ";"},
+               {T_ASSIGNMENT, "count=$((count + 1))"}, {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
 void lex_for_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 1; i <= 5; i++)); do echo $i done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "for", 3));
-    eassert(lexemes.ops[p] == T_FOR);
-    eassert(lexemes.strs[p++].length == 4);
-
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "<", 1));
-    eassert(lexemes.ops[p] == T_LT);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "5", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "+", 1));
-    eassert(lexemes.ops[p] == T_PLUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "+", 1));
-    eassert(lexemes.ops[p] == T_PLUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // inside (( )) arithmetic operators are lexemes of their own
+    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i; done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
+               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "1"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_LT, "<"}, {T_EQ, "="},
+               {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_PLUS, "+"}, {T_PLUS, "+"}, {T_C_PARAN, ")"},
+               {T_C_PARAN, ")"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"},
+               {T_DONE, "done"});
 }
 
 void lex_for_ending_semic_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 1; i <= 5; i++)); do echo $i; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "for", 3));
-    eassert(lexemes.ops[p] == T_FOR);
-    eassert(lexemes.strs[p++].length == 4);
-
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "1", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "<", 1));
-    eassert(lexemes.ops[p] == T_LT);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "5", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "+", 1));
-    eassert(lexemes.ops[p] == T_PLUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "+", 1));
-    eassert(lexemes.ops[p] == T_PLUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // done without a ; before it is an argument, like other shells
+    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
+               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "1"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_LT, "<"}, {T_EQ, "="},
+               {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_PLUS, "+"}, {T_PLUS, "+"}, {T_C_PARAN, ")"},
+               {T_C_PARAN, ")"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_CONST, "done"});
 }
 
 void lex_for_decrement_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 5; i > 0; i--)); do echo $i done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "for", 3));
-    eassert(lexemes.ops[p] == T_FOR);
-    eassert(lexemes.strs[p++].length == 4);
-
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-    eassert(lexemes.ops[p++] == T_O_PARAN);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "=", 1));
-    eassert(lexemes.ops[p] == T_EQ);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "5", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, ">", 1));
-    eassert(lexemes.ops[p] == T_GT);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "0", 1));
-    eassert(lexemes.ops[p] == T_NUM);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "-", 1));
-    eassert(lexemes.ops[p] == T_MINUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "-", 1));
-    eassert(lexemes.ops[p] == T_MINUS);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_C_PARAN);
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "i", 1));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("for ((i = 5; i > 0; i--)); do echo $i; done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
+               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_GT, ">"}, {T_NUM, "0"},
+               {T_SEMIC, ";"}, {T_CONST, "i"}, {T_MINUS, "-"}, {T_MINUS, "-"}, {T_C_PARAN, ")"}, {T_C_PARAN, ")"},
+               {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
 void lex_for_each_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for fruit in apple banana orange; do echo $fruit done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "for", 3));
-    eassert(lexemes.ops[p] == T_FOR);
-    eassert(lexemes.strs[p++].length == 4);
-
-    eassert(!memcmp(lexemes.strs[p].value, "fruit", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(!memcmp(lexemes.strs[p].value, "in", 2));
-    eassert(lexemes.ops[p] == T_IN);
-    eassert(lexemes.strs[p++].length == 3);
-
-    eassert(!memcmp(lexemes.strs[p].value, "apple", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(!memcmp(lexemes.strs[p].value, "banana", 6));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 7);
-
-    eassert(!memcmp(lexemes.strs[p].value, "orange", 6));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 7);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "fruit", 5));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 6);
-
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("for fruit in apple banana orange; do echo $fruit; done", {T_FOR, "for"}, {T_CONST, "fruit"},
+               {T_IN, "in"}, {T_CONST, "apple"}, {T_CONST, "banana"}, {T_CONST, "orange"}, {T_SEMIC, ";"},
+               {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$fruit"}, {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
 void lex_for_each_expansion_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for file in src/*.c; do echo $file done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-
-    size_t p = 0;
-
-    eassert(!memcmp(lexemes.strs[p].value, "for", 3));
-    eassert(lexemes.ops[p] == T_FOR);
-    eassert(lexemes.strs[p++].length == 4);
-
-    eassert(!memcmp(lexemes.strs[p].value, "file", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "in", 2));
-    eassert(lexemes.ops[p] == T_IN);
-    eassert(lexemes.strs[p++].length == 3);
-
-    eassert(!memcmp(lexemes.strs[p].value, "src/*.c", 7));
-    eassert(lexemes.ops[p] == T_GLOB);
-    eassert(lexemes.strs[p++].length == 8);
-
-    eassert(lexemes.ops[p++] == T_SEMIC);
-    eassert(lexemes.ops[p++] == T_DO);
-
-    eassert(!memcmp(lexemes.strs[p].value, "echo", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(!memcmp(lexemes.strs[p].value, "$", 1));
-    eassert(lexemes.ops[p] == T_DOLLAR);
-    eassert(lexemes.strs[p++].length == 2);
-
-    eassert(!memcmp(lexemes.strs[p].value, "file", 4));
-    eassert(lexemes.ops[p] == T_CONST);
-    eassert(lexemes.strs[p++].length == 5);
-
-    eassert(lexemes.ops[p++] == T_DONE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    lex_expect("for file in src/*.c; do echo $file; done", {T_FOR, "for"}, {T_CONST, "file"}, {T_IN, "in"},
+               {T_WORD, "src/*.c"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$file"},
+               {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
 // forward declaration: implementation put at the end because it messes with clangd lsp
+void lex_word_quotes_joined_test()
+{
+    // a word is everything up to an unquoted blank or operator: a"b c"'d'$e is one word
+    lex_expect("echo a\"b c\"'d'$e f", {T_CONST, "echo"}, {T_WORD, "a\"b c\"'d'$e"}, {T_CONST, "f"});
+}
+
+void lex_word_operators_in_quotes_test()
+{
+    lex_expect("echo 'a;b' \"c|d\" e\\&f", {T_CONST, "echo"}, {T_WORD, "'a;b'"}, {T_WORD, "\"c|d\""},
+               {T_WORD, "e\\&f"});
+}
+
+void lex_word_command_substitution_test()
+{
+    // $( ) is part of the word, with its blanks, operators and quotes
+    lex_expect("echo $(ls -a | wc -l; echo \")\")x y", {T_CONST, "echo"}, {T_WORD, "$(ls -a | wc -l; echo \")\")x"},
+               {T_CONST, "y"});
+}
+
+void lex_word_braces_test()
+{
+    lex_expect("echo ${X:-a b} \"${Y}\"", {T_CONST, "echo"}, {T_WORD, "${X:-a b}"}, {T_WORD, "\"${Y}\""});
+}
+
+void lex_word_unterminated_quote_test()
+{
+    lex_expect("echo 'abc", {T_CONST, "echo"}, {T_WORD, "'abc"});
+}
+
+void lex_word_empty_quotes_test()
+{
+    lex_expect("echo '' \"\"", {T_CONST, "echo"}, {T_WORD, "''"}, {T_WORD, "\"\""});
+}
+
+void lex_keyword_not_in_command_position_test()
+{
+    // reserved words are only reserved where a command starts
+    lex_expect("echo if then fi do done in", {T_CONST, "echo"}, {T_CONST, "if"}, {T_CONST, "then"}, {T_CONST, "fi"},
+               {T_CONST, "do"}, {T_CONST, "done"}, {T_CONST, "in"});
+}
+
+void lex_assignment_not_in_command_position_test()
+{
+    lex_expect("echo x=1 a=b", {T_CONST, "echo"}, {T_CONST, "x=1"}, {T_CONST, "a=b"});
+}
+
+void lex_assignment_prefix_test()
+{
+    // assignments keep command position: X=1 Y=2 cmd
+    lex_expect("X=1 Y=\"a b\" env if", {T_ASSIGNMENT, "X=1"}, {T_ASSIGNMENT, "Y=\"a b\""}, {T_CONST, "env"},
+               {T_CONST, "if"});
+}
+
+void lex_not_assignment_test()
+{
+    // not a valid name before the =
+    lex_expect("1X=2 a-b=c =x", {T_CONST, "1X=2"}, {T_CONST, "a-b=c"}, {T_CONST, "=x"});
+}
+
+void lex_double_brackets_test()
+{
+    lex_expect("[[ $X -eq 1 ]]", {T_O_BRACK, "["}, {T_O_BRACK, "["}, {T_WORD, "$X"}, {T_EQ_A, "-eq"}, {T_NUM, "1"},
+               {T_C_BRACK, "]"}, {T_C_BRACK, "]"});
+}
+
+void lex_bracket_pattern_test()
+{
+    lex_expect("ls [ab].txt", {T_CONST, "ls"}, {T_WORD, "[ab].txt"});
+}
+
+void lex_arithmetic_operators_outside_parens_test()
+{
+    // outside (( )) these are ordinary words
+    lex_expect("echo + - / % =", {T_CONST, "echo"}, {T_CONST, "+"}, {T_CONST, "-"}, {T_CONST, "/"}, {T_CONST, "%"},
+               {T_CONST, "="});
+}
+
+void lex_backslash_test()
+{
+    lex_expect("echo a\\ b \\$X", {T_CONST, "echo"}, {T_WORD, "a\\ b"}, {T_WORD, "\\$X"});
+}
+
+void lex_tilde_not_at_start_test()
+{
+    lex_expect("echo a~b", {T_CONST, "echo"}, {T_CONST, "a~b"});
+}
+
 void lex_bad_input_shouldnt_crash();
 
 void lexer_tests()
@@ -1788,6 +938,22 @@ void lexer_tests()
     etest_run(lex_for_decrement_test);
     etest_run(lex_for_each_test);
     etest_run(lex_for_each_expansion_test);
+
+    etest_run(lex_word_quotes_joined_test);
+    etest_run(lex_word_operators_in_quotes_test);
+    etest_run(lex_word_command_substitution_test);
+    etest_run(lex_word_braces_test);
+    etest_run(lex_word_unterminated_quote_test);
+    etest_run(lex_word_empty_quotes_test);
+    etest_run(lex_keyword_not_in_command_position_test);
+    etest_run(lex_assignment_not_in_command_position_test);
+    etest_run(lex_assignment_prefix_test);
+    etest_run(lex_not_assignment_test);
+    etest_run(lex_double_brackets_test);
+    etest_run(lex_bracket_pattern_test);
+    etest_run(lex_arithmetic_operators_outside_parens_test);
+    etest_run(lex_backslash_test);
+    etest_run(lex_tilde_not_at_start_test);
 
     etest_finish();
 }

@@ -17,4 +17,3 @@ static inline bool vm_is_math_cond(enum Ops op)
 
 void vm_math_condition(Vm_Data* restrict vm);
 
-Str vm_math_expr(Vm_Data* restrict vm);

@@ -138,7 +138,13 @@ int vm_status_aggregate(Vm_Data* restrict vm)
 [[noreturn]]
 static void vm_exec(Vm_Data* restrict vm)
 {
-    char** buffers = estrtoarr(vm->cmds->strs, vm->cmds->count, vm->s);
+    for (size_t i = 0; i < vm->prefix_count; ++i) { // X=1 cmd
+        Str* name = &vm->prefix->strs[i * 3];
+        Str* value = &vm->prefix->strs[i * 3 + 2];
+        setenv(name->value, value->value ? value->value : "", 1);
+    }
+
+    char** buffers = estrtoarr(vm->cmds->strs, vm->cmds->count, vm->s); // in the child, any memory will do
     if (!buffers || !*buffers) {
         exit(EXIT_FAILURE);
     }
@@ -995,6 +1001,9 @@ int vm_run_background(Vm_Data* restrict vm, Processes* restrict pcs)
         }
         pcs->pids[job_number - 1] = pid;
     }
+    if (vm->sh) {
+        vm->sh->last_bg_pid = pid;
+    }
     vm->status = EXIT_SUCCESS;
     return EXIT_SUCCESS;
 }
@@ -1018,6 +1027,14 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
     // not the condition that ended the loop or skipped the branch.
     int body_status = EXIT_SUCCESS;
 
+    // commands in loops run many times: their expansions go in temporary memory that's reset for every command,
+    // the back half of scratch. What has to last for the whole statement (the parsed commands, a for loop's words)
+    // stays in the front half, vm.s.
+    char* scratch_end = scratch->end;
+    char* half = scratch->start + (scratch->end - scratch->start) / 2;
+    const Arena cmd_scratch_start = {.start = half, .end = scratch->end};
+    scratch->end = half;
+
     while (!vm.end && vm.next_cmds) {
         vm.next_cmds = vm_next(&vm);
 
@@ -1031,11 +1048,44 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
 
         debug_cmds(vm.cmds);
 
-        expand(&vm, scratch);
+        vm.prefix_count = 0;
+        Arena cmd_scratch = cmd_scratch_start;
+        if (!expand(&vm, &cmd_scratch)) {
+            // like ${X:?message}: the command doesn't run. Scripts stop, like other shells.
+            vm.status = shell->status; // set by word_expand
+            if (!shell->interactive) {
+                shell->exit_requested = true;
+            }
+            vm.end = true;
+            break;
+        }
 
         if (vm.state == VS_IN_LOOP_EACH_INIT) {
             vm.status = EXIT_SUCCESS;
             goto next;
+        }
+
+        size_t assignments = expand_assignments_count(vm.cmds);
+        if (assignments && vm.cmds->count > assignments * 3) {
+            // X=1 cmd: the assignments are only for cmd, in its environment (set in the child by vm_exec)
+            vm.prefix = vm.cmds;
+            vm.prefix_count = assignments;
+            Commands* rest = arena_malloc(scratch, 1, Commands);
+            *rest = *vm.cmds;
+            rest->strs += assignments * 3;
+            rest->ops += assignments * 3;
+            rest->keys += assignments * 3;
+            rest->count -= assignments * 3;
+            rest->cap -= assignments * 3;
+            rest->op = OP_NONE;
+            vm.cmds = rest;
+            assignments = 0;
+        }
+
+        if (!assignments && (!vm.cmds->count || !vm.cmds->strs[0].value)) {
+            // the words expanded to nothing, like $EMPTY: nothing runs
+            vm.status = shell->cmdsub_ran ? shell->cmdsub_status : EXIT_SUCCESS;
+            goto status;
         }
 
         if (vm.op_current == OP_PIPE && !vm.end) {
@@ -1045,43 +1095,17 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
             }
         }
 
-        if (vm.cmds->op == OP_ASSIGNMENT) {
-            if (vm.cmds->next && vm.cmds->next->ops[0] == OP_MATH_EXPR_START) {
-                expand_expr_variables(vm.cmds->next, 1, vm.sh->vars, scratch);
-                Str res = vm_math_expr(&vm);
-                if (res.value) {
-                    vm.cmds->strs[2] = res;
-                    vm.cmds->ops[2] = OP_NUM;
-                    vm.cmds->count = 3;
-                    expand_assignment(vm.cmds, vm.sh);
-                    vm.status = EXIT_SUCCESS;
-                }
-                else { // vm_math_expr printed the error. assigning the NULL result crashed the shell.
-                    vm.status = EXIT_FAILURE;
-                }
-                vm.next_cmds = vm_next(&vm);
-            }
-            else {
-                expand_assignment(vm.cmds, vm.sh);
-                vm.status = EXIT_SUCCESS;
-            }
+        if (assignments) {
+            expand_assign(vm.cmds, assignments, vm.sh);
+            // the status of X=$(cmd) is cmd's status
+            vm.status = shell->cmdsub_ran ? shell->cmdsub_status : EXIT_SUCCESS;
         }
 
         else if (vm.cmds->op == OP_INCREMENT || vm.cmds->op == OP_DECREMENT) {
             vm.status = EXIT_SUCCESS;
         }
 
-        else if (vm.cmds->ops[0] == OP_MATH_EXPR_START) {
-            Str res = vm_math_expr(&vm);
-            if (res.value) {
-                vm.status = EXIT_SUCCESS;
-                tty_print("%s\n", res.value);
-            }
-            else
-                vm.status = EXIT_FAILURE_CONTINUE;
-        }
-
-        else if (builtins_check_and_run(&vm, shell, scratch)) {
+        else if (builtins_check_and_run(&vm, shell, &cmd_scratch)) {
             debugf("builtin ran %s\n", vm.cmds->strs[0].value);
             if (vm.op_current == OP_PIPE) {
                 pipe_stop(vm.command_position, stmts->pipes_count, &vm.pipes_io);
@@ -1105,6 +1129,7 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
                 goto failure;
             }
         }
+status:
         if (vm.state == VS_IN_IF_STATEMENTS || vm.state == VS_IN_ELSE_STATEMENTS ||
             vm.state == VS_IN_ELIF_STATEMENTS || vm.state == VS_IN_LOOP_STATEMENTS) {
             body_status = vm.status;
@@ -1117,10 +1142,12 @@ next:
         vm.status = body_status;
     }
 
+    scratch->end = scratch_end;
     redirection_stop_if_needed(&vm);
     return vm_status_aggregate(&vm);
 
 failure:
+    scratch->end = scratch_end;
     redirection_stop_if_needed(&vm);
     if (shell && !shell->exit_requested) {
         shell->status = EXIT_FAILURE;

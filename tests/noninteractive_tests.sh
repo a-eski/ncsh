@@ -80,13 +80,15 @@ check "if without a branch taken" "" 0 "$NCSH" -c 'if [ 1 -eq 2 ]; then echo no;
 check "if status is the branch" "" 1 "$NCSH" -c 'if [ 1 -eq 1 ]; then false; fi'
 check "while status" "" 0 "$NCSH" -c 'while [ 1 -eq 2 ]; do echo no; done'
 check "for c style" $'1\n2\n3\nend' 0 "$NCSH" -c 'for ((i = 1; i <= 3; i++)); do echo $i; done; echo end'
-check "while multiple commands" $'in\nin\nafter' 0 "$NCSH" -c 'X=0; while [ $X -lt 2 ]; do echo in; X=$($X + 1); done; echo after'
+check "while multiple commands" $'in\nin\nafter' 0 "$NCSH" -c 'X=0; while [ $X -lt 2 ]; do echo in; X=$(($X + 1)); done; echo after'
 check "variables" "5" 0 "$NCSH" -c 'X=5; echo $X'
 check "comments" "a#b" 0 "$NCSH" -c 'echo a#b # a comment | not a pipe'
 check "redirection" "hi" 0 "$NCSH" -c "echo hi > $TMP/out.txt; cat $TMP/out.txt"
 check "redirection failure continues" "b" 0 "$NCSH" -c 'cat < /nonexistent/file; echo b'
 check "background job is quiet" "" 0 "$NCSH" -c 'sleep 0.1 &'
-check "math assignment failure doesn't crash" "after" 0 "$NCSH" -c 'X=$((1 + 1)); echo after'
+check "arithmetic assignment" "2 after" 0 "$NCSH" -c 'X=$((1 + 1)); echo $X after'
+check "arithmetic error stops the script" "" 1 "$NCSH" -c 'echo $((1 / 0)); echo not printed'
+check "command substitution status" "1" 0 "$NCSH" -c 'X=$(false); echo $?'
 check_stderr "z is interactive only" "only available in interactive mode" "$NCSH" -c 'z somewhere'
 check "z status" "" 1 "$NCSH" -c 'z somewhere'
 
@@ -133,6 +135,13 @@ printf '#!%s\necho from shebang\nexit 7\n' "$NCSH" > shebang.sh
 chmod +x shebang.sh
 check "shebang" "from shebang" 7 ./shebang.sh
 
+# positional parameters
+printf 'echo $0 $# $1 "$2"\nshift\necho $@\n' > params.sh
+check "script parameters" $'params.sh 2 a b c\nb c' 0 "$NCSH" params.sh a "b c"
+check "-c parameters" $'name 2 a b c\nb c' 0 "$NCSH" -c 'echo $0 $# $1 "$2"; shift; echo $@' name a "b c"
+printf 'echo $# $1\n' > stdin_params.sh
+check "stdin parameters" "1 x" 0 bash -c "\"$NCSH\" - x < stdin_params.sh"
+
 # more tokens than the lexer's old fixed limit of 128
 {
     printf 'for i in 1; do echo'
@@ -140,6 +149,10 @@ check "shebang" "from shebang" 7 ./shebang.sh
     printf '; done\n'
 } > long.sh
 check "long construct" "$(for n in $(seq 1 300); do printf 'w%s ' "$n"; done | sed 's/ $//')" 0 "$NCSH" long.sh
+
+# loops reset their memory for every command: this ran out of memory after about 1000 iterations
+check "long while loop" "20000" 0 "$NCSH" -c 'i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; echo $i'
+check "long for loop" "200010000" 0 "$NCSH" -c 'n=0; for i in $(seq 20000); do n=$((n + i)); done; echo $n'
 
 # many commands
 seq 1 500 | sed 's/^/echo /' > many.sh
