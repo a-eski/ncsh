@@ -9,7 +9,7 @@ Full bash compatibility would take years. The target is **POSIX sh plus the bash
 scripts and at the prompt**:
 
 * `[[ ]]`, `$(( ))`, `${var:-x}` and the other `${}` forms, brace expansion, `local`
-* maybe indexed arrays
+* indexed arrays (done, see "Arrays" below)
 
 Out of scope unless something changes: readline (ncsh has bestline and its own completion), `bind`/inputrc,
 programmable completion (`complete`/`compgen`), associative arrays, coprocesses, and the locale/multibyte layer.
@@ -166,18 +166,33 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [x] the interactive prompt continues an unfinished command on the next line with `> ` (`if` without `fi`, a
   trailing `|`, `&&` or `||`, an open quote, a here-document)
 - [x] `cd -`, `PWD`/`OLDPWD`, a failing `cd` returns 1; `command not found` messages like bash
-- [ ] `$PIPESTATUS` (needs arrays)
+- [x] `$PIPESTATUS` (with arrays)
 - [ ] `type` printing a function's body
 
 ## Step 4: ported pieces
 
 - [ ] pattern matching (`strmatch`): `case`, `${x#p}`, `[[ == ]]`, extglob later
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
-- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`). Still to do: `[[ =~ ]]` treats quoted parts of the regex as
-  regex, and `BASH_REMATCH`
+- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`. Still to do: `[[ =~ ]]` treats quoted parts
+  of the regex as regex
 - [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
   escapes, the format reused for the remaining arguments
 - [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions
+
+## Arrays (bash's indexed arrays)
+
+- [x] `a=(x "y z" w)`, `a=([3]=c [1]=a)`, `a+=(more)`, `a[i+1]=v`, `a[0]+=x`, `NAME+=value` for strings
+  * the words in `( )` are expanded like arguments (split, globbed, brace expanded)
+  * subscripts are arithmetic, negative ones count back from the end
+- [x] `${a[i]}`, `$a` (element 0), `${a[@]}`, `${a[*]}`, `"${a[@]}"`, `${#a[@]}`, `${#a[i]}`, `${!a[@]}`
+- [x] `${a[@]:off:len}` (by index), `${a[@]/p/r}`, `${a[@]#p}`, `${a[@]^}` and the other forms per element
+- [x] `${!name}` indirection
+- [x] arrays in arithmetic: `$(( a[i] + 1 ))`, `(( a[i]++ ))`, `(( a[2] = 5 ))`
+- [x] `unset 'a[i]'`, `unset a`, `local -a`, `local a=(...)`, `declare` (`typeset`) with `-a -r -x -p -g`,
+  `declare -p`, `readonly a=(...)`; assignment arguments of these builtins aren't split, like bash
+- [x] `read -a`, `BASH_REMATCH`, `$PIPESTATUS`
+- [ ] associative arrays (`declare -A`): out of scope for now
+- [ ] `mapfile`/`readarray`
 
 ## Step 5: job control and interactive
 

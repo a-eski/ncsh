@@ -128,6 +128,24 @@ static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t co
     return true;
 }
 
+/* exec_fields_push
+ * Add a word to fields as it is.
+ */
+static void exec_fields_push(Fields* restrict f, Str s, Arena* restrict scratch)
+{
+    if (f->count + 1 >= f->cap) {
+        size_t capacity = f->cap ? f->cap * 2 : 8;
+        Str* v = arena_malloc(scratch, capacity, Str);
+        if (f->count) {
+            memcpy(v, f->strs, f->count * sizeof(Str));
+        }
+        f->strs = v;
+        f->cap = capacity;
+    }
+    f->strs[f->count++] = s;
+    f->strs[f->count] = (Str){0};
+}
+
 /* exec_expansion_failed
  * Like ${X:?message}: the command doesn't run. Scripts stop, the interactive shell skips the rest of the line.
  */
@@ -190,18 +208,221 @@ static void vars_restore_to(Exec* restrict ex, Saved_Var** restrict list, Saved_
     }
 }
 
-/* assign_split
- * NAME=value into the name and the (unexpanded) value.
+/* Assign
+ * NAME=value, NAME+=value, NAME[sub]=value, NAME=(words), NAME+=(words), before expansion.
  */
-static void assign_split(Str assign, Str* restrict name, Str* restrict value, Arena* restrict scratch)
+typedef struct {
+    Str name;
+    Str sub;      // the subscript's text, when has_sub
+    bool has_sub;
+    bool append;  // +=
+    bool compound; // the value is ( ... )
+    Str value;
+} Assign;
+
+/* assign_parse
+ * Split an assignment word (p_is_assignment checked its form).
+ */
+static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
 {
-    char* eq = memchr(assign.value, '=', assign.length - 1);
-    assert(eq);
-    size_t name_len = (size_t)(eq - assign.value);
-    char* n = arena_malloc(scratch, name_len + 1, char);
-    memcpy(n, assign.value, name_len);
-    *name = (Str){.value = n, .length = name_len + 1};
-    *value = (Str){.value = eq + 1, .length = assign.length - name_len - 1};
+    *a = (Assign){0};
+    size_t len = raw.length - 1;
+    size_t i = 0;
+    while (i < len && raw.value[i] != '[' && raw.value[i] != '=' && raw.value[i] != '+') {
+        ++i;
+    }
+    char* name = arena_malloc(scratch, i + 1, char);
+    memcpy(name, raw.value, i);
+    a->name = (Str){.value = name, .length = i + 1};
+    if (i < len && raw.value[i] == '[') {
+        size_t start = ++i;
+        int depth = 0;
+        for (; i < len; ++i) {
+            if (raw.value[i] == '[') {
+                ++depth;
+            }
+            else if (raw.value[i] == ']' && !depth--) {
+                break;
+            }
+        }
+        char* sub = arena_malloc(scratch, i - start + 1, char);
+        memcpy(sub, raw.value + start, i - start);
+        a->sub = (Str){.value = sub, .length = i - start + 1};
+        a->has_sub = true;
+        ++i;
+    }
+    if (i < len && raw.value[i] == '+') {
+        a->append = true;
+        ++i;
+    }
+    ++i; // =
+    a->value = (Str){.value = raw.value + i, .length = len - i + 1};
+    a->compound = !a->has_sub && a->value.length > 2 && a->value.value[0] == '(' &&
+                  a->value.value[a->value.length - 2] == ')';
+}
+
+static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t count, Fields* restrict out,
+                              Arena* restrict scratch);
+
+/* array_index
+ * A subscript: an arithmetic expression, negative counts back from the end of the array.
+ */
+[[nodiscard]]
+static bool array_index(Shell* restrict sh, Str sub, Array* restrict a, int64_t* restrict idx, Arena* restrict scratch)
+{
+    if (!word_arith(sub, sh, scratch, idx)) {
+        return false;
+    }
+    if (*idx < 0) {
+        *idx += array_max(a) + 1;
+        if (*idx < 0) {
+            tty_fprintln(stderr, "ncsh: %s: bad array subscript", sub.value);
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* exec_assign
+ * Apply one assignment to the shell's variables.
+ * Returns: false when expansion failed or the variable is readonly (printed).
+ */
+[[nodiscard]]
+static bool exec_assign(Shell* restrict sh, Str raw, Arena* restrict scratch, Str* restrict shown)
+{
+    Assign a;
+    assign_parse(raw, &a, scratch);
+    *shown = a.value;
+
+    if (a.compound) {
+        // the words between the parentheses: [sub]=value, or words expanded like arguments (split, globbed)
+        Str inner = {.value = arena_malloc(scratch, a.value.length - 2, char), .length = a.value.length - 2};
+        memcpy(inner.value, a.value.value + 1, inner.length - 1);
+        inner.value[inner.length - 1] = 0;
+        Lexemes lexemes = {0};
+        lex(inner, &lexemes, scratch);
+
+        size_t capacity = lexemes.count + 1;
+        int64_t* idxs = arena_malloc(scratch, capacity, int64_t);
+        Str* vals = arena_malloc(scratch, capacity, Str);
+        size_t n = 0;
+        Array* existing = vars_array_get(sh->vars, a.name);
+        int64_t next = 0;
+        if (a.append) {
+            Var* v = vars_get(sh->vars, a.name);
+            next = existing ? array_max(existing) + 1 : (v ? 1 : 0);
+        }
+        for (size_t i = 0; i < lexemes.count; ++i) {
+            enum Token tok = (enum Token)lexemes.ops[i];
+            if (tok == T_NEWLINE) {
+                continue;
+            }
+            Str w = lexemes.strs[i];
+            char* close = w.value[0] == '[' ? strstr(w.value, "]=") : NULL;
+            if (close) { // [sub]=value
+                Str sub = {.value = w.value + 1, .length = (size_t)(close - w.value)};
+                char* sub_copy = arena_malloc(scratch, sub.length, char);
+                memcpy(sub_copy, sub.value, sub.length - 1);
+                sub_copy[sub.length - 1] = 0;
+                int64_t idx;
+                if (!array_index(sh, (Str){.value = sub_copy, .length = sub.length}, existing, &idx, scratch)) {
+                    return false;
+                }
+                Str raw_value = {.value = close + 2, .length = w.length - (size_t)(close + 2 - w.value)};
+                Str* value = word_expand_str(raw_value, WF_ASSIGNMENT, sh, scratch);
+                if (!value) {
+                    return false;
+                }
+                if (n + 1 >= capacity) {
+                    break;
+                }
+                idxs[n] = idx;
+                vals[n++] = *value;
+                next = idx + 1;
+                continue;
+            }
+            Fields f = {0};
+            if (!exec_expand_words(sh, &w, 1, &f, scratch)) {
+                return false;
+            }
+            for (size_t k = 0; k < f.count; ++k) {
+                if (n + 1 >= capacity) { // a word that expanded to many fields: grow
+                    size_t bigger = capacity * 2 + f.count;
+                    int64_t* gi = arena_malloc(scratch, bigger, int64_t);
+                    Str* gv = arena_malloc(scratch, bigger, Str);
+                    memcpy(gi, idxs, n * sizeof(int64_t));
+                    memcpy(gv, vals, n * sizeof(Str));
+                    idxs = gi;
+                    vals = gv;
+                    capacity = bigger;
+                }
+                idxs[n] = next++;
+                vals[n++] = f.strs[k];
+            }
+        }
+
+        Array* arr = vars_array(sh, a.name, !a.append);
+        if (!arr) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            array_set(arr, idxs[i], vals[i], &sh->arena);
+        }
+        return true;
+    }
+
+    Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
+    if (!value) {
+        return false;
+    }
+    *shown = *value;
+
+    if (a.has_sub) {
+        Array* arr = vars_array(sh, a.name, false);
+        if (!arr) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        int64_t idx;
+        if (!array_index(sh, a.sub, arr, &idx, scratch)) {
+            return false;
+        }
+        Str v = *value;
+        Str* old = array_get(arr, idx);
+        if (a.append && old) {
+            v = *estrcat(old, value, scratch);
+        }
+        array_set(arr, idx, v, &sh->arena);
+        return true;
+    }
+
+    Str v = *value;
+    if (a.append) { // NAME+=value appends to the string (to element 0 of an array)
+        Var* var = vars_get(sh->vars, a.name);
+        Str old = {0};
+        if (var && var->type == V_STR) {
+            old = var->val.s;
+        }
+        else if (var && var->type == V_NUM) {
+            old = *numtostr(var->val.n, scratch);
+        }
+        else if (var && var->type == V_ARRAY && array_get(var->val.a, 0)) {
+            old = *array_get(var->val.a, 0);
+        }
+        else if (!var && getenv(a.name.value)) {
+            old = Str_Get(getenv(a.name.value));
+        }
+        if (old.value) {
+            v = *estrcat(&old, value, scratch);
+        }
+    }
+    if (!vars_set_str(sh, a.name, v)) {
+        sh->status = EXIT_FAILURE;
+        return false;
+    }
+    return true;
 }
 
 /* Functions */
@@ -622,9 +843,14 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
     }
     // the status of the last command, or with set -o pipefail of the last one that failed
     int status = 0;
+    size_t max = sizeof(ex->sh->pipestatus) / sizeof(ex->sh->pipestatus[0]);
+    ex->sh->pipestatus_count = count < max ? count : max;
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] > 0) {
             int s = exec_wait_pid(pids[i]);
+            if (i < max) {
+                ex->sh->pipestatus[i] = s; // $PIPESTATUS
+            }
             if (ex->sh->opt.pipefail) {
                 status = s ? s : status;
             }
@@ -771,55 +997,6 @@ static int exec_builtin_return(Exec* restrict ex, Str* restrict argv, size_t arg
     return status;
 }
 
-[[nodiscard]]
-static int exec_builtin_local(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
-{
-    if (!ex->func_depth) {
-        tty_fprintln(stderr, "ncsh: local: can only be used in a function");
-        return EXIT_FAILURE;
-    }
-    int status = EXIT_SUCCESS;
-    for (size_t i = 1; i < argc; ++i) {
-        Str arg = argv[i];
-        Str name = arg, value = {0};
-        char* eq = memchr(arg.value, '=', arg.length - 1);
-        if (eq) {
-            assign_split(arg, &name, &value, scratch);
-        }
-        bool valid = name.length > 1 && !(name.value[0] >= '0' && name.value[0] <= '9');
-        for (size_t k = 0; valid && k + 1 < name.length; ++k) {
-            char c = name.value[k];
-            valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-        }
-        if (!valid) {
-            tty_fprintln(stderr, "ncsh: local: `%s': not a valid identifier", arg.value);
-            status = EXIT_FAILURE;
-            continue;
-        }
-
-        // saved once per function call: the innermost function's locals come first, up to its marker
-        bool saved = false;
-        for (Saved_Var* s = ex->locals; s && s->name.value; s = s->next) {
-            if (estrcmp(s->name, name)) {
-                saved = true;
-                break;
-            }
-        }
-        if (!saved) {
-            var_save(ex, name, &ex->locals);
-        }
-        if (eq) {
-            vars_set_str(ex->sh, name, value);
-        }
-        else if (!saved) {
-            Var* v = vars_get(ex->sh->vars, name);
-            if (v) {
-                *v = (Var){0}; // local NAME: unset in the function until assigned, like bash
-            }
-        }
-    }
-    return status;
-}
 
 [[nodiscard]]
 static int exec_builtin_eval(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
@@ -940,7 +1117,7 @@ static const char* exec_reserved_words[] = {"if",   "then",  "else", "elif",    
 
 static const char* exec_own_builtins[] = {"break", "continue", "return", "local", "eval",   ".",    "source",
                                           "exec",  "command",  "type",   ":",     "test",   "[",    "wait",
-                                          "export", "read",    "readonly", "printf"};
+                                          "export", "read",    "readonly", "printf", "declare", "typeset"};
 
 [[nodiscard]]
 static bool exec_is_own_builtin(Str name)
@@ -1051,103 +1228,265 @@ static bool exec_is_name(Str name)
     return true;
 }
 
-/* exec_builtin_export
- * export NAME[=VALUE]...: put variables in the environment of the commands the shell runs. export -p lists them.
+
+
+/* exec_is_assignment_word
+ * NAME=..., NAME+=..., NAME[sub]=...: an argument of local, declare, export and readonly that's an assignment.
  */
 [[nodiscard]]
-static int exec_builtin_export(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
+static bool exec_is_assignment_word(Str w)
 {
+    size_t len = w.length ? w.length - 1 : 0;
+    const char* s = w.value;
+    if (!len || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || s[0] == '_')) {
+        return false;
+    }
     size_t i = 1;
-    if (i < argc && !strcmp(argv[i].value, "-p")) {
+    while (i < len && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') ||
+                       s[i] == '_')) {
         ++i;
     }
-    if (i >= argc) {
+    if (i < len && s[i] == '[') {
+        const char* close = strchr(s + i, ']');
+        if (!close) {
+            return false;
+        }
+        i = (size_t)(close - s) + 1;
+    }
+    if (i < len && s[i] == '+') {
+        ++i;
+    }
+    return i < len && s[i] == '=';
+}
+
+[[nodiscard]]
+static bool exec_is_declaration(Str name)
+{
+    return !strcmp(name.value, "local") || !strcmp(name.value, "declare") || !strcmp(name.value, "typeset") ||
+           !strcmp(name.value, "readonly") || !strcmp(name.value, "export");
+}
+
+/* print_declared_value
+ * A value in double quotes, with " \ $ ` escaped, like declare -p.
+ */
+static void print_declared_value(const char* restrict v)
+{
+    fputc('"', stdout);
+    for (; *v; ++v) {
+        if (*v == '"' || *v == '\\' || *v == '$' || *v == '`') {
+            fputc('\\', stdout);
+        }
+        fputc(*v, stdout);
+    }
+    fputc('"', stdout);
+}
+
+static void print_declaration(Shell* restrict sh, Str name, Var* restrict v)
+{
+    bool exported = getenv(name.value) != NULL;
+    char flags[8];
+    size_t f = 0;
+    if (v && v->type == V_ARRAY) {
+        flags[f++] = 'a';
+    }
+    if (v && v->readonly) {
+        flags[f++] = 'r';
+    }
+    if (exported) {
+        flags[f++] = 'x';
+    }
+    if (!f) {
+        flags[f++] = '-';
+    }
+    flags[f] = 0;
+    printf("declare -%s %s", flags, name.value);
+    if (v && v->type == V_ARRAY) {
+        fputs("=(", stdout);
+        Array* a = v->val.a;
+        for (size_t i = 0; i < a->count; ++i) {
+            printf("%s[%lld]=", i ? " " : "", (long long)a->idx[i]);
+            print_declared_value(a->vals[i].value);
+        }
+        fputc(')', stdout);
+    }
+    else if (v && v->type == V_STR) {
+        fputc('=', stdout);
+        print_declared_value(v->val.s.value);
+    }
+    else if (v && v->type == V_NUM) {
+        printf("=\"%d\"", v->val.n.value.i);
+    }
+    else if (!v && exported) {
+        fputc('=', stdout);
+        print_declared_value(getenv(name.value));
+    }
+    fputc('\n', stdout);
+    (void)sh;
+}
+
+enum Decl_Kind : uint8_t { DECL_LOCAL, DECL_DECLARE, DECL_READONLY, DECL_EXPORT };
+
+/* exec_builtin_declare
+ * local, declare (typeset), readonly and export: [-arxpg] NAME[=VALUE]... and NAME=(words) for arrays.
+ * Assignment arguments arrive unexpanded and are expanded as assignments (no field splitting), like bash.
+ * In a function, local and declare (without -g) make the variables local.
+ */
+[[nodiscard]]
+static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch,
+                                enum Decl_Kind kind)
+{
+    Shell* sh = ex->sh;
+    const char* cmd = argv[0].value;
+    bool opt_a = false, opt_r = kind == DECL_READONLY, opt_x = kind == DECL_EXPORT, opt_p = false, opt_g = false;
+    bool unexport = false;
+    size_t i = 1;
+    while (i < argc && (argv[i].value[0] == '-' || argv[i].value[0] == '+') && argv[i].value[1]) {
+        if (!strcmp(argv[i].value, "--")) {
+            ++i;
+            break;
+        }
+        bool on = argv[i].value[0] == '-';
+        for (const char* c = argv[i].value + 1; *c; ++c) {
+            switch (*c) {
+            case 'a': opt_a = on; break;
+            case 'r': opt_r |= on; break;
+            case 'x':
+                opt_x = on;
+                unexport = !on;
+                break;
+            case 'p': opt_p = true; break;
+            case 'g': opt_g = on; break;
+            case 'A':
+                tty_fprintln(stderr, "ncsh: %s: -A: associative arrays aren't supported", cmd);
+                return 2;
+            case 'f':
+            case 'F':
+            case 'i':
+            case 'l':
+            case 'u':
+            case 't':
+            case 'n':
+                break; // accepted, not used
+            default:
+                tty_fprintln(stderr, "ncsh: %s: -%c: invalid option", cmd, *c);
+                return 2;
+            }
+        }
+        ++i;
+    }
+    if (kind == DECL_LOCAL && !ex->func_depth) {
+        tty_fprintln(stderr, "ncsh: local: can only be used in a function");
+        return EXIT_FAILURE;
+    }
+    bool local = kind == DECL_LOCAL || (kind == DECL_DECLARE && ex->func_depth && !opt_g);
+
+    if (i >= argc && kind == DECL_EXPORT) { // export, export -p: the environment
         for (char** e = environ; *e; ++e) {
             const char* eq = strchr(*e, '=');
             if (eq) {
-                tty_println("declare -x %.*s=\"%s\"", (int)(eq - *e), *e, eq + 1);
+                printf("declare -x %.*s=", (int)(eq - *e), *e);
+                print_declared_value(eq + 1);
+                fputc('\n', stdout);
             }
         }
         fflush(stdout);
         return EXIT_SUCCESS;
     }
-    int status = EXIT_SUCCESS;
-    for (; i < argc; ++i) {
-        Str name = argv[i], value = {0};
-        bool has_value = memchr(argv[i].value, '=', argv[i].length - 1) != NULL;
-        if (has_value) {
-            assign_split(argv[i], &name, &value, scratch);
-        }
-        if (!exec_is_name(name)) {
-            tty_fprintln(stderr, "ncsh: export: `%s': not a valid identifier", argv[i].value);
-            status = EXIT_FAILURE;
-            continue;
-        }
-        if (has_value) {
-            vars_set_str(ex->sh, name, value);
-            setenv(name.value, value.value, 1);
-            continue;
-        }
-        Var* v = vars_get(ex->sh->vars, name);
-        if (v && v->type == V_STR) {
-            setenv(name.value, v->val.s.value, 1);
-        }
-        else if (v && v->type == V_NUM) {
-            setenv(name.value, numtostr(v->val.n, scratch)->value, 1);
-        }
-    }
-    return status;
-}
-
-/* exec_builtin_readonly
- * readonly NAME[=VALUE]...: the variables can't be assigned or unset anymore. readonly -p lists them.
- */
-[[nodiscard]]
-static int exec_builtin_readonly(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
-{
-    size_t i = 1;
-    if (i < argc && !strcmp(argv[i].value, "-p")) {
-        ++i;
-    }
-    Vars* vars = ex->sh->vars;
-    if (i >= argc) {
+    if (i >= argc || (opt_p && kind != DECL_EXPORT && i >= argc)) {
         for (size_t k = 0; k < var_size; ++k) {
-            Var* v = &vars->vals[k];
-            if (vars->keys[k].value && v->readonly) {
-                if (v->type == V_STR) {
-                    tty_println("declare -r %s=\"%s\"", vars->keys[k].value, v->val.s.value);
-                }
-                else {
-                    tty_println("declare -r %s", vars->keys[k].value);
-                }
+            Var* v = &sh->vars->vals[k];
+            if (!sh->vars->keys[k].value || (v->type == V_EMPTY && !v->readonly)) {
+                continue;
             }
+            if (kind == DECL_READONLY && !v->readonly) {
+                continue;
+            }
+            print_declaration(sh, sh->vars->keys[k], v);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
     }
+    if (opt_p) {
+        int status = EXIT_SUCCESS;
+        for (; i < argc; ++i) {
+            Var* v = vars_get(sh->vars, argv[i]);
+            if (!v && !getenv(argv[i].value)) {
+                tty_fprintln(stderr, "ncsh: %s: %s: not found", cmd, argv[i].value);
+                status = EXIT_FAILURE;
+                continue;
+            }
+            print_declaration(sh, argv[i], v);
+        }
+        fflush(stdout);
+        return status;
+    }
+
     int status = EXIT_SUCCESS;
     for (; i < argc; ++i) {
-        Str name = argv[i], value = {0};
-        bool has_value = memchr(argv[i].value, '=', argv[i].length - 1) != NULL;
-        if (has_value) {
-            assign_split(argv[i], &name, &value, scratch);
+        Str arg = argv[i];
+        bool assign = exec_is_assignment_word(arg);
+        Str name = arg;
+        if (assign) {
+            Assign parsed;
+            assign_parse(arg, &parsed, scratch);
+            name = parsed.name;
         }
         if (!exec_is_name(name)) {
-            tty_fprintln(stderr, "ncsh: readonly: `%s': not a valid identifier", argv[i].value);
+            tty_fprintln(stderr, "ncsh: %s: `%s': not a valid identifier", cmd, arg.value);
             status = EXIT_FAILURE;
             continue;
         }
-        if (has_value && !vars_set_str(ex->sh, name, value)) {
-            status = EXIT_FAILURE;
-            continue;
-        }
-        Var* v = vars_add_or_get(vars, name, &ex->sh->arena);
-        if (v) {
-            if (v->type == V_EMPTY) {
-                *v = Var_s(Str_Lit("")); // readonly NAME without a value: set to nothing, like an empty value
-                v->type = V_EMPTY;
+
+        bool saved = false;
+        if (local) { // saved once per function call: the innermost function's locals come first, up to its marker
+            for (Saved_Var* sv = ex->locals; sv && sv->name.value; sv = sv->next) {
+                if (estrcmp(sv->name, name)) {
+                    saved = true;
+                    break;
+                }
             }
-            v->readonly = true;
+            if (!saved) {
+                Var* old = vars_get(sh->vars, name);
+                if (old && old->readonly) {
+                    tty_fprintln(stderr, "ncsh: %s: %s: readonly variable", cmd, name.value);
+                    status = EXIT_FAILURE;
+                    continue;
+                }
+                var_save(ex, name, &ex->locals);
+            }
+        }
+
+        if (assign) {
+            Str shown;
+            if (!exec_assign(sh, arg, scratch, &shown)) {
+                status = EXIT_FAILURE;
+                continue;
+            }
+        }
+        else if (local && !saved) {
+            Var* v = vars_get(sh->vars, name);
+            if (v) {
+                *v = (Var){0}; // local NAME: unset in the function until assigned, like bash
+            }
+        }
+        if (opt_a && !vars_array_get(sh->vars, name) && !vars_array(sh, name, false)) {
+            status = EXIT_FAILURE;
+            continue;
+        }
+
+        Var* v = vars_get(sh->vars, name);
+        if (opt_x && v && v->type != V_ARRAY) {
+            Str value = v->type == V_STR ? v->val.s : *numtostr(v->val.n, scratch);
+            setenv(name.value, value.value, 1);
+        }
+        if (unexport) {
+            unsetenv(name.value);
+        }
+        if (opt_r) {
+            Var* slot = vars_add_or_get(sh->vars, name, &sh->arena);
+            if (slot) {
+                slot->readonly = true;
+            }
         }
     }
     return status;
@@ -1163,6 +1502,7 @@ static int exec_builtin_readonly(Exec* restrict ex, Str* restrict argv, size_t a
 static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
 {
     bool raw = false;
+    Str array_name = {0};
     size_t i = 1;
     while (i < argc && argv[i].value[0] == '-' && argv[i].value[1]) {
         if (!strcmp(argv[i].value, "--")) {
@@ -1171,6 +1511,9 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
         }
         if (!strcmp(argv[i].value, "-r")) {
             raw = true;
+        }
+        else if (!strcmp(argv[i].value, "-a") && i + 1 < argc) { // read -a NAME: every field into the array
+            array_name = argv[++i];
         }
         else if (!strcmp(argv[i].value, "-p") && i + 1 < argc) {
             if (isatty(STDIN_FILENO)) {
@@ -1241,6 +1584,40 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     size_t ifs_len = ifs.length ? ifs.length - 1 : 0;
 #define READ_IS_IFS(k) (!escaped[k] && ifs_len && memchr(ifs.value, line[k], ifs_len))
 #define READ_IS_IFS_WS(k) (READ_IS_IFS(k) && (line[k] == ' ' || line[k] == '\t' || line[k] == '\n'))
+
+    if (array_name.value) {
+        if (!exec_is_name(array_name)) {
+            tty_fprintln(stderr, "ncsh: read: `%s': not a valid identifier", array_name.value);
+            return EXIT_FAILURE;
+        }
+        Array* arr = vars_array(ex->sh, array_name, true);
+        if (!arr) {
+            return EXIT_FAILURE;
+        }
+        size_t pos = 0;
+        int64_t idx = 0;
+        while (pos < len) {
+            while (pos < len && READ_IS_IFS_WS(pos)) {
+                ++pos;
+            }
+            if (pos >= len) {
+                break;
+            }
+            size_t start = pos;
+            while (pos < len && !READ_IS_IFS(pos)) {
+                ++pos;
+            }
+            size_t end = pos;
+            while (pos < len && READ_IS_IFS_WS(pos)) {
+                ++pos;
+            }
+            if (pos < len && READ_IS_IFS(pos)) { // one non-whitespace separator
+                ++pos;
+            }
+            array_set(arr, idx++, (Str){.value = line + start, .length = end - start + 1}, &ex->sh->arena);
+        }
+        return got_newline ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
 
     size_t names = argc > i ? argc - i : 0;
     if (!names) { // REPLY gets the line as it is
@@ -1313,7 +1690,10 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
         *status = exec_builtin_return(ex, argv, argc);
     }
     else if (!strcmp(name, "local")) {
-        *status = exec_builtin_local(ex, argv, argc, scratch);
+        *status = exec_builtin_declare(ex, argv, argc, scratch, DECL_LOCAL);
+    }
+    else if (!strcmp(name, "declare") || !strcmp(name, "typeset")) {
+        *status = exec_builtin_declare(ex, argv, argc, scratch, DECL_DECLARE);
     }
     else if (!strcmp(name, "eval")) {
         *status = exec_builtin_eval(ex, argv, argc, scratch);
@@ -1361,14 +1741,14 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
         *status = exec_builtin_wait(ex, argv, argc);
     }
     else if (!strcmp(name, "export")) {
-        *status = exec_builtin_export(ex, argv, argc, scratch);
+        *status = exec_builtin_declare(ex, argv, argc, scratch, DECL_EXPORT);
     }
     else if (!strcmp(name, "printf")) {
         fflush(stdout);
         *status = printf_builtin(argv, argc, ex->sh, scratch);
     }
     else if (!strcmp(name, "readonly")) {
-        *status = exec_builtin_readonly(ex, argv, argc, scratch);
+        *status = exec_builtin_declare(ex, argv, argc, scratch, DECL_READONLY);
     }
     else if (!strcmp(name, "read")) {
         *status = exec_builtin_read(ex, argv, argc, scratch);
@@ -1631,42 +2011,44 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
     sh->cmdsub_ran = false;
 
     size_t assigns = n->cmd.assigns_count;
-    Str* names = NULL;
-    Str* values = NULL;
-    if (assigns) {
-        names = arena_malloc(&scratch, assigns, Str);
-        values = arena_malloc(&scratch, assigns, Str);
-        for (size_t i = 0; i < assigns; ++i) {
-            Str raw;
-            assign_split(n->cmd.assigns[i], &names[i], &raw, &scratch);
-            Str* value = word_expand_str(raw, WF_ASSIGNMENT, sh, &scratch);
-            if (!value) {
+    Fields f = {0};
+    if (n->cmd.count && exec_is_declaration(n->cmd.words[0])) {
+        // local a=(x y), export P="$a b": assignment arguments are expanded by the builtin, as assignments
+        for (size_t i = 0; i < n->cmd.count; ++i) {
+            if (i && exec_is_assignment_word(n->cmd.words[i])) {
+                exec_fields_push(&f, n->cmd.words[i], &scratch);
+            }
+            else if (!exec_expand_words(sh, &n->cmd.words[i], 1, &f, &scratch)) {
                 return exec_expansion_failed(ex);
             }
-            values[i] = *value;
         }
     }
-
-    Fields f = {0};
-    if (!exec_expand_words(sh, n->cmd.words, n->cmd.count, &f, &scratch)) {
+    else if (!exec_expand_words(sh, n->cmd.words, n->cmd.count, &f, &scratch)) {
         return exec_expansion_failed(ex);
     }
     if (n->cmd.count) {
         exec_alias(&f, n->cmd.words[0], &scratch);
     }
-    if (sh->opt.xtrace) {
-        xtrace(ex, NULL, names, values, assigns, f.strs, f.count, NULL, scratch);
-    }
 
     if (!f.count) {
-        // only assignments (and redirections): they're for the shell
-        int status = sh->cmdsub_ran ? sh->cmdsub_status : EXIT_SUCCESS;
+        // only assignments (and redirections): they're for the shell, applied in order (a=1 b=$a)
         for (size_t i = 0; i < assigns; ++i) {
-            if (!vars_set_str(sh, names[i], values[i])) { // a readonly variable: like bash, a script stops
-                sh->status = EXIT_FAILURE;
+            Str shown;
+            if (!exec_assign(sh, n->cmd.assigns[i], &scratch, &shown)) {
+                // an expansion error, or a readonly variable: like bash, a script stops
                 return exec_expansion_failed(ex);
             }
+            if (sh->opt.xtrace) {
+                Str name = {.value = n->cmd.assigns[i].value,
+                            .length = (size_t)(strchr(n->cmd.assigns[i].value, '=') - n->cmd.assigns[i].value) + 1};
+                char* nm = arena_malloc(&scratch, name.length, char);
+                memcpy(nm, name.value, name.length - 1);
+                nm[name.length - 1] = 0;
+                Str display_name = {.value = nm, .length = name.length};
+                xtrace(ex, NULL, &display_name, &shown, 1, NULL, 0, NULL, scratch);
+            }
         }
+        int status = sh->cmdsub_ran ? sh->cmdsub_status : EXIT_SUCCESS;
         if (n->redirs) {
             Redir_Save save = {0};
             if (!redirs_apply(ex, n->redirs, &scratch, &save)) {
@@ -1675,6 +2057,27 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
             redirs_restore(&save);
         }
         return status;
+    }
+
+    // NAME=value cmd: the assignments are only for cmd
+    Str* names = NULL;
+    Str* values = NULL;
+    if (assigns) {
+        names = arena_malloc(&scratch, assigns, Str);
+        values = arena_malloc(&scratch, assigns, Str);
+        for (size_t i = 0; i < assigns; ++i) {
+            Assign a;
+            assign_parse(n->cmd.assigns[i], &a, &scratch);
+            names[i] = a.name;
+            Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, &scratch);
+            if (!value) {
+                return exec_expansion_failed(ex);
+            }
+            values[i] = *value;
+        }
+    }
+    if (sh->opt.xtrace) {
+        xtrace(ex, NULL, names, values, assigns, f.strs, f.count, NULL, scratch);
     }
 
     return exec_command(ex, f.strs, f.count, names, values, assigns, n->redirs, scratch, no_fork, false);
@@ -2030,12 +2433,29 @@ static int cond_primary(Cond* restrict c, bool eval)
         if (!strcmp(op, "=~")) {
             Str re_text = cond_expand(c, rhs);
             regex_t re;
-            if (regcomp(&re, re_text.value, REG_EXTENDED | REG_NOSUB)) {
+            if (regcomp(&re, re_text.value, REG_EXTENDED)) {
                 tty_fprintln(stderr, "ncsh: [[: %s: invalid regular expression", re_text.value);
                 return 2;
             }
-            int r = regexec(&re, left.value, 0, NULL, 0) ? 1 : 0;
+            // BASH_REMATCH: the match, then each group's match (empty when it didn't match)
+            regmatch_t groups[32];
+            size_t ngroups = re.re_nsub + 1 < 32 ? re.re_nsub + 1 : 32;
+            int r = regexec(&re, left.value, ngroups, groups, 0) ? 1 : 0;
             regfree(&re);
+            Array* rematch = vars_array(c->ex->sh, Str_Lit("BASH_REMATCH"), true);
+            if (rematch && !r) {
+                for (size_t g = 0; g < ngroups; ++g) {
+                    Str m = Str_Lit("");
+                    if (groups[g].rm_so >= 0) {
+                        size_t mlen = (size_t)(groups[g].rm_eo - groups[g].rm_so);
+                        char* mv = arena_malloc(c->scratch, mlen + 1, char);
+                        memcpy(mv, left.value + groups[g].rm_so, mlen);
+                        mv[mlen] = 0;
+                        m = (Str){.value = mv, .length = mlen + 1};
+                    }
+                    array_set(rematch, (int64_t)g, m, &c->ex->sh->arena);
+                }
+            }
             return r;
         }
         if (op[0] == '-' && strcmp(op, "-nt") && strcmp(op, "-ot") && strcmp(op, "-ef")) {
@@ -2222,6 +2642,11 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     if (redirected) {
         redirs_restore(&save);
     }
+    if (n->type == N_CMD || n->type == N_SUBSHELL || n->type == N_ARITH || n->type == N_COND) {
+        ex->sh->pipestatus[0] = exec_status_normalize(status); // $PIPESTATUS for a command that isn't a pipeline
+        ex->sh->pipestatus_count = 1;
+    }
+
     // $? is the status of the last command, also inside lists and loops
     if (!ex->sh->exit_requested) {
         ex->sh->status = exec_status_normalize(status);

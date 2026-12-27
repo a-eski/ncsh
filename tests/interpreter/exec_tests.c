@@ -304,6 +304,47 @@ void exec_eval_source_test()
     EXEC_TEST_TEARDOWN;
 }
 
+static bool element_is(Shell* shell, const char* name, int64_t idx, const char* expected)
+{
+    Array* a = vars_array_get(shell->vars, Str_Get((char*)name));
+    Str* v = a ? array_get(a, idx) : NULL;
+    if (!v || strcmp(v->value, expected)) {
+        printf("%s[%lld] is '%s', expected '%s'\n", name, (long long)idx, v ? v->value : "(unset)", expected);
+        return false;
+    }
+    return true;
+}
+
+void exec_arrays_test()
+{
+    EXEC_TEST_SETUP;
+
+    run(&shell, "a=(x \"y z\" w); a[5]=five; a+=(more); unset 'a[0]'", s);
+    eassert(element_is(&shell, "a", 1, "y z"));
+    eassert(element_is(&shell, "a", 5, "five"));
+    eassert(element_is(&shell, "a", 6, "more"));
+    eassert(array_get(vars_array_get(shell.vars, Str_Lit("a")), 0) == NULL);
+    run(&shell, "r=${#a[@]}; k=\"${!a[@]}\"", s);
+    eassert(var_is(&shell, "r", "4"));
+    eassert(var_is(&shell, "k", "1 2 5 6"));
+    run(&shell, "b=([3]=c [1]=a); i=1; b[i+1]=mid; r=\"${b[*]}\"", s);
+    eassert(var_is(&shell, "r", "a mid c"));
+    run(&shell, "n=(1 2 3); (( n[1] *= 10 )); r=$(( n[0] + n[1] + n[-1] ))", s);
+    eassert(var_is(&shell, "r", "24"));
+    run(&shell, "f() { local -a l=(p q); r=${l[1]}; }; l=(outer); f; r2=${l[0]}", s);
+    eassert(var_is(&shell, "r", "q"));
+    eassert(var_is(&shell, "r2", "outer"));
+    run(&shell, "read -a fields <<< 'one two three'", s);
+    eassert(element_is(&shell, "fields", 2, "three"));
+    run(&shell, "[[ key=value =~ ^([^=]+)=(.*)$ ]]", s);
+    eassert(element_is(&shell, "BASH_REMATCH", 1, "key"));
+    eassert(element_is(&shell, "BASH_REMATCH", 2, "value"));
+    run(&shell, "true | false | true; r=\"${PIPESTATUS[@]}\"", s);
+    eassert(var_is(&shell, "r", "0 1 0"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
 void exec_tests()
 {
     etest_start();
@@ -320,6 +361,7 @@ void exec_tests()
     etest_run(exec_subshell_group_test);
     etest_run(exec_errors_test);
     etest_run(exec_eval_source_test);
+    etest_run(exec_arrays_test);
 
     etest_finish();
 }

@@ -54,6 +54,7 @@ typedef struct {
     bool failed;
     bool assign_value; // the word is an assignment's value
     bool heredoc;      // a here-document's body: like double quotes, but a " is just a "
+    int depth;         // ${!name} indirections being expanded
     int status;        // exit status when failed, 1 unless set
 } Wctx;
 
@@ -310,6 +311,13 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
     }
 
     Var* var = vars_get(sh->vars, (Str){.value = (char*)name, .length = n + 1});
+    if (var && var->type == V_ARRAY) { // $a is ${a[0]}
+        Str* v = array_get(var->val.a, 0);
+        if (v) {
+            *value = *v;
+        }
+        return v != NULL;
+    }
     if (var) {
         if (var->type == V_NUM) {
             *value = *numtostr(var->val.n, ctx->scratch);
@@ -400,23 +408,6 @@ static void push_param_list(Wctx* restrict ctx, Wbuf* restrict out, Str* restric
 static void push_params(Wctx* restrict ctx, Wbuf* restrict out, char which, bool in_dq, size_t dq_marker)
 {
     push_param_list(ctx, out, ctx->sh->params, ctx->sh->params_count, which, in_dq, dq_marker);
-}
-
-/* params_joined
- * $@ and $* as one string, for the ${} forms.
- */
-[[nodiscard]]
-static Str params_joined(Wctx* restrict ctx)
-{
-    Wbuf b;
-    wb_init(&b, ctx->scratch, 64);
-    for (size_t i = 0; i < ctx->sh->params_count; ++i) {
-        if (i) {
-            wb_push(&b, ' ', M_QUOTED);
-        }
-        push_value(&b, ctx->sh->params[i], true);
-    }
-    return word_str_dup_n(b.c, b.len, ctx->scratch);
 }
 
 /* wb_to_str
@@ -737,11 +728,112 @@ static size_t find_unquoted(const char* restrict b, size_t n, size_t i, char c)
     return n;
 }
 
-/* substring
- * ${X:off} ${X:off:len}, and ${@:off:len} for parameters. off and len are arithmetic expressions.
+/* brace_skip_quote
+ * In a ${a[...]} subscript: at a quote, the index of its end.
  */
-static void substring(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict name, size_t name_len,
-                      bool all_params, const char* restrict b, size_t p, size_t n, bool in_dq, size_t dq_marker)
+[[nodiscard]]
+static size_t brace_skip_quote(const char* restrict b, size_t n, size_t i)
+{
+    if (b[i] == '\'') {
+        return skip_single_quote(b, n, i);
+    }
+    if (b[i] == '"') {
+        return skip_double_quote(b, n, i);
+    }
+    if (b[i] == '\\') {
+        return i + 1;
+    }
+    return i;
+}
+
+/* Param_Ref
+ * What a ${ ... } refers to: a parameter, an element of an array (${a[i]}), or a list of values ($@, $*,
+ * ${a[@]}, ${a[*]}).
+ */
+typedef struct {
+    const char* name;
+    size_t name_len;
+    bool list;     // several values
+    char which;    // '@' or '*' for a list
+    Str* values;   // the list
+    size_t count;
+    int64_t* idx;  // the array's indices for ${a[@]}, NULL for $@
+    bool has_sub;  // ${a[i]}
+    int64_t sub;
+} Param_Ref;
+
+/* array_lookup
+ * The array named name, PIPESTATUS made from the shell's statuses. NULL when it isn't an array.
+ */
+[[nodiscard]]
+static Array* array_lookup(Wctx* restrict ctx, const char* restrict name, size_t n)
+{
+    Shell* sh = ctx->sh;
+    if (n == 10 && !memcmp(name, "PIPESTATUS", 10)) {
+        Array* a = arena_malloc(ctx->scratch, 1, Array);
+        for (size_t i = 0; i < sh->pipestatus_count; ++i) {
+            array_set(a, (int64_t)i, word_str_num(sh->pipestatus[i], ctx->scratch), ctx->scratch);
+        }
+        return a;
+    }
+    return vars_array_get(sh->vars, (Str){.value = (char*)name, .length = n + 1});
+}
+
+/* ref_get
+ * The value of a reference that isn't a list. strict: set -u applies.
+ * Returns: whether it's set.
+ */
+static bool ref_get(Wctx* restrict ctx, Param_Ref* restrict ref, Str* restrict value, bool strict)
+{
+    if (!ref->has_sub) {
+        return strict ? param_get_strict(ctx, ref->name, ref->name_len, value)
+                      : param_get(ctx, ref->name, ref->name_len, value);
+    }
+    *value = Str_Lit("");
+    Array* a = array_lookup(ctx, ref->name, ref->name_len);
+    bool set = false;
+    if (a) {
+        int64_t i = ref->sub < 0 ? ref->sub + array_max(a) + 1 : ref->sub;
+        Str* v = i >= 0 ? array_get(a, i) : NULL;
+        if (v) {
+            *value = *v;
+            set = true;
+        }
+    }
+    else if (ref->sub == 0 || ref->sub == -1) { // a scalar is element 0
+        set = param_get(ctx, ref->name, ref->name_len, value);
+    }
+    if (!set && strict && ctx->sh->opt.nounset && !ctx->failed) {
+        tty_fprintln(stderr, "ncsh: %.*s[%lld]: unbound variable", (int)ref->name_len, ref->name, (long long)ref->sub);
+        ctx->failed = true;
+        ctx->status = 127;
+    }
+    return set;
+}
+
+/* list_joined
+ * A list as one string joined with spaces, for the ${} forms that test it.
+ */
+[[nodiscard]]
+static Str list_joined(Wctx* restrict ctx, Param_Ref* restrict ref)
+{
+    Wbuf b;
+    wb_init(&b, ctx->scratch, 64);
+    for (size_t i = 0; i < ref->count; ++i) {
+        if (i) {
+            wb_push(&b, ' ', M_QUOTED);
+        }
+        push_value(&b, ref->values[i], true);
+    }
+    return word_str_dup_n(b.c, b.len, ctx->scratch);
+}
+
+/* substring
+ * ${X:off} ${X:off:len}, ${@:off:len} for parameters, and ${a[@]:off:len} for arrays (elements from index off).
+ * off and len are arithmetic expressions.
+ */
+static void substring(Wctx* restrict ctx, Wbuf* restrict out, Param_Ref* restrict ref, const char* restrict b,
+                      size_t p, size_t n, bool in_dq, size_t dq_marker)
 {
     size_t colon = find_unquoted(b, n, p, ':');
     int64_t off, count = 0;
@@ -752,17 +844,36 @@ static void substring(Wctx* restrict ctx, Wbuf* restrict out, const char* restri
     if (has_count && !arith_text(ctx, b + colon + 1, n - colon - 1, &count)) {
         return;
     }
+    if (ref->list && has_count && count < 0) {
+        tty_fprintln(stderr, "ncsh: %lld: substring expression < 0", (long long)count);
+        ctx->failed = true;
+        return;
+    }
 
-    if (all_params) {
+    if (ref->list && ref->idx) { // an array: the elements whose index is at least off
+        if (off < 0) {
+            off += (ref->count ? ref->idx[ref->count - 1] : -1) + 1;
+        }
+        size_t first = 0;
+        while (first < ref->count && ref->idx[first] < off) {
+            ++first;
+        }
+        size_t k = ref->count - first;
+        if (off < 0) {
+            k = 0;
+        }
+        if (has_count && (size_t)count < k) {
+            k = (size_t)count;
+        }
+        push_param_list(ctx, out, ref->values + first, k, ref->which, in_dq, dq_marker);
+        return;
+    }
+
+    if (ref->list) {
         // offset 0 is $0, negative offsets count back from the last parameter
-        int64_t total = (int64_t)ctx->sh->params_count + 1;
+        int64_t total = (int64_t)ref->count + 1;
         if (off < 0) {
             off += total;
-        }
-        if (has_count && count < 0) {
-            tty_fprintln(stderr, "ncsh: %lld: substring expression < 0", (long long)count);
-            ctx->failed = true;
-            return;
         }
         int64_t end = has_count && count < total ? off + count : total;
         if (off < 0 || off >= total) {
@@ -773,14 +884,14 @@ static void substring(Wctx* restrict ctx, Wbuf* restrict out, const char* restri
         Str* list = arena_malloc(ctx->scratch, k + 1, Str);
         for (size_t i = 0; i < k; ++i) {
             size_t index = (size_t)off + i;
-            list[i] = index ? ctx->sh->params[index - 1] : (ctx->sh->name.value ? ctx->sh->name : Str_Lit("ncsh"));
+            list[i] = index ? ref->values[index - 1] : (ctx->sh->name.value ? ctx->sh->name : Str_Lit("ncsh"));
         }
-        push_param_list(ctx, out, list, k, name[0], in_dq, dq_marker);
+        push_param_list(ctx, out, list, k, ref->which, in_dq, dq_marker);
         return;
     }
 
     Str value;
-    (void)param_get_strict(ctx, name, name_len, &value);
+    (void)ref_get(ctx, ref, &value, true);
     int64_t len = (int64_t)word_str_len(value);
     if (off < 0) {
         off += len;
@@ -813,9 +924,14 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     }
 
     bool length = false;
+    bool bang = false;
     size_t p = 0;
     if (b[0] == '#' && n > 1) { // ${#X}, but ${#} is $#
         length = true;
+        p = 1;
+    }
+    else if (b[0] == '!' && n > 1) { // ${!name} indirection, ${!a[@]} the indices
+        bang = true;
         p = 1;
     }
 
@@ -837,32 +953,123 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         bad_substitution(ctx, b, n);
         return;
     }
-    const char* name = b + name_start;
-    size_t name_len = p - name_start;
-    bool all_params = name_len == 1 && (name[0] == '@' || name[0] == '*');
+
+    Param_Ref ref = {.name = b + name_start, .name_len = p - name_start};
+    if (ref.name_len == 1 && (ref.name[0] == '@' || ref.name[0] == '*')) {
+        ref.list = true;
+        ref.which = ref.name[0];
+        ref.values = ctx->sh->params;
+        ref.count = ctx->sh->params_count;
+    }
+    else if (word_is_name_start(ref.name[0]) && p < n && b[p] == '[') { // ${a[...]}
+        size_t close = p + 1;
+        int depth = 0;
+        for (; close < n; ++close) {
+            if (b[close] == '[') {
+                ++depth;
+            }
+            else if (b[close] == ']' && !depth--) {
+                break;
+            }
+            else {
+                close = brace_skip_quote(b, n, close);
+            }
+        }
+        if (close >= n) {
+            bad_substitution(ctx, b, n);
+            return;
+        }
+        const char* sub = b + p + 1;
+        size_t sub_len = close - p - 1;
+        p = close + 1;
+        if (sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) {
+            ref.list = true;
+            ref.which = sub[0];
+            Array* a = array_lookup(ctx, ref.name, ref.name_len);
+            if (a) {
+                ref.values = a->vals;
+                ref.count = a->count;
+                ref.idx = a->idx;
+            }
+            else { // a scalar is an array of one element
+                Str value;
+                if (param_get(ctx, ref.name, ref.name_len, &value)) {
+                    ref.values = arena_malloc(ctx->scratch, 1, Str);
+                    ref.values[0] = value;
+                    ref.idx = arena_malloc(ctx->scratch, 1, int64_t);
+                    ref.idx[0] = 0;
+                    ref.count = 1;
+                }
+                else {
+                    ref.idx = arena_malloc(ctx->scratch, 1, int64_t);
+                }
+            }
+        }
+        else {
+            ref.has_sub = true;
+            if (!arith_text(ctx, sub, sub_len, &ref.sub)) {
+                return;
+            }
+        }
+    }
+
+    if (bang) {
+        if (ref.list && ref.idx) { // ${!a[@]}: the indices
+            if (p != n) {
+                bad_substitution(ctx, b, n);
+                return;
+            }
+            Str* keys = arena_malloc(ctx->scratch, ref.count + 1, Str);
+            for (size_t i = 0; i < ref.count; ++i) {
+                keys[i] = word_str_num((long long)ref.idx[i], ctx->scratch);
+            }
+            push_param_list(ctx, out, keys, ref.count, ref.which, in_dq, dq_marker);
+            return;
+        }
+        // ${!name}: the variable whose name is name's value, then the rest of the expansion on it
+        Str target;
+        if (ref.list || !ref_get(ctx, &ref, &target, true) || !word_str_len(target)) {
+            if (!ctx->failed) {
+                tty_fprintln(stderr, "ncsh: %.*s: invalid indirect expansion", (int)ref.name_len, ref.name);
+                ctx->failed = true;
+            }
+            return;
+        }
+        if (++ctx->depth > 16) {
+            bad_substitution(ctx, b, n);
+            return;
+        }
+        size_t tlen = word_str_len(target);
+        char* text = arena_malloc(ctx->scratch, tlen + (n - p) + 1, char);
+        memcpy(text, target.value, tlen);
+        memcpy(text + tlen, b + p, n - p);
+        expand_brace(ctx, out, text, tlen + (n - p), in_dq, dq_marker);
+        --ctx->depth;
+        return;
+    }
 
     if (length) {
         if (p != n) {
             bad_substitution(ctx, b, n);
             return;
         }
-        if (all_params) {
-            push_value(out, word_str_num((long long)ctx->sh->params_count, ctx->scratch), in_dq);
+        if (ref.list) {
+            push_value(out, word_str_num((long long)ref.count, ctx->scratch), in_dq);
             return;
         }
         Str value;
-        (void)param_get_strict(ctx, name, name_len, &value);
+        (void)ref_get(ctx, &ref, &value, true);
         push_value(out, word_str_num((long long)word_str_len(value), ctx->scratch), in_dq);
         return;
     }
 
     if (p == n) { // ${X}
-        if (all_params) {
-            push_params(ctx, out, name[0], in_dq, dq_marker);
+        if (ref.list) {
+            push_param_list(ctx, out, ref.values, ref.count, ref.which, in_dq, dq_marker);
             return;
         }
         Str value;
-        (void)param_get_strict(ctx, name, name_len, &value);
+        (void)ref_get(ctx, &ref, &value, true);
         push_value(out, value, in_dq);
         return;
     }
@@ -871,7 +1078,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     if (colon) {
         ++p;
         if (p >= n || (b[p] != '-' && b[p] != '=' && b[p] != '?' && b[p] != '+')) {
-            substring(ctx, out, name, name_len, all_params, b, p, n, in_dq, dq_marker);
+            substring(ctx, out, &ref, b, p, n, in_dq, dq_marker);
             return;
         }
     }
@@ -908,17 +1115,16 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         }
         t.pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
 
-        if (all_params) {
-            size_t count = ctx->sh->params_count;
-            Str* list = arena_malloc(ctx->scratch, count + 1, Str);
-            for (size_t i = 0; i < count; ++i) {
-                list[i] = transform_apply(ctx->sh->params[i], &t, ctx->scratch);
+        if (ref.list) {
+            Str* list = arena_malloc(ctx->scratch, ref.count + 1, Str);
+            for (size_t i = 0; i < ref.count; ++i) {
+                list[i] = transform_apply(ref.values[i], &t, ctx->scratch);
             }
-            push_param_list(ctx, out, list, count, name[0], in_dq, dq_marker);
+            push_param_list(ctx, out, list, ref.count, ref.which, in_dq, dq_marker);
             return;
         }
         Str value;
-        (void)param_get_strict(ctx, name, name_len, &value);
+        (void)ref_get(ctx, &ref, &value, true);
         push_value(out, transform_apply(value, &t, ctx->scratch), in_dq);
         return;
     }
@@ -930,12 +1136,12 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
 
     Str value;
     bool set;
-    if (all_params) {
-        set = ctx->sh->params_count > 0;
-        value = params_joined(ctx);
+    if (ref.list) {
+        set = ref.count > 0;
+        value = list_joined(ctx, &ref);
     }
     else {
-        set = param_get(ctx, name, name_len, &value);
+        set = ref_get(ctx, &ref, &value, false);
     }
     bool use_word = !set || (colon && !word_str_len(value)); // for - = ?, the opposite for +
 
@@ -943,14 +1149,16 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     size_t word_len = n - p;
     Wbuf w;
     wb_init(&w, ctx->scratch, word_len + 1);
+    const char* name = ref.name;
+    size_t name_len = ref.name_len;
 
     switch (op) {
     case '-':
     case '+': {
         if (op == '+' ? use_word : !use_word) {
             if (op == '-') {
-                if (all_params) {
-                    push_params(ctx, out, name[0], in_dq, dq_marker);
+                if (ref.list) {
+                    push_param_list(ctx, out, ref.values, ref.count, ref.which, in_dq, dq_marker);
                 }
                 else {
                     push_value(out, value, in_dq);
@@ -970,14 +1178,23 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             push_value(out, value, in_dq);
             return;
         }
-        if (!word_is_name_start(name[0])) {
+        if (!word_is_name_start(name[0]) || ref.list) {
             tty_fprintln(stderr, "ncsh: $%.*s: cannot assign in this way", (int)name_len, name);
             ctx->failed = true;
             return;
         }
         expand_text(ctx, &w, word, word_len, in_dq, true);
         Str assigned = wb_to_str(&w, ctx->scratch);
-        vars_set_str(ctx->sh, (Str){.value = (char*)name, .length = name_len + 1}, assigned);
+        Str key = {.value = (char*)name, .length = name_len + 1};
+        if (ref.has_sub) {
+            Array* a = vars_array(ctx->sh, key, false);
+            if (a) {
+                array_set(a, ref.sub, assigned, &ctx->sh->arena);
+            }
+        }
+        else {
+            vars_set_str(ctx->sh, key, assigned);
+        }
         push_value(out, assigned, in_dq);
         return;
     }

@@ -66,6 +66,17 @@ void parse_assignments_test()
     PARSE_TEARDOWN;
 }
 
+void parse_array_assignments_test()
+{
+    PARSE_SETUP("a=(x y) b[i+1]=v c+=w d+=(z) cmd e[1]=f");
+    eassert(root->cmd.assigns_count == 4);
+    eassert(!strcmp(root->cmd.assigns[0].value, "a=(x y)"));
+    eassert(!strcmp(root->cmd.assigns[1].value, "b[i+1]=v"));
+    eassert(!strcmp(root->cmd.assigns[3].value, "d+=(z)"));
+    eassert(CMD(root, "cmd", "e[1]=f"));
+    PARSE_TEARDOWN;
+}
+
 void parse_assignment_only_test()
 {
     PARSE_SETUP("X=1");
@@ -359,6 +370,7 @@ void parser_tests()
     etest_run(parse_simple_test);
     etest_run(parse_assignments_test);
     etest_run(parse_assignment_only_test);
+    etest_run(parse_array_assignments_test);
     etest_run(parse_list_test);
     etest_run(parse_and_or_test);
     etest_run(parse_pipeline_test);

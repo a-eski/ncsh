@@ -251,23 +251,38 @@ static inline bool p_is_name_char(char c)
 }
 
 /* p_is_assignment
- * NAME=value: the name has no quotes, so the = comes before any of them.
+ * NAME=value, NAME+=value, NAME[sub]=value, NAME=(...): the name has no quotes, so the = comes before any of them.
  */
 [[nodiscard]]
 static bool p_is_assignment(Str s)
 {
-    if (s.length < 3 || !p_is_name_start(s.value[0])) {
+    size_t len = s.length ? s.length - 1 : 0;
+    if (!len || !p_is_name_start(s.value[0])) {
         return false;
     }
-    for (size_t i = 1; i + 1 < s.length; ++i) {
-        if (s.value[i] == '=') {
-            return true;
+    size_t i = 1;
+    while (i < len && p_is_name_char(s.value[i])) {
+        ++i;
+    }
+    if (i < len && s.value[i] == '[') {
+        int depth = 0;
+        for (++i; i < len; ++i) {
+            if (s.value[i] == '[') {
+                ++depth;
+            }
+            else if (s.value[i] == ']' && !depth--) {
+                break;
+            }
         }
-        if (!p_is_name_char(s.value[i])) {
+        if (i >= len) {
             return false;
         }
+        ++i;
     }
-    return false;
+    if (i < len && s.value[i] == '+') {
+        ++i;
+    }
+    return i < len && s.value[i] == '=';
 }
 
 [[nodiscard]]

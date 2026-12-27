@@ -115,6 +115,10 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     if (len) {
         memcpy(copy, value.value, len);
     }
+    if (var->type == V_ARRAY) { // NAME=value on an array sets its element 0, like bash
+        array_set(var->val.a, 0, (Str){.value = copy, .length = len + 1}, &shell->arena);
+        return true;
+    }
     *var = Var_s(((Str){.value = copy, .length = len + 1}));
     var->readonly = false;
 
@@ -144,4 +148,117 @@ bool vars_unset(Shell* restrict shell, Str key)
     }
     unsetenv(key.value);
     return true;
+}
+
+/* Arrays */
+
+[[nodiscard]]
+static size_t array_find(Array* restrict a, int64_t idx, bool* restrict found)
+{
+    // binary search: the position of idx, or where it would be inserted
+    size_t lo = 0, hi = a->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (a->idx[mid] < idx) {
+            lo = mid + 1;
+        }
+        else {
+            hi = mid;
+        }
+    }
+    *found = lo < a->count && a->idx[lo] == idx;
+    return lo;
+}
+
+Str* array_get(Array* restrict a, int64_t idx)
+{
+    if (!a) {
+        return NULL;
+    }
+    bool found;
+    size_t i = array_find(a, idx, &found);
+    return found ? &a->vals[i] : NULL;
+}
+
+int64_t array_max(Array* restrict a)
+{
+    return a && a->count ? a->idx[a->count - 1] : -1;
+}
+
+void array_set(Array* restrict a, int64_t idx, Str value, Arena* restrict arena)
+{
+    size_t len = value.length ? value.length - 1 : 0;
+    char* copy = arena_malloc(arena, len + 1, char);
+    if (len) {
+        memcpy(copy, value.value, len);
+    }
+    copy[len] = 0;
+    Str v = {.value = copy, .length = len + 1};
+
+    bool found;
+    size_t i = array_find(a, idx, &found);
+    if (found) {
+        a->vals[i] = v;
+        return;
+    }
+    if (a->count == a->cap) {
+        size_t capacity = a->cap ? a->cap * 2 : 8;
+        int64_t* idxs = arena_malloc(arena, capacity, int64_t);
+        Str* vals = arena_malloc(arena, capacity, Str);
+        if (a->count) {
+            memcpy(idxs, a->idx, a->count * sizeof(int64_t));
+            memcpy(vals, a->vals, a->count * sizeof(Str));
+        }
+        a->idx = idxs;
+        a->vals = vals;
+        a->cap = capacity;
+    }
+    memmove(a->idx + i + 1, a->idx + i, (a->count - i) * sizeof(int64_t));
+    memmove(a->vals + i + 1, a->vals + i, (a->count - i) * sizeof(Str));
+    a->idx[i] = idx;
+    a->vals[i] = v;
+    ++a->count;
+}
+
+void array_unset(Array* restrict a, int64_t idx)
+{
+    bool found;
+    size_t i = array_find(a, idx, &found);
+    if (!found) {
+        return;
+    }
+    memmove(a->idx + i, a->idx + i + 1, (a->count - i - 1) * sizeof(int64_t));
+    memmove(a->vals + i, a->vals + i + 1, (a->count - i - 1) * sizeof(Str));
+    --a->count;
+}
+
+Array* vars_array_get(Vars* restrict vars, Str key)
+{
+    Var* var = vars_get(vars, key);
+    return var && var->type == V_ARRAY ? var->val.a : NULL;
+}
+
+Array* vars_array(Shell* restrict shell, Str key, bool clear)
+{
+    assert(shell);
+    Var* var = vars_add_or_get(shell->vars, key, &shell->arena);
+    if (!var) {
+        return NULL;
+    }
+    if (var->readonly) {
+        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        return NULL;
+    }
+    if (var->type == V_ARRAY && !clear) {
+        return var->val.a;
+    }
+
+    Array* a = arena_malloc(&shell->arena, 1, Array);
+    if (!clear && (var->type == V_STR || var->type == V_NUM)) { // a scalar becomes element 0
+        Str old = var->type == V_STR ? var->val.s : *numtostr(var->val.n, &shell->arena);
+        array_set(a, 0, old, &shell->arena);
+    }
+    var->type = V_ARRAY;
+    var->val.a = a;
+    return a;
 }

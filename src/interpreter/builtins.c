@@ -27,6 +27,7 @@
 
 #include "builtins.h"
 #include "exec.h"
+#include "word.h"
 #include "../alias.h"
 #include "../arena.h"
 #include "../defines.h"
@@ -151,7 +152,7 @@ static int builtins_prompt(Str* restrict strs);
 // static int builtins_set(Str* restrict strs, Env* restrict env);
 
 #define NCSH_UNSET "unset"
-static int builtins_unset(Str* restrict strs, Shell* restrict shell);
+static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch);
 
 /* Types */
 // clang-format off
@@ -985,7 +986,7 @@ static int builtins_prompt(Str* restrict strs)
 
 #define UNSET_NOTHING_TO_UNSET "ncsh unset: nothing to unset, please pass in a value to unset."
 [[nodiscard]]
-static int builtins_unset(Str* restrict strs, Shell* restrict shell)
+static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch)
 {
     assert(strs); assert(strs->value); assert(shell);
 
@@ -1007,6 +1008,50 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell)
     for (; args->value; ++args) {
         if (functions) {
             exec_unset_function(shell, *args);
+            continue;
+        }
+        char* bracket = strchr(args->value, '[');
+        size_t len = args->length - 1;
+        if (bracket && len > 2 && args->value[len - 1] == ']') { // unset 'a[i]': one element
+            Str name = {.value = args->value, .length = (size_t)(bracket - args->value) + 1};
+            char name_buf[256];
+            if (name.length > sizeof(name_buf)) {
+                status = EXIT_FAILURE;
+                continue;
+            }
+            memcpy(name_buf, name.value, name.length - 1);
+            name_buf[name.length - 1] = 0;
+            name.value = name_buf;
+            Str sub = {.value = bracket + 1, .length = len - (size_t)(bracket - args->value) - 1};
+            char* sub_buf = arena_malloc(scratch, sub.length, char);
+            memcpy(sub_buf, sub.value, sub.length - 1);
+            sub_buf[sub.length - 1] = 0;
+            sub.value = sub_buf;
+            Var* var = vars_get(shell->vars, name);
+            if (var && var->readonly) {
+                tty_fprintln(stderr, "ncsh: unset: %s: cannot unset: readonly variable", name.value);
+                status = EXIT_FAILURE;
+                continue;
+            }
+            if (!strcmp(sub.value, "@") || !strcmp(sub.value, "*")) {
+                (void)vars_unset(shell, name);
+                continue;
+            }
+            Array* arr = vars_array_get(shell->vars, name);
+            int64_t idx;
+            if (!word_arith(sub, shell, scratch, &idx)) {
+                status = EXIT_FAILURE;
+                continue;
+            }
+            if (arr) {
+                if (idx < 0) {
+                    idx += array_max(arr) + 1;
+                }
+                array_unset(arr, idx);
+            }
+            else if (idx == 0) {
+                (void)vars_unset(shell, name);
+            }
             continue;
         }
         if (!vars_unset(shell, *args)) {
@@ -1110,6 +1155,14 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
             }
             if (var->type == V_NUM) {
                 tty_dprint(vm_output_fd, "%s=%d\n", shell->vars->keys[k].value, var->val.n.value.i);
+            }
+            else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
+                Array* arr = var->val.a;
+                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                for (size_t e = 0; e < arr->count; ++e) {
+                    tty_dprint(vm_output_fd, "%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
+                }
+                tty_dprint(vm_output_fd, ")\n");
             }
             else {
                 tty_dprint(vm_output_fd, "%s=%s\n", shell->vars->keys[k].value, var->val.s.value);
@@ -1289,7 +1342,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (estrcmp(argv[0], Str_Lit(NCSH_UNSET))) {
-        *status = builtins_unset(argv, shell);
+        *status = builtins_unset(argv, shell, scratch);
         return true;
     }
 

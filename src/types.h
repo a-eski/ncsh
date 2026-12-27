@@ -27,16 +27,28 @@ typedef struct
     Str vals[env_size];
 } Env;
 
+/* Array
+ * An indexed array (bash): sparse, the indices are kept sorted.
+ */
+typedef struct {
+    int64_t* idx;
+    Str* vals;
+    size_t count;
+    size_t cap;
+} Array;
+
 typedef struct {
     enum {
         V_EMPTY = 0,
         V_STR,
-        V_NUM
+        V_NUM,
+        V_ARRAY
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
     union {
         Str s;
         Num n;
+        Array* a;
     } val;
 } Var;
 
@@ -108,6 +120,8 @@ typedef struct Shell {
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
     long start_time;     // when the shell started, for $SECONDS
+    int pipestatus[64];  // $PIPESTATUS: the statuses of the last pipeline's commands
+    size_t pipestatus_count;
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments
     bool cmdsub_ran;     // a command substitution ran while expanding the current command
 

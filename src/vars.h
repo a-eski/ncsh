@@ -33,6 +33,41 @@ Var* vars_add_or_get(Vars* restrict vars, Str key, Arena* restrict arena);
  */
 bool vars_set_str(Shell* restrict shell, Str key, Str value);
 
+/* Arrays (bash's indexed arrays) */
+
+/* array_get
+ * Returns: the element at idx, or NULL when it isn't set.
+ */
+[[nodiscard]]
+Str* array_get(Array* restrict a, int64_t idx);
+
+/* array_max
+ * Returns: the largest index, -1 when the array is empty.
+ */
+[[nodiscard]]
+int64_t array_max(Array* restrict a);
+
+/* array_set
+ * Set the element at idx to a copy of value (in arena).
+ */
+void array_set(Array* restrict a, int64_t idx, Str value, Arena* restrict arena);
+
+void array_unset(Array* restrict a, int64_t idx);
+
+/* vars_array_get
+ * Returns: the array named key, NULL when it isn't an array.
+ */
+[[nodiscard]]
+Array* vars_array_get(Vars* restrict vars, Str key);
+
+/* vars_array
+ * The array named key, to change: a scalar becomes an array with its value at 0, an unset variable an empty array.
+ * clear: a new empty array replaces whatever was there (NAME=(...)).
+ * Returns: NULL when the variable is readonly (the error was printed) or the table is full.
+ */
+[[nodiscard]]
+Array* vars_array(Shell* restrict shell, Str key, bool clear);
+
 /* vars_unset
  * Remove the variable named key, from the environment too.
  * Returns: false when it's readonly (the error was printed).
