@@ -17,7 +17,7 @@ release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/pipe.o obj/redirection.o obj/vm_math.o obj/vm.o obj/interpreter.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/expand.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/pipe.o obj/redirection.o obj/vm_math.o obj/vm.o obj/interpreter.o obj/script.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/expand.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -129,26 +129,26 @@ d:
 
 # Unity/jumbo release build
 unity:
-	$(CC) $(STD) $(release_flags) src/unity.c -o $(target)
+	$(CC) $(STD) $(release_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) src/unity.c -o $(target)
 
 u:
 	make unity
 
 # Unity/jumbo debug build
 unity_debug:
-	$(CC) $(STD) $(debug_flags) src/unity.c -o $(target)
+	$(CC) $(STD) $(debug_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) src/unity.c -o $(target)
 ud:
 	make unity_debug
 
 # TODO: finish impl
 # Unity/jumbo debug build, with history, z database, rc file in place
 in_place_debug:
-	$(CC) $(STD) $(debug_flags) -DNCSH_IN_PLACE src/unity.c -o $(target)
+	$(CC) $(STD) $(debug_flags) -DNCSH_IN_PLACE -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) src/unity.c -o $(target)
 
 # TODO: finish impl
 # Unity/jumbo release build, with history, z database, rc file in place
 in_place_release:
-	$(CC) $(STD) $(release_flags) -DNCSH_IN_PLACE src/unity.c -o $(target)
+	$(CC) $(STD) $(release_flags) -DNCSH_IN_PLACE -DTTY_USE_NEWLINE_FB $(TTYIO_DEFINES) src/unity.c -o $(target)
 
 # Install locally to DESTDIR (default /usr/bin/)
 .PHONY: install
@@ -167,6 +167,7 @@ check:
 	make test_ac
 	make test_hashset
 	make test_lex
+	make test_script
 	make test_parse
 	make test_vm_next
 	make test_vm_math
@@ -176,6 +177,7 @@ check:
 	make test_conf
 	make test_z
 	make test_ncsh_bash
+	make test_noninteractive
 .PHONY: c
 c:
 	make check
@@ -250,7 +252,30 @@ test_lex:
 tlx:
 	make test_lex
 
+# Run script tests (splitting scripts into commands for noninteractive mode)
+test_script:
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/script.c ./tests/interpreter/script_tests.c -o ./bin/script_tests
+	./bin/script_tests
+tsc:
+	make test_script
+
+# Run noninteractive mode end to end tests (ncsh -c, script files, scripts on stdin) against a debug build
+test_noninteractive:
+	make -B debug
+	./tests/noninteractive_tests.sh ./bin/ncsh
+tni:
+	make test_noninteractive
+
 # Run lexer fuzzer
+# Fuzz noninteractive mode: split scripts into commands, then lex and parse them (nothing is run)
+fuzz_script:
+	chmod +x ./create_corpus_dirs.sh
+	./create_corpus_dirs.sh
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/script_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/script.c -o ./bin/script_fuzz
+	./bin/script_fuzz $(CURDIR)/tests/fuzz/corpus/script/ -artifact_prefix=$(CURDIR)/ -detect_leaks=0 -rss_limit_mb=4096 $(FUZZ_ARGS)
+fsc:
+	make fuzz_script
+
 fuzz_lex:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
@@ -451,6 +476,7 @@ fuzz_smoke:
 	make fuzz_expand FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 	make fuzz_vm_math FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 	make fuzz_conf FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
+	make fuzz_script FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 fs:
 	make fuzz_smoke
 

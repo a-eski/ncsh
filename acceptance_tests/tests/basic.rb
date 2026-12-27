@@ -28,9 +28,21 @@ def basic_bad_command_test(row)
   row
 end
 
+# a command exiting with status 2 used to exit the shell: 2 was also the exit builtin's internal return code
+def basic_exit_status_two_test(row)
+  assert_check_new_row(row)
+  @tty.send_keys_one_at_a_time(%(sh -c 'exit 2'))
+  @tty.send_return
+  row += 1
+  assert_check_new_row(row)
+  test_passed('Exit status 2 does not exit the shell test')
+  row
+end
+
 def basic_tests(row)
   starting_tests('basic')
 
   row = basic_ls_test(row)
-  basic_bad_command_test(row)
+  row = basic_bad_command_test(row)
+  basic_exit_status_two_test(row)
 end

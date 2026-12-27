@@ -35,7 +35,7 @@
 extern sig_atomic_t vm_child_pid;
 
 /* vm_output_fd: set in pipe.c or redirection.c, read from builtins */
-int vm_output_fd;
+int vm_output_fd = STDOUT_FILENO; // was 0 (stdin) until a pipe or redirection set it: worked only on a terminal
 /* vm_error_fd: set in redirection.c, read from builtins */
 // int vm_error_fd;
 
@@ -82,8 +82,8 @@ void vm_waitpid(int pid, Vm_Data* restrict vm)
                 vm->status = WEXITSTATUS(vm->status);
             }
             else if (WIFSIGNALED(vm->status)) {
-                // Child was killed by a signal (e.g., Ctrl+C), this is not an error for the shell - return success
-                vm->status = EXIT_SUCCESS;
+                // killed by a signal (e.g. Ctrl+C): 128 + the signal number, like other shells
+                vm->status = 128 + WTERMSIG(vm->status);
             }
             else if (WIFSTOPPED(vm->status)) {
                 // Child was stopped, continue waiting
@@ -97,13 +97,55 @@ void vm_waitpid(int pid, Vm_Data* restrict vm)
     }
 }
 
+/* vm_status_normalize
+ * Turn vm->status into an exit status (0-255). Builtins and the VM also use negative internal codes for failures.
+ */
+[[nodiscard]]
+static int vm_status_normalize(int status)
+{
+    if (status == EXIT_SYNTAX_ERROR) {
+        return 2;
+    }
+    if (status < 0) {
+        return EXIT_FAILURE;
+    }
+    return status & 0xFF;
+}
+
+/* vm_status_aggregate
+ * Store the exit status of the last command in the shell, and tell the caller whether to keep going.
+ * The exit status is not the return value: a command exiting with 1 or 2 must not look like EXIT_FAILURE
+ * (stop the shell) or EXIT_SUCCESS_END (the exit builtin).
+ */
 [[nodiscard]]
 int vm_status_aggregate(Vm_Data* restrict vm)
 {
-    if (vm->status == EXIT_FAILURE) {
-        return EXIT_FAILURE_CONTINUE;
+    if (vm->sh) {
+        if (!vm->sh->exit_requested) {
+            vm->sh->status = vm_status_normalize(vm->status);
+        }
+        if (vm->sh->exit_requested) {
+            return EXIT_SUCCESS_END;
+        }
     }
-    return vm->status;
+    return EXIT_SUCCESS;
+}
+
+/* vm_exec
+ * Runs in the child process: replace it with the command. Never returns.
+ * Exit status 127 when the command can't be found, 126 when it can't be run, like other shells.
+ */
+[[noreturn]]
+static void vm_exec(Vm_Data* restrict vm)
+{
+    char** buffers = estrtoarr(vm->cmds->strs, vm->cmds->count, vm->s);
+    if (!buffers || !*buffers) {
+        exit(EXIT_FAILURE);
+    }
+    execvp(*buffers, buffers);
+    int exec_errno = errno;
+    tty_perror("ncsh: Could not run command");
+    exit(exec_errno == ENOENT ? 127 : 126);
 }
 
 [[nodiscard]]
@@ -778,9 +820,47 @@ Commands* vm_next(Vm_Data* restrict vm)
     }
 }
 
+/* vm_run_foreground_noninteractive
+ * No job control when noninteractive: the child stays in the shell's process group and the shell doesn't take
+ * over the terminal, so Ctrl-C reaches both the shell and the command, like other shells running a script.
+ */
+[[nodiscard]]
+static int vm_run_foreground_noninteractive(Vm_Data* restrict vm)
+{
+    // unwritten stdio output would be written twice, by the shell and by the child
+    fflush(stdout);
+    fflush(stderr);
+
+    int pid = fork();
+    if (pid < 0) {
+        return vm_fork_failure(vm);
+    }
+
+    if (pid == 0) { // runs in the child process
+        signal_reset();
+        if (vm->op_current == OP_PIPE)
+            pipe_connect(vm->command_position, vm->stmts->pipes_count, &vm->pipes_io);
+        vm_exec(vm);
+    }
+
+    if (vm->op_current == OP_PIPE) {
+        pipe_stop(vm->command_position, vm->stmts->pipes_count, &vm->pipes_io);
+    }
+
+    vm_waitpid(pid, vm);
+    return EXIT_SUCCESS;
+}
+
 [[nodiscard]]
 int vm_run_foreground(Vm_Data* restrict vm, pid_t shell_pgid)
 {
+    if (!vm->sh || !vm->sh->interactive) {
+        return vm_run_foreground_noninteractive(vm);
+    }
+
+    fflush(stdout);
+    fflush(stderr);
+
     // Block SIGINT and SIGQUIT BEFORE fork to avoid race conditions
     // This prevents the shell from being interrupted by signals meant for the foreground job
     sigset_t block_mask, old_mask;
@@ -805,13 +885,7 @@ int vm_run_foreground(Vm_Data* restrict vm, pid_t shell_pgid)
         if (vm->op_current == OP_PIPE)
             pipe_connect(vm->command_position, vm->stmts->pipes_count, &vm->pipes_io);
 
-        char** buffers = estrtoarr(vm->cmds->strs, vm->cmds->count, vm->s);
-        if (!buffers || !*buffers) {
-            exit(-5);
-        }
-        execvp(*buffers, buffers);
-        tty_perror("ncsh: Could not run command");
-        exit(-1);
+        vm_exec(vm);
     }
 
     // Set global vm_child_pid so signal handler can forward signals to child
@@ -861,56 +935,67 @@ int vm_run_foreground(Vm_Data* restrict vm, pid_t shell_pgid)
     return EXIT_SUCCESS;
 }
 
-void vm_check_background(Processes* restrict pcs)
+void vm_check_background(Processes* restrict pcs, bool report)
 {
     int s;
     pid_t pid;
-    size_t j;
     while ((pid = waitpid(-1, &s, WNOHANG)) > 0) {
+        size_t j;
         for (j = 0; j < pcs->job_number; ++j) {
             if (pcs->pids[j] == pid)
                 break;
         }
-        if (WIFEXITED(s)) {
+        if (j == pcs->job_number || !(WIFEXITED(s) || WIFSIGNALED(s))) {
+            continue; // not a background job, or still running (stopped)
+        }
+
+        if (report && WIFEXITED(s)) {
             tty_println("job [%zu] pid [%d]: exited with code %d", j + 1, pid, WEXITSTATUS(s));
-            --pcs->job_number;
         }
-        else if (WIFSIGNALED(s)) {
+        else if (report) {
             tty_println("job [%zu] pid [%d]: killed by signal %d", j + 1, pid, WTERMSIG(s));
-            --pcs->job_number;
         }
+
+        // remove the finished job so pids stays in sync with job_number
+        for (size_t k = j; k + 1 < pcs->job_number; ++k) {
+            pcs->pids[k] = pcs->pids[k + 1];
+        }
+        --pcs->job_number;
     }
 }
 
 [[nodiscard]]
 int vm_run_background(Vm_Data* restrict vm, Processes* restrict pcs)
 {
+    bool interactive = vm->sh && vm->sh->interactive;
+
+    fflush(stdout);
+    fflush(stderr);
+
     int pid = fork();
     if (pid < 0) {
         return vm_fork_failure(vm);
     }
 
     if (pid == 0) { // runs in the child process
-        setpgid(0, 0);
+        if (interactive) {
+            setpgid(0, 0);
+        }
         signal_reset();
-
-        char** buffers = estrtoarr(vm->cmds->strs, vm->cmds->count, vm->s);
-        if (!buffers || !*buffers) {
-            return EXIT_FAILURE_CONTINUE;
-        }
-
-        execvp(*buffers, buffers);
-        if (!buffers || !*buffers) {
-            exit(-5);
-        }
-        tty_perror("ncsh: Could not run command");
-        exit(-1);
+        vm_exec(vm);
     }
 
-    setpgid(pid, pid);
-    size_t job_number = ++pcs->job_number;
-    tty_println("job [%zu] pid [%d]", job_number, pid);
-    pcs->pids[job_number - 1] = pid;
+    if (interactive) {
+        setpgid(pid, pid);
+    }
+    if (pcs->job_number < NCSH_MAX_PROCESSES) { // past the limit the job runs but isn't tracked
+        size_t job_number = ++pcs->job_number;
+        if (interactive) {
+            tty_println("job [%zu] pid [%d]", job_number, pid);
+        }
+        pcs->pids[job_number - 1] = pid;
+    }
+    vm->status = EXIT_SUCCESS;
     return EXIT_SUCCESS;
 }
 
@@ -923,13 +1008,23 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
     vm.next_cmds->pos = 0;
 
     if (redirection_start_if_needed(&vm) != EXIT_SUCCESS) {
+        if (shell) {
+            shell->status = EXIT_FAILURE;
+        }
         return EXIT_FAILURE_CONTINUE;
     }
+
+    // if/while/for: the status is the last command that ran in a body, or 0 when none ran (like other shells),
+    // not the condition that ended the loop or skipped the branch.
+    int body_status = EXIT_SUCCESS;
 
     while (!vm.end && vm.next_cmds) {
         vm.next_cmds = vm_next(&vm);
 
         if (!vm.cmds || !vm.cmds->strs) {
+            if (vm.end) { // the statement finished, like a for loop after its last item: not a failure
+                break;
+            }
             rv = EXIT_FAILURE_CONTINUE;
             goto failure;
         }
@@ -954,11 +1049,16 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
             if (vm.cmds->next && vm.cmds->next->ops[0] == OP_MATH_EXPR_START) {
                 expand_expr_variables(vm.cmds->next, 1, vm.sh->vars, scratch);
                 Str res = vm_math_expr(&vm);
-                vm.cmds->strs[2] = res;
-                vm.cmds->ops[2] = OP_NUM;
-                vm.cmds->count = 3;
-                expand_assignment(vm.cmds, vm.sh);
-                vm.status = EXIT_SUCCESS;
+                if (res.value) {
+                    vm.cmds->strs[2] = res;
+                    vm.cmds->ops[2] = OP_NUM;
+                    vm.cmds->count = 3;
+                    expand_assignment(vm.cmds, vm.sh);
+                    vm.status = EXIT_SUCCESS;
+                }
+                else { // vm_math_expr printed the error. assigning the NULL result crashed the shell.
+                    vm.status = EXIT_FAILURE;
+                }
                 vm.next_cmds = vm_next(&vm);
             }
             else {
@@ -1005,8 +1105,16 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
                 goto failure;
             }
         }
+        if (vm.state == VS_IN_IF_STATEMENTS || vm.state == VS_IN_ELSE_STATEMENTS ||
+            vm.state == VS_IN_ELIF_STATEMENTS || vm.state == VS_IN_LOOP_STATEMENTS) {
+            body_status = vm.status;
+        }
 next:
         ++vm.command_position;
+    }
+
+    if (stmts->type != ST_NORMAL) {
+        vm.status = body_status;
     }
 
     redirection_stop_if_needed(&vm);
@@ -1014,6 +1122,9 @@ next:
 
 failure:
     redirection_stop_if_needed(&vm);
+    if (shell && !shell->exit_requested) {
+        shell->status = EXIT_FAILURE;
+    }
     return rv;
 }
 
@@ -1031,24 +1142,8 @@ int vm_execute(Statements* restrict stmts, Shell* restrict shell, Arena* restric
     }
 
     if (shell->pcs.job_number > 0) {
-        vm_check_background(&shell->pcs);
+        vm_check_background(&shell->pcs, shell->interactive);
     }
 
     return vm_run(stmts, shell, scratch);
-}
-
-/* vm_execute_noninteractive
- * Executes the VM in noninteractive mode.
- * Please note that shell->arena is used for both perm & scratch arenas in noninteractive mode.
- */
-[[nodiscard]]
-int vm_execute_noninteractive(Statements* restrict stmts, Shell* restrict shell)
-{
-    assert(shell);
-    assert(stmts);
-    if (!stmts || !stmts->head) {
-        return EXIT_SUCCESS;
-    }
-
-    return vm_run(stmts, shell, &shell->arena);
 }

@@ -113,6 +113,7 @@ make acceptance_tests_bash # or make atb, ncsh-bash only
 # run unit tests individually
 make test_ac # or make tac
 make test_lex # or make tlx
+make test_script # or make tsc, splitting scripts into commands for noninteractive mode
 make test_parse # or make tp
 make test_expand # or make te
 make test_vm # or make tvm
@@ -122,6 +123,7 @@ make test_fzf # or make tf
 make test_z # or make tz
 make test_arena # or make ta
 make test_ncsh_bash # or make tnb
+make test_noninteractive # or make tni, end to end: ncsh -c, script files, scripts on stdin (builds debug first)
 ```
 
 Test executables exit with a failure when a test fails, so `make check` stops at the first failing suite.
@@ -137,6 +139,7 @@ make fuzz_parse # or make fpa, lexer + parser
 make fuzz_expand # or make fex, variable/home/glob/alias expansion
 make fuzz_vm_math # or make fvm, math expressions and conditions
 make fuzz_conf # or make fcf, rc file (ncshrc) processing
+make fuzz_script # or make fsc, noninteractive mode: scripts split into commands, lexed and parsed (nothing runs)
 make fuzz_history # or make fh, history file loading + autocompletion hints
 make fuzz_z # or make fz, z directory matching
 make fuzz_z_add # or make fza, z add/rm

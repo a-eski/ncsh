@@ -10,11 +10,8 @@
  * Pass in copy of scratch arena so it is valid for scope of interpreter, then resets when scope ends.
  * The scratch arena needs to be valid for scope of interpreter_run, since values are stored in the scratch arena.
  * Do not change scratch arena to Arena*.
+ * The exit status of the command is stored in shell->status.
+ * Returns: EXIT_SUCCESS to keep going, EXIT_SUCCESS_END when the exit builtin ran, EXIT_SYNTAX_ERROR when the input
+ * couldn't be parsed, EXIT_FAILURE on an unrecoverable failure.
  */
 int interpreter_run(Shell* restrict shell, Arena scratch);
-
-/* interpreter_run_noninteractive
- * Lex, parse, perform semantic analysis, and execute.
- * Does not need the scratch arena, since noninteractive shell has a very straghtforward liftime.
- */
-int interpreter_run_noninteractive(char** restrict argv, size_t argc, Shell* restrict shell);
