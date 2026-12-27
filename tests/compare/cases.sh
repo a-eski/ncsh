@@ -144,19 +144,62 @@ same 'X=4; Y=$((X * X)); echo $Y'
 same 'echo $((1 / 0)); echo not printed'
 same 'i=0; while [ $i -lt 3 ]; do echo $i; i=$((i + 1)); done'
 
+# remaining expansions (2c)
+same 'X=abcdef; echo "${X:2}" "${X:2:2}" "${X: -2}" "${X:(-2):1}" "${X:1:-1}" "[${X:10}]" "[${X: -10}]"'
+same 'X=abcdef; N=1; echo ${X:N+1:N}; echo ${X::2}'
+same 'X=abcdef; echo ${X:2:-5}; echo after'
+same 'set -- a b c d; echo "${@:2}" "|" "${@: -1}" "|" ${*:2:2}; printf "[%s]" "${@:2:2}"; echo'
+same 'set -- a b; echo "[${@:5}]" "[${@: -5}]" "${@:1:1}"'
+same 'X=hello.world.txt; echo ${X/o/0} ${X//o/0} ${X/#h/H} ${X/%txt/md} ${X/o} ${X//[lo]/}'
+same 'X=hello.world.txt; echo ${X/x*/Q} ${X/*./&&} ${X/l/\&} ${X/l/"&"} "${X/l/&&}" "${X/l/\&}"'
+same 'Y=; Z=abc; echo "[${Y/*/-}] [${Y//*/-}] ${Z/#/-} ${Z/%/-} ${Z//?/<&>} ${Z/*/x} ${Z//}"'
+same 'X=abcabc; P=b; R=x; echo ${X/$P/$R} ${X//"b"/y} "${X//b/ }"'
+same 'X="hello World"; echo "${X^} ${X^^} ${X,} ${X,,} ${X^^[lo]} ${X^[h]} ${X,,[W]}"'
+same 'set -- ab cd; echo "${@^}"; printf "[%s]" "${@/b/X}" "${@#?}" "${*%d}"; echo'
+same "echo \$'a\\tb\\n' \$'\\x41\\101\\'q' \"\$'x'\" | od -c"
+same "echo \$'a\\0b'c \$'\\cA\\q\\\"\\e' | od -c"
+same "X=\$'a b'; echo \"[\$X]\"; echo \$'it''s'"
+same 'echo a=~ a=~/x b:~ c=x:~:y "d=~"'
+same 'X=~:~/a; echo $X; Y=a:~; echo $Y; Z=~/bin:~root:"~"; echo $Z'
+
+same 'echo "$(for i in 1 2; do echo "i$i"; done)"; echo $(for i in a b; do echo $i; done)'
+same 'X=$(echo a
+echo b); echo "$X"'
+same 'Y="$(for i in 1 2; do
+  echo "i$i"
+done)"; echo $Y'
+same "echo \$'multi
+line'"
+
+# arithmetic command and C style for (2b)
+same 'x=2; ((x++, y = x * 2)); echo $x $y'
+same '((0)); echo $?; ((5)); echo $?; (( )); echo $?; ((1 / 0)); echo $?'
+same 'for ((i = 0; i < 3; i++)); do echo $i; done'
+same 'for ((j = 0; j < 2; j++)) do echo j$j; done'
+same 'for ((i = 10; i > 0; i -= 3)); do echo $i; done'
+same 'for ((i = 5; ; i++)); do exit $i; done'
+same 'n=3; for ((i = n * 2; i > n; i--)); do echo $i; done'
+same 'for ((i = 1 / 0; ; )); do echo x; done; echo after'
+same 'if ((1 < 2)); then echo yes; fi; if ((2 < 1)); then echo no; else echo else; fi'
+same 'while ((n < 3)); do ((n++)); done; echo $n'
+same 'i=6; while ((i)); do ((i -= 2)); echo $i; done'
+same '((x = 3)) && echo and; ((0)) || echo or'
+same 'X="1 + 2"; ((Y = X * 2)); echo $Y'
+
+# loops keep going when a command in the body fails
+same 'n=0; while [ $n -lt 3 ]; do n=$((n + 1)); false; echo $n; done'
+same 'for i in 1 2; do ls /nonexistent; done; echo $?'
+same 'for ((i = 0; i < 2; i++)); do ls /nonexistent; done; echo $?'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
-xfail "echo \$'a\\tb'"                                   # 2c: ANSI-C quoting
-xfail 'X=abcdef; echo ${X:1:3}'                          # 2c: substrings
-xfail 'X=abcabc; echo ${X/b/x} ${X//b/x}'                # 2c: replacement
-xfail 'X=abc; echo ${X^^}'                               # 2c: case conversion
 xfail 'if true; then echo a; echo b; fi'                 # 3: several commands in if bodies
 xfail 'for i in 1 2; do echo $i; echo x; done'           # 3: several commands in for bodies
 xfail 'f() { echo in f; }; f'                            # 3: functions
 xfail 'case a in a) echo yes;; esac'                     # 3: case
 xfail 'X=foo; if [ $X = foo ]; then echo yes; fi'        # 4: test with strings
 xfail 'echo {a,b}'                                       # 4: brace expansion
-xfail 'X=1; ((X++)); echo $X'                            # 2b: (( )) arithmetic command
+same 'X=1; ((X++)); echo $X'
 xfail 'cat <<EOF
 here
 EOF'                                                     # 3: here-documents

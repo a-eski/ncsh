@@ -27,16 +27,31 @@ typedef struct {
     int skip;          // > 0 in a branch that isn't evaluated (false && x++): no assignments, no division errors
     int depth;
     const char* error; // the first error, NULL when there wasn't one
+    size_t error_pos;  // where the error token starts
+    size_t operand;    // where the right operand of the last / or % started: the error token for division by 0
+    size_t last_op;    // where the last operator started: the error token when its operand is missing
 } Arith;
 
 static int64_t arith_comma(Arith* restrict a);
 static int64_t arith_assign(Arith* restrict a);
 
+static void arith_ws(Arith* restrict a);
+
 static void arith_error(Arith* restrict a, const char* restrict msg)
 {
     if (!a->error) {
         a->error = msg;
+        a->error_pos = a->pos;
     }
+}
+
+/* arith_operand
+ * Before the right operand of / and %: remember where it starts.
+ */
+static void arith_operand(Arith* restrict a)
+{
+    arith_ws(a);
+    a->operand = a->pos;
 }
 
 static void arith_ws(Arith* restrict a)
@@ -82,6 +97,7 @@ static bool arith_eat(Arith* restrict a, const char* restrict op, const char* re
     if (!arith_at(a, op, not_followed_by)) {
         return false;
     }
+    a->last_op = a->pos;
     a->pos += strlen(op);
     return true;
 }
@@ -229,6 +245,7 @@ static int64_t arith_primary(Arith* restrict a)
     }
     if (a->pos >= a->len) {
         arith_error(a, "syntax error: operand expected");
+        a->error_pos = a->last_op < a->len ? a->last_op : a->len; // like bash: the operator without an operand
         return 0;
     }
 
@@ -282,6 +299,7 @@ static int64_t arith_unary(Arith* restrict a)
     for (int inc = 1; inc >= -1; inc -= 2) {
         if (arith_at(a, inc > 0 ? "++" : "--", NULL)) {
             size_t save = a->pos;
+            a->last_op = a->pos;
             a->pos += 2;
             arith_ws(a);
             if (a->pos < a->len && arith_is_name_start(a->s[a->pos])) {
@@ -340,8 +358,9 @@ static int64_t arith_pow(Arith* restrict a)
 static int64_t arith_div(Arith* restrict a, int64_t l, int64_t r, bool mod)
 {
     if (r == 0) {
-        if (!a->skip) {
+        if (!a->skip && !a->error) {
             arith_error(a, "division by 0");
+            a->error_pos = a->operand; // like bash: the error token is the divisor
         }
         return 0;
     }
@@ -359,10 +378,14 @@ static int64_t arith_mul(Arith* restrict a)
             l = (int64_t)((uint64_t)l * (uint64_t)arith_pow(a));
         }
         else if (arith_eat(a, "/", "=")) {
-            l = arith_div(a, l, arith_pow(a), false);
+            arith_operand(a);
+            int64_t r = arith_pow(a);
+            l = arith_div(a, l, r, false);
         }
         else if (arith_eat(a, "%", "=")) {
-            l = arith_div(a, l, arith_pow(a), true);
+            arith_operand(a);
+            int64_t r = arith_pow(a);
+            l = arith_div(a, l, r, true);
         }
         else {
             break;
@@ -556,8 +579,12 @@ static int64_t arith_assign(Arith* restrict a)
             if (!arith_at(a, ops[i], i == sizeof(ops) / sizeof(ops[0]) - 1 ? "=" : NULL)) {
                 continue;
             }
+            a->last_op = a->pos;
             a->pos += strlen(ops[i]);
+            arith_operand(a);
+            size_t operand = a->operand;
             int64_t r = arith_assign(a); // right associative
+            a->operand = operand;
             int64_t l = ops[i][0] == '=' ? 0 : arith_var_get(a, name, name_len);
             int64_t v;
             switch (ops[i][0]) {
@@ -610,7 +637,7 @@ bool arith_eval(const char* restrict expr, size_t len, Shell* restrict shell, Ar
         arith_error(&a, "syntax error in expression");
     }
     if (a.error) {
-        size_t token = a.pos < a.len ? a.pos : a.len;
+        size_t token = a.error_pos < a.len ? a.error_pos : a.len;
         tty_fprintln(stderr, "ncsh: %.*s: %s (error token is \"%.*s\")", (int)len, expr, a.error,
                      (int)(len - token), expr + token);
         return false;

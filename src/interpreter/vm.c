@@ -25,6 +25,7 @@
 #include "redirection.h"
 #include "vm.h"
 #include "vm_math.h"
+#include "word.h"
 #include "vm_types.h"
 
 #ifdef NCSH_VM_TEST
@@ -647,19 +648,10 @@ Commands* vm_next_while(Vm_Data* restrict vm)
     }
 
     if (vm->cur_stmt->type == LT_WHILE) {
-        if (vm->status != EXIT_SUCCESS && (vm->state == VS_IN_LOOP_STATEMENTS || vm->state == VS_IN_CONDITIONS) &&
-            cmds->prev_op != OP_AND) {
+        // the loop ends when its condition fails. A command in the body failing doesn't end it, like other shells.
+        if (vm->status != EXIT_SUCCESS && vm->state == VS_IN_CONDITIONS) {
             vm->end = true;
             return NULL;
-        }
-
-        if (vm->status != EXIT_SUCCESS) {
-            vm->end = true;
-            return NULL;
-        }
-
-        if (!cmds->next && vm->cur_stmt->right && vm->cur_stmt->right->type == LT_WHILE_CONDITIONS) {
-            return vm_command_set(cmds, vm, VS_IN_CONDITIONS);
         }
 
         return vm_command_set(cmds, vm, VS_IN_LOOP_STATEMENTS);
@@ -753,18 +745,10 @@ Commands* vm_next_for(Vm_Data* restrict vm)
     }
 
     if (vm->cur_stmt->type == LT_FOR) {
-        if (vm->status != EXIT_SUCCESS && (vm->state == VS_IN_LOOP_STATEMENTS || vm->state == VS_IN_CONDITIONS) && cmds->prev_op != OP_AND) {
+        // the loop ends when its condition fails. A command in the body failing doesn't end it, like other shells.
+        if (vm->status != EXIT_SUCCESS && vm->state == VS_IN_CONDITIONS) {
             vm->end = true;
             return NULL;
-        }
-
-        if (vm->status != EXIT_SUCCESS) {
-            vm->end = true;
-            return NULL;
-        }
-
-        if (!cmds->next && vm->cur_stmt->right && vm->cur_stmt->right->type == LT_FOR_INCREMENT) {
-            return vm_command_set(cmds, vm, VS_IN_CONDITIONS);
         }
 
         return vm_command_set(cmds, vm, VS_IN_LOOP_STATEMENTS);
@@ -1101,8 +1085,19 @@ int vm_run(Statements* restrict stmts, Shell* restrict shell, Arena* restrict sc
             vm.status = shell->cmdsub_ran ? shell->cmdsub_status : EXIT_SUCCESS;
         }
 
-        else if (vm.cmds->op == OP_INCREMENT || vm.cmds->op == OP_DECREMENT) {
-            vm.status = EXIT_SUCCESS;
+        else if (vm.cmds->ops[0] == OP_ARITH) {
+            // (( expr )): 0 when expr isn't 0. For a C style for loop's initializer and increment only errors count.
+            int64_t value;
+            bool c_for_step = vm.state == VS_IN_LOOP_INIT || vm.state == VS_IN_LOOP_INCREMENT;
+            if (!word_arith(vm.cmds->strs[0], shell, &cmd_scratch, &value)) {
+                vm.status = EXIT_FAILURE;
+                if (c_for_step || vm.state == VS_IN_CONDITIONS) {
+                    vm.end = true; // an error in a C style for loop ends it, like bash
+                }
+            }
+            else {
+                vm.status = c_for_step || value ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
         }
 
         else if (builtins_check_and_run(&vm, shell, &cmd_scratch)) {

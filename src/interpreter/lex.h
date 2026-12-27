@@ -34,14 +34,7 @@ enum Token {
     T_AMP,       // &
     T_GT,        // >
     T_LT,        // <
-    // operators only produced inside (( )), like for ((i = 0; i < 3; i++))
-    T_FSLASH,    // /
-    T_STAR,      // *
-    T_BANG,      // !
-    T_EQ,        // =
-    T_PLUS,      // +
-    T_MINUS,     // -
-    T_MOD,       // %
+    T_ARITH,     // (( expr )): the lexeme is expr, the text between the parentheses
     // reserved words, only in command position (echo if prints if)
     T_IF,
     T_FI,
@@ -73,7 +66,7 @@ typedef struct {
  * Splits the line into words and operators, like other shells: only unquoted blanks and | & ; ( ) < > separate words.
  * Words keep their quotes, backslashes, and $ expressions, they're expanded when the command runs (word.h):
  * echo "a  b"$X'c d' is two lexemes, echo and "a  b"$X'c d' (T_WORD).
- * Inside (( )) (C style for loops) arithmetic operators are separate lexemes too.
+ * (( expr )) is one lexeme, T_ARITH, whose text is expr: the arithmetic command and C style for loops.
  * Populates lexemes with the output.
  */
 void lex(Str line, Lexemes* lexemes, Arena* restrict scratch);

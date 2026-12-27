@@ -11,6 +11,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "../arena.h"
 #include "../eskilib/str.h"
@@ -27,7 +28,8 @@ typedef struct {
 
 enum Word_Flags {
     WF_NONE = 0,
-    WF_NO_SPLIT = 1 << 0, // no field splitting or pathname expansion: assignment values, redirection targets
+    WF_NO_SPLIT = 1 << 0,   // no field splitting or pathname expansion: assignment values, redirection targets
+    WF_ASSIGNMENT = 1 << 1, // an assignment's value: a ~ after a : is expanded too
 };
 
 /* word_expand
@@ -43,7 +45,14 @@ bool word_expand(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* 
  * Returns: the string (allocated in scratch), or NULL when expansion failed (the error was printed).
  */
 [[nodiscard]]
-Str* word_expand_str(Str word, Shell* restrict shell, Arena* restrict scratch);
+Str* word_expand_str(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* restrict scratch);
+
+/* word_arith
+ * (( expr )): expand expr like in double quotes ($X, $(cmd)), then evaluate it (arith.h).
+ * Returns: false on an error (printed). Otherwise the value is in out.
+ */
+[[nodiscard]]
+bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_t* restrict out);
 
 /* word_needs_expansion
  * Whether s contains anything word_expand would change: quotes, backslashes, $, `, ~, or * ? [.

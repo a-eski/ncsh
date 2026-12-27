@@ -142,7 +142,7 @@ int redirection_start_if_needed(Vm_Data* restrict vm)
     char* filename = vm->stmts->redirect_filename;
     if (vm->stmts->redirect_type != RT_NONE && filename && vm->sh &&
         word_needs_expansion((Str){.value = filename, .length = strlen(filename) + 1})) {
-        Str* expanded = word_expand_str((Str){.value = filename, .length = strlen(filename) + 1}, vm->sh, vm->s);
+        Str* expanded = word_expand_str((Str){.value = filename, .length = strlen(filename) + 1}, WF_NONE, vm->sh, vm->s);
         if (!expanded) {
             return EXIT_FAILURE_CONTINUE;
         }

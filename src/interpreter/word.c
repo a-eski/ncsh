@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <ctype.h>
 #include <fnmatch.h>
 #include <glob.h>
 #include <pwd.h>
@@ -50,7 +51,8 @@ typedef struct {
     Shell* sh;
     Arena* scratch;
     bool failed;
-    int status; // exit status when failed, 1 unless set
+    bool assign_value; // the word is an assignment's value
+    int status;        // exit status when failed, 1 unless set
 } Wctx;
 
 static void wb_init(Wbuf* restrict b, Arena* restrict scratch, size_t capacity)
@@ -160,6 +162,20 @@ static size_t skip_double_quote(const char* restrict w, size_t len, size_t i)
     return i;
 }
 
+/* skip_ansi_quote
+ * At the ' of $'...': a backslash escapes the next character.
+ */
+[[nodiscard]]
+static size_t skip_ansi_quote(const char* restrict w, size_t len, size_t i)
+{
+    for (++i; i < len && w[i] != '\''; ++i) {
+        if (w[i] == '\\') {
+            ++i;
+        }
+    }
+    return i;
+}
+
 static size_t match_close(const char* restrict w, size_t len, size_t i, char open, char close)
 {
     int depth = 0;
@@ -167,6 +183,9 @@ static size_t match_close(const char* restrict w, size_t len, size_t i, char ope
         char c = w[i];
         if (c == '\\') {
             ++i;
+        }
+        else if (c == '$' && i + 1 < len && w[i + 1] == '\'') {
+            i = skip_ansi_quote(w, len, i + 1);
         }
         else if (c == '\'') {
             i = skip_single_quote(w, len, i);
@@ -292,44 +311,49 @@ static void push_value(Wbuf* restrict out, Str value, bool in_dq)
     wb_push_n(out, value.value, word_str_len(value), in_dq ? M_QUOTED : M_EXP);
 }
 
-/* push_params
+/* push_param_list
  * $@ and $*: "$@" is one field per parameter, "$*" one field joined with the first character of IFS,
  * unquoted both are every parameter, each split again.
  */
-static void push_params(Wctx* restrict ctx, Wbuf* restrict out, char which, bool in_dq, size_t dq_marker)
+static void push_param_list(Wctx* restrict ctx, Wbuf* restrict out, Str* restrict params, size_t count, char which,
+                            bool in_dq, size_t dq_marker)
 {
-    Shell* sh = ctx->sh;
     if (in_dq && which == '@') {
-        if (!sh->params_count && dq_marker < out->len) {
+        if (!count && dq_marker < out->len) {
             out->m[dq_marker] = M_NOP; // "$@" without parameters is no field at all, not an empty one
         }
-        for (size_t i = 0; i < sh->params_count; ++i) {
+        for (size_t i = 0; i < count; ++i) {
             if (i) {
                 wb_push(out, 0, M_BREAK);
                 wb_push(out, 0, M_EMPTY); // the next field is quoted too: it exists even when it's empty
             }
-            push_value(out, sh->params[i], true);
+            push_value(out, params[i], true);
         }
         return;
     }
 
     if (in_dq) {
-        Str ifs = ifs_get(sh);
-        for (size_t i = 0; i < sh->params_count; ++i) {
+        Str ifs = ifs_get(ctx->sh);
+        for (size_t i = 0; i < count; ++i) {
             if (i && word_str_len(ifs)) {
                 wb_push(out, ifs.value[0], M_QUOTED);
             }
-            push_value(out, sh->params[i], true);
+            push_value(out, params[i], true);
         }
         return;
     }
 
-    for (size_t i = 0; i < sh->params_count; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         if (i) {
             wb_push(out, 0, M_SOFT_BREAK);
         }
-        push_value(out, sh->params[i], false);
+        push_value(out, params[i], false);
     }
+}
+
+static void push_params(Wctx* restrict ctx, Wbuf* restrict out, char which, bool in_dq, size_t dq_marker)
+{
+    push_param_list(ctx, out, ctx->sh->params, ctx->sh->params_count, which, in_dq, dq_marker);
 }
 
 /* params_joined
@@ -410,24 +434,35 @@ static void command_substitute(Wctx* restrict ctx, Wbuf* restrict out, const cha
 #endif /* NCSH_FUZZ_NO_EXEC */
 }
 
-/* arith_substitute
- * $(( expr )): expr is expanded first, like in double quotes.
+/* arith_text
+ * Expand expr like in double quotes, then evaluate it. Returns false on an error (ctx->failed is set).
  */
-static void arith_substitute(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict expr, size_t n, bool in_dq)
+[[nodiscard]]
+static bool arith_text(Wctx* restrict ctx, const char* restrict expr, size_t n, int64_t* restrict v)
 {
     Wbuf b;
     wb_init(&b, ctx->scratch, n + 1);
     expand_text(ctx, &b, expr, n, false, false);
     if (ctx->failed) {
-        return;
+        return false;
     }
     Str s = wb_to_str(&b, ctx->scratch);
-    int64_t v;
-    if (!arith_eval(s.value, word_str_len(s), ctx->sh, ctx->scratch, &v)) {
+    if (!arith_eval(s.value, word_str_len(s), ctx->sh, ctx->scratch, v)) {
         ctx->failed = true;
-        return;
+        return false;
     }
-    push_value(out, word_str_num((long long)v, ctx->scratch), in_dq);
+    return true;
+}
+
+/* arith_substitute
+ * $(( expr ))
+ */
+static void arith_substitute(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict expr, size_t n, bool in_dq)
+{
+    int64_t v;
+    if (arith_text(ctx, expr, n, &v)) {
+        push_value(out, word_str_num((long long)v, ctx->scratch), in_dq);
+    }
 }
 
 static void bad_substitution(Wctx* restrict ctx, const char* restrict b, size_t n)
@@ -458,6 +493,266 @@ static Str remove_pattern(Str value, const char* restrict pattern, bool suffix, 
         }
     }
     return value;
+}
+
+enum Subst_Mode : uint8_t {
+    SUB_FIRST,  // ${X/p/r}
+    SUB_ALL,    // ${X//p/r}
+    SUB_PREFIX, // ${X/#p/r}
+    SUB_SUFFIX, // ${X/%p/r}
+};
+
+/* Transform
+ * The ${} forms that change a value: applied to each parameter for $@ and $*.
+ */
+typedef struct {
+    char op; // '#' '%' '/' '^' ','
+    bool doubled;
+    enum Subst_Mode mode;
+    const char* pattern;   // "" when there's none
+    Wbuf* replacement;     // for /: marks tell an unquoted & (the matched text) from a quoted one
+} Transform;
+
+/* matches
+ * Whether value[start, end) matches pattern. buf has room for value.
+ */
+[[nodiscard]]
+static bool matches(const char* restrict pattern, Str value, size_t start, size_t end, char* restrict buf)
+{
+    memcpy(buf, value.value + start, end - start);
+    buf[end - start] = 0;
+    return !fnmatch(pattern, buf, 0);
+}
+
+static void push_replacement(Wbuf* restrict out, Wbuf* restrict repl, Str value, size_t start, size_t end)
+{
+    for (size_t i = 0; i < repl->len; ++i) {
+        if (repl->m[i] > M_EXP) {
+            continue;
+        }
+        if (repl->c[i] == '&' && repl->m[i] == M_LIT) { // patsub_replacement, on by default since bash 5.2
+            wb_push_n(out, value.value + start, end - start, M_QUOTED);
+        }
+        else {
+            wb_push(out, repl->c[i], M_QUOTED);
+        }
+    }
+}
+
+/* substitute
+ * ${X/p/r}: replace the longest match of pattern, the first one or all of them, or one at the start or end.
+ */
+[[nodiscard]]
+static Str substitute(Str value, Transform* restrict t, Arena* restrict scratch)
+{
+    size_t len = word_str_len(value);
+    if (!*t->pattern && (t->mode == SUB_FIRST || t->mode == SUB_ALL)) {
+        return value;
+    }
+
+    char* buf = arena_malloc(scratch, len + 1, char);
+    // a match starts at s when pattern* matches from s: one fnmatch per position before looking for the end
+    size_t plen = strlen(t->pattern);
+    char* starts = arena_malloc(scratch, plen + 2, char);
+    memcpy(starts, t->pattern, plen);
+    starts[plen] = '*';
+    starts[plen + 1] = 0;
+
+    Wbuf out;
+    wb_init(&out, scratch, len + 16);
+    size_t pos = 0;
+    bool replaced = false;
+    while (pos <= len) {
+        bool found = false;
+        size_t s = pos, e = 0;
+        if (t->mode == SUB_SUFFIX) {
+            for (s = pos; s <= len && !found; ++s) {
+                found = matches(t->pattern, value, s, len, buf);
+            }
+            --s;
+            e = len;
+        }
+        else {
+            size_t last_start = t->mode == SUB_PREFIX ? pos : len;
+            for (s = pos; s <= last_start && !found; ++s) {
+                if (fnmatch(starts, value.value + s, 0)) {
+                    continue;
+                }
+                for (e = len + 1; e-- > s;) {
+                    if (matches(t->pattern, value, s, e, buf)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found) {
+                --s;
+            }
+        }
+        if (!found) {
+            break;
+        }
+
+        wb_push_n(&out, value.value + pos, s - pos, M_QUOTED);
+        push_replacement(&out, t->replacement, value, s, e);
+        replaced = true;
+        pos = e;
+        if (t->mode != SUB_ALL) {
+            break;
+        }
+        if (e == s) { // an empty match: keep the next character and look after it
+            if (pos < len) {
+                wb_push(&out, value.value[pos], M_QUOTED);
+            }
+            ++pos;
+        }
+    }
+
+    if (!replaced) {
+        return value;
+    }
+    if (pos < len) {
+        wb_push_n(&out, value.value + pos, len - pos, M_QUOTED);
+    }
+    return wb_to_str(&out, scratch);
+}
+
+/* change_case
+ * ${X^} ${X^^} ${X,} ${X,,}: upper or lower case the first or every character that matches pattern (any by default).
+ */
+[[nodiscard]]
+static Str change_case(Str value, Transform* restrict t, Arena* restrict scratch)
+{
+    size_t len = word_str_len(value);
+    Str r = word_str_dup_n(value.value, len, scratch);
+    char one[2] = {0};
+    for (size_t i = 0; i < len; ++i) {
+        one[0] = r.value[i];
+        if (!*t->pattern || !fnmatch(t->pattern, one, 0)) {
+            unsigned char c = (unsigned char)r.value[i];
+            r.value[i] = (char)(t->op == '^' ? toupper(c) : tolower(c));
+        }
+        if (!t->doubled) {
+            break;
+        }
+    }
+    return r;
+}
+
+[[nodiscard]]
+static Str transform_apply(Str value, Transform* restrict t, Arena* restrict scratch)
+{
+    switch (t->op) {
+    case '/':
+        return substitute(value, t, scratch);
+    case '^':
+    case ',':
+        return change_case(value, t, scratch);
+    default:
+        return remove_pattern(value, t->pattern, t->op == '%', t->doubled, scratch);
+    }
+}
+
+/* find_unquoted
+ * Index of the first c in b[i, n) that isn't quoted, escaped, or inside a nested expansion. n when there's none.
+ */
+[[nodiscard]]
+static size_t find_unquoted(const char* restrict b, size_t n, size_t i, char c)
+{
+    for (; i < n; ++i) {
+        if (b[i] == c) {
+            return i;
+        }
+        switch (b[i]) {
+        case '\\':
+            ++i;
+            break;
+        case '\'':
+            i = skip_single_quote(b, n, i);
+            break;
+        case '"':
+            i = skip_double_quote(b, n, i);
+            break;
+        case '$':
+            if (i + 1 < n && (b[i + 1] == '(' || b[i + 1] == '{')) {
+                i = match_close(b, n, i + 1, b[i + 1], b[i + 1] == '(' ? ')' : '}');
+            }
+            else if (i + 1 < n && b[i + 1] == '\'') {
+                i = skip_ansi_quote(b, n, i + 1);
+            }
+            break;
+        case '(':
+            i = match_close(b, n, i, '(', ')');
+            break;
+        default:
+            break;
+        }
+    }
+    return n;
+}
+
+/* substring
+ * ${X:off} ${X:off:len}, and ${@:off:len} for parameters. off and len are arithmetic expressions.
+ */
+static void substring(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict name, size_t name_len,
+                      bool all_params, const char* restrict b, size_t p, size_t n, bool in_dq, size_t dq_marker)
+{
+    size_t colon = find_unquoted(b, n, p, ':');
+    int64_t off, count = 0;
+    if (!arith_text(ctx, b + p, colon - p, &off)) {
+        return;
+    }
+    bool has_count = colon < n;
+    if (has_count && !arith_text(ctx, b + colon + 1, n - colon - 1, &count)) {
+        return;
+    }
+
+    if (all_params) {
+        // offset 0 is $0, negative offsets count back from the last parameter
+        int64_t total = (int64_t)ctx->sh->params_count + 1;
+        if (off < 0) {
+            off += total;
+        }
+        if (has_count && count < 0) {
+            tty_fprintln(stderr, "ncsh: %lld: substring expression < 0", (long long)count);
+            ctx->failed = true;
+            return;
+        }
+        int64_t end = has_count && count < total ? off + count : total;
+        if (off < 0 || off >= total) {
+            off = end = 0;
+        }
+        end = end > total ? total : end;
+        size_t k = end > off ? (size_t)(end - off) : 0;
+        Str* list = arena_malloc(ctx->scratch, k + 1, Str);
+        for (size_t i = 0; i < k; ++i) {
+            size_t index = (size_t)off + i;
+            list[i] = index ? ctx->sh->params[index - 1] : (ctx->sh->name.value ? ctx->sh->name : Str_Lit("ncsh"));
+        }
+        push_param_list(ctx, out, list, k, name[0], in_dq, dq_marker);
+        return;
+    }
+
+    Str value;
+    (void)param_get(ctx, name, name_len, &value);
+    int64_t len = (int64_t)word_str_len(value);
+    if (off < 0) {
+        off += len;
+    }
+    if (off < 0 || off > len) {
+        push_value(out, Str_Lit(""), in_dq);
+        return;
+    }
+    int64_t end = len;
+    if (has_count) {
+        end = count < 0 ? len + count : (count < len - off ? off + count : len);
+        if (end < off) {
+            tty_fprintln(stderr, "ncsh: %lld: substring expression < 0", (long long)count);
+            ctx->failed = true;
+            return;
+        }
+    }
+    push_value(out, word_str_dup_n(value.value + off, (size_t)(end - off), ctx->scratch), in_dq);
 }
 
 /* expand_brace
@@ -529,24 +824,60 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     bool colon = b[p] == ':';
     if (colon) {
         ++p;
-    }
-    if (p >= n) {
-        bad_substitution(ctx, b, n);
-        return;
-    }
-    char op = b[p++];
-    bool doubled = false;
-    if (op == '#' || op == '%') {
-        if (colon) {
-            bad_substitution(ctx, b, n); // ${X:1:2} substrings aren't supported yet
+        if (p >= n || (b[p] != '-' && b[p] != '=' && b[p] != '?' && b[p] != '+')) {
+            substring(ctx, out, name, name_len, all_params, b, p, n, in_dq, dq_marker);
             return;
         }
-        if (p < n && b[p] == op) {
-            doubled = true;
+    }
+    char op = b[p++];
+
+    if (op == '#' || op == '%' || op == '/' || op == '^' || op == ',') {
+        Transform t = {.op = op, .pattern = ""};
+        if (op != '/' && p < n && b[p] == op) {
+            t.doubled = true;
             ++p;
         }
+        size_t pattern_end = n;
+        Wbuf r;
+        if (op == '/') {
+            t.mode = SUB_FIRST;
+            if (p < n && (b[p] == '/' || b[p] == '#' || b[p] == '%')) {
+                t.mode = b[p] == '/' ? SUB_ALL : (b[p] == '#' ? SUB_PREFIX : SUB_SUFFIX);
+                ++p;
+            }
+            pattern_end = find_unquoted(b, n, p, '/');
+            wb_init(&r, ctx->scratch, 16);
+            if (pattern_end < n) {
+                // expanded like outside of quotes even in "${X/p/r}": quoting & keeps it from being the match
+                expand_text(ctx, &r, b + pattern_end + 1, n - pattern_end - 1, false, true);
+            }
+            t.replacement = &r;
+        }
+        // a pattern even in "${X#p}": only quotes inside it make characters match themselves
+        Wbuf w;
+        wb_init(&w, ctx->scratch, pattern_end - p + 1);
+        expand_text(ctx, &w, b + p, pattern_end - p, false, true);
+        if (ctx->failed) {
+            return;
+        }
+        t.pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
+
+        if (all_params) {
+            size_t count = ctx->sh->params_count;
+            Str* list = arena_malloc(ctx->scratch, count + 1, Str);
+            for (size_t i = 0; i < count; ++i) {
+                list[i] = transform_apply(ctx->sh->params[i], &t, ctx->scratch);
+            }
+            push_param_list(ctx, out, list, count, name[0], in_dq, dq_marker);
+            return;
+        }
+        Str value;
+        (void)param_get(ctx, name, name_len, &value);
+        push_value(out, transform_apply(value, &t, ctx->scratch), in_dq);
+        return;
     }
-    else if (op != '-' && op != '=' && op != '?' && op != '+') {
+
+    if (op != '-' && op != '=' && op != '?' && op != '+') {
         bad_substitution(ctx, b, n);
         return;
     }
@@ -604,7 +935,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         push_value(out, assigned, in_dq);
         return;
     }
-    case '?': {
+    default: { // ?
         if (!use_word) {
             push_value(out, value, in_dq);
             return;
@@ -617,13 +948,140 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         ctx->status = 127; // like bash
         return;
     }
-    default: { // # ## % %%
-        expand_text(ctx, &w, word, word_len, in_dq, true);
-        char* pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
-        push_value(out, remove_pattern(value, pattern, op == '%', doubled, ctx->scratch), in_dq);
-        return;
     }
+}
+
+[[nodiscard]]
+static int word_hex_value(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
     }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static void push_utf8(Wbuf* restrict out, uint32_t cp)
+{
+    if (cp < 0x80) {
+        wb_push(out, (char)cp, M_QUOTED);
+    }
+    else if (cp < 0x800) {
+        wb_push(out, (char)(0xC0 | (cp >> 6)), M_QUOTED);
+        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
+    }
+    else if (cp < 0x10000) {
+        wb_push(out, (char)(0xE0 | (cp >> 12)), M_QUOTED);
+        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
+        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
+    }
+    else if (cp < 0x110000) {
+        wb_push(out, (char)(0xF0 | (cp >> 18)), M_QUOTED);
+        wb_push(out, (char)(0x80 | ((cp >> 12) & 0x3F)), M_QUOTED);
+        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
+        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
+    }
+}
+
+/* expand_ansi_quote
+ * $'...' (bash): w[i] is the '. Backslash escapes like C: \n \t \xHH \nnn \uHHHH \cX ...
+ * A NUL ends the string, like bash. Returns: index after the closing '.
+ */
+[[nodiscard]]
+static size_t expand_ansi_quote(Wbuf* restrict out, const char* restrict w, size_t len, size_t i)
+{
+    size_t close = skip_ansi_quote(w, len, i);
+    size_t end = close < len ? close : len;
+    bool nul = false;
+    wb_push(out, 0, M_EMPTY);
+    for (size_t j = i + 1; j < end; ++j) {
+        if (w[j] != '\\' || j + 1 >= end) {
+            if (!nul) {
+                wb_push(out, w[j], M_QUOTED);
+            }
+            continue;
+        }
+        char c = w[++j];
+        uint32_t v = 0;
+        bool code_point = false;
+        switch (c) {
+        case 'a': v = '\a'; break;
+        case 'b': v = '\b'; break;
+        case 'e':
+        case 'E': v = 0x1b; break;
+        case 'f': v = '\f'; break;
+        case 'n': v = '\n'; break;
+        case 'r': v = '\r'; break;
+        case 't': v = '\t'; break;
+        case 'v': v = '\v'; break;
+        case '\\':
+        case '\'':
+        case '"':
+        case '?': v = (uint32_t)c; break;
+        case 'c':
+            if (j + 1 < end) {
+                char x = w[++j];
+                v = x == '?' ? 0x7f : ((uint32_t)toupper((unsigned char)x) & 0x1f);
+                break;
+            }
+            v = '\\';
+            --j;
+            break;
+        case 'x':
+        case 'u':
+        case 'U': {
+            int max = c == 'x' ? 2 : (c == 'u' ? 4 : 8);
+            int digits = 0;
+            int h;
+            while (digits < max && j + 1 < end && (h = word_hex_value(w[j + 1])) >= 0) {
+                v = v * 16 + (uint32_t)h;
+                ++j;
+                ++digits;
+            }
+            if (!digits) { // not an escape: kept as it is
+                if (!nul) {
+                    wb_push(out, '\\', M_QUOTED);
+                    wb_push(out, c, M_QUOTED);
+                }
+                continue;
+            }
+            code_point = c != 'x';
+            break;
+        }
+        default:
+            if (c >= '0' && c <= '7') {
+                v = (uint32_t)(c - '0');
+                for (int k = 0; k < 2 && j + 1 < end && w[j + 1] >= '0' && w[j + 1] <= '7'; ++k) {
+                    v = v * 8 + (uint32_t)(w[++j] - '0');
+                }
+                v &= 0xFF;
+                break;
+            }
+            if (!nul) {
+                wb_push(out, '\\', M_QUOTED);
+                wb_push(out, c, M_QUOTED);
+            }
+            continue;
+        }
+        if (!v) {
+            nul = true;
+        }
+        if (nul) {
+            continue;
+        }
+        if (code_point) {
+            push_utf8(out, v);
+        }
+        else {
+            wb_push(out, (char)v, M_QUOTED);
+        }
+    }
+    return close + 1;
 }
 
 /* expand_dollar
@@ -640,6 +1098,10 @@ static size_t expand_dollar(Wctx* restrict ctx, Wbuf* restrict out, const char* 
     }
 
     char c = w[j];
+    if (c == '\'' && !in_dq) {
+        return expand_ansi_quote(out, w, len, j);
+    }
+
     if (c == '(') {
         size_t close = match_close(w, len, j, '(', ')');
         // $(( expr )): the inner ( closes right before the outer one
@@ -693,13 +1155,15 @@ static size_t expand_dollar(Wctx* restrict ctx, Wbuf* restrict out, const char* 
 }
 
 /* expand_tilde
- * ~ or ~user at the start of the word, up to the first /. Returns: index after the tilde prefix (0 when it isn't one).
+ * ~ or ~user at w[start], up to the first / (or : in an assignment).
+ * Returns: index after the tilde prefix (0 when it isn't one).
  */
 [[nodiscard]]
-static size_t expand_tilde(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict w, size_t len)
+static size_t expand_tilde(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict w, size_t len, size_t start,
+                           bool in_assignment)
 {
-    size_t end = 1;
-    while (end < len && w[end] != '/') {
+    size_t end = start + 1;
+    while (end < len && w[end] != '/' && !(in_assignment && w[end] == ':')) {
         if (!word_is_name_char(w[end]) && w[end] != '.' && w[end] != '-') {
             return 0; // quoted or expanded characters in the prefix: not a tilde prefix
         }
@@ -707,7 +1171,7 @@ static size_t expand_tilde(Wctx* restrict ctx, Wbuf* restrict out, const char* r
     }
 
     const char* home = NULL;
-    if (end == 1) {
+    if (end == start + 1) {
         home = getenv("HOME");
         if (!home) {
             struct passwd* pw = getpwuid(getuid());
@@ -715,7 +1179,7 @@ static size_t expand_tilde(Wctx* restrict ctx, Wbuf* restrict out, const char* r
         }
     }
     else {
-        Str user = word_str_dup_n(w + 1, end - 1, ctx->scratch);
+        Str user = word_str_dup_n(w + start + 1, end - start - 1, ctx->scratch);
         struct passwd* pw = getpwnam(user.value);
         home = pw ? pw->pw_dir : NULL;
     }
@@ -737,8 +1201,28 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
     bool dq = in_dq;
     size_t dq_marker = SIZE_MAX;
 
+    // in an assignment's value a ~ after each unquoted : is expanded too (PATH=~/bin:~/.local/bin). So is one after the
+    // = in a word like an assignment (echo X=~/a), like bash.
+    bool assignment = false;
+    size_t assign_eq = SIZE_MAX;
+    if (tilde && !in_dq) {
+        if (ctx->assign_value) {
+            ctx->assign_value = false; // only the value itself, not words inside it like ${X:-word}
+            assignment = true;
+        }
+        else if (len && word_is_name_start(w[0])) {
+            size_t k = 1;
+            while (k < len && word_is_name_char(w[k])) {
+                ++k;
+            }
+            if (k < len && w[k] == '=') {
+                assign_eq = k;
+            }
+        }
+    }
+
     if (tilde && !in_dq && len && w[0] == '~') {
-        i = expand_tilde(ctx, out, w, len);
+        i = expand_tilde(ctx, out, w, len, 0, assignment);
         if (!i) {
             wb_push(out, '~', M_LIT);
             i = 1;
@@ -814,6 +1298,15 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
 
         wb_push(out, c, dq ? M_QUOTED : M_LIT);
         ++i;
+        if (i - 1 == assign_eq) {
+            assignment = true;
+        }
+        if (!dq && assignment && (c == ':' || i - 1 == assign_eq) && i < len && w[i] == '~') {
+            size_t end = expand_tilde(ctx, out, w, len, i, true);
+            if (end) {
+                i = end;
+            }
+        }
     }
 }
 
@@ -950,7 +1443,7 @@ bool word_expand(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* 
         return true;
     }
 
-    Wctx ctx = {.sh = shell, .scratch = scratch};
+    Wctx ctx = {.sh = shell, .scratch = scratch, .assign_value = flags & WF_ASSIGNMENT};
     Wbuf b;
     wb_init(&b, scratch, word.length * 2);
     expand_text(&ctx, &b, word.value, word_str_len(word), false, true);
@@ -968,10 +1461,21 @@ bool word_expand(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* 
     return true;
 }
 
-Str* word_expand_str(Str word, Shell* restrict shell, Arena* restrict scratch)
+bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_t* restrict out)
+{
+    assert(shell); assert(scratch); assert(out);
+    Wctx ctx = {.sh = shell, .scratch = scratch};
+    if (!arith_text(&ctx, expr.value ? expr.value : "", word_str_len(expr), out)) {
+        shell->status = ctx.status ? ctx.status : EXIT_FAILURE;
+        return false;
+    }
+    return true;
+}
+
+Str* word_expand_str(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* restrict scratch)
 {
     Fields fields = {0};
-    if (!word_expand(word, WF_NO_SPLIT, shell, scratch, &fields) || !fields.count) {
+    if (!word_expand(word, flags | WF_NO_SPLIT, shell, scratch, &fields) || !fields.count) {
         return NULL;
     }
     Str* s = arena_malloc(scratch, 1, Str);

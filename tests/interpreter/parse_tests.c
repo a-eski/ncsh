@@ -2164,587 +2164,113 @@ void parse_while_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
-void parse_for_test()
+/* c_for_check
+ * A C style for loop parses to: init, condition, body, increment, a jump, and the condition again.
+ * Init, condition and increment are one OP_ARITH command each, the text of that part of (( )).
+ */
+static bool c_for_check(const char* line, const char* init, const char* cond, const char* increment)
 {
     SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 1; i <= 5; i++)); do echo $i; done");
+    bool ok = true;
+#define C_FOR_ASSERT(x)                                                                                                \
+    if (!(x)) {                                                                                                        \
+        printf("'%s': %s failed\n", line, #x);                                                                        \
+        ok = false;                                                                                                    \
+        goto done;                                                                                                     \
+    }
 
     Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
+    lex(Str_Get((char*)line), &lexemes, &scratch_arena);
     auto res = parse(&lexemes, &scratch_arena);
-
     if (res.parser_errno) {
         printf("%s\n", res.output.msg);
     }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
+    C_FOR_ASSERT(!res.parser_errno);
     auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
+    C_FOR_ASSERT(stmts && stmts->type == ST_FOR && stmts->head);
+
     auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_INIT);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "1", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
+    C_FOR_ASSERT(stmt->type == LT_FOR_INIT);
+    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, init));
 
     stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_LE);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "<=", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_LE);
-
-    eassert(!memcmp(cmds->strs[p].value, "5", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
+    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS);
+    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, cond));
 
     stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$i", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    // set the increment/decrement after LT_FOR commands
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_INCREMENT);
-    eassert(cmds->count == 2);
-    eassert(cmds->op == OP_INCREMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "++", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_INCREMENT);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
+    C_FOR_ASSERT(stmt && stmt->type == LT_FOR);
+    C_FOR_ASSERT(stmt->commands->count == 2);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, "echo") && stmt->commands->ops[0] == OP_CONST);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[1].value, "$i") && stmt->commands->ops[1] == OP_WORD);
 
     stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
+    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_INCREMENT);
+    C_FOR_ASSERT(stmt->commands->count == 1 && stmt->commands->ops[0] == OP_ARITH);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, increment));
 
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
+    stmt = stmt->right;
+    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS && stmt->commands->ops[0] == OP_JUMP);
 
+    stmt = stmt->right;
+    C_FOR_ASSERT(stmt && stmt->type == LT_FOR_CONDITIONS && stmt->commands->ops[0] == OP_ARITH);
+    C_FOR_ASSERT(!strcmp(stmt->commands->strs[0].value, cond));
+
+done:
+#undef C_FOR_ASSERT
     SCRATCH_ARENA_TEST_TEARDOWN;
+    return ok;
+}
+
+void parse_for_test()
+{
+    eassert(c_for_check("for ((i = 1; i <= 5; i++)); do echo $i; done", "i = 1", " i <= 5", " i++"));
 }
 
 void parse_for_ending_semic_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 1; i <= 5; i++)); do echo $i; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_INIT);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "1", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_LE);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "<=", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_LE);
-
-    eassert(!memcmp(cmds->strs[p].value, "5", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$i", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    // set the increment/decrement after LT_FOR commands
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_INCREMENT);
-    eassert(cmds->count == 2);
-    eassert(cmds->op == OP_INCREMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "++", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_INCREMENT);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    // for (( )) do, without a ;
+    eassert(c_for_check("for ((i = 1; i <= 5; i++)) do echo $i; done", "i = 1", " i <= 5", " i++"));
 }
 
 void parse_for_lt_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 1; i < 5; i++)); do echo $i; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_INIT);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "1", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_LT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "<", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_LT);
-
-    eassert(!memcmp(cmds->strs[p].value, "5", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$i", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    // set the increment/decrement after LT_FOR commands
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_INCREMENT);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "++", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_INCREMENT);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    eassert(c_for_check("for ((i = 0; i < 5; i += 2)); do echo $i; done", "i = 0", " i < 5", " i += 2"));
 }
 
 void parse_for_decrement_test()
 {
-    SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 5; i > 0; i--)); do echo $i; done");
-
-    Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
-    auto res = parse(&lexemes, &scratch_arena);
-
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
-    eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_INIT);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "5", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_GT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, ">", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_GT);
-
-    eassert(!memcmp(cmds->strs[p].value, "0", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$i", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    // set the increment/decrement after LT_FOR commands
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_INCREMENT);
-    eassert(cmds->count == 2);
-    eassert(cmds->op == OP_DECREMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "--", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_DECREMENT);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    SCRATCH_ARENA_TEST_TEARDOWN;
+    eassert(c_for_check("for ((i = 5; i > 0; i--)); do echo $i; done", "i = 5", " i > 0", " i--"));
 }
 
 void parse_for_decrement_ge_test()
 {
+    // an empty condition is true
+    eassert(c_for_check("for ((i = 5; ; i--)); do echo $i; done", "i = 5", "1", " i--"));
+}
+
+void parse_for_bad_c_style_test()
+{
     SCRATCH_ARENA_TEST_SETUP;
-
-    auto line = Str_Lit("for ((i = 5; i >= 0; i--)); do echo $i; done");
-
     Lexemes lexemes = {0};
-    lex(line, &lexemes, &scratch_arena);
+    lex(Str_Lit("for ((i = 1; i < 2)); do echo $i; done"), &lexemes, &scratch_arena);
     auto res = parse(&lexemes, &scratch_arena);
+    eassert(res.parser_errno);
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
 
-    if (res.parser_errno) {
-        printf("%s\n", res.output.msg);
-    }
+void parse_arith_command_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Lexemes lexemes = {0};
+    lex(Str_Lit("((x += 2))"), &lexemes, &scratch_arena);
+    auto res = parse(&lexemes, &scratch_arena);
     eassert(!res.parser_errno);
-    eassert(res.output.stmts);
-    auto stmts = res.output.stmts;
-    eassert(stmts->type == ST_FOR);
-    eassert(!stmts->is_bg_job);
-    eassert(stmts->pipes_count == 1);
-    eassert(stmts->redirect_type == RT_NONE);
-    eassert(stmts->head);
-    eassert(stmts->head->commands);
-    auto stmt = stmts->head;
-    auto cmds = stmt->commands;
-    size_t p = 0;
-    eassert(stmt->type == LT_FOR_INIT);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "=", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_ASSIGNMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "5", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    eassert(cmds->count == 3);
-    eassert(cmds->op == OP_GE);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, ">=", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_GE);
-
-    eassert(!memcmp(cmds->strs[p].value, "0", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_NUM);
-
-    eassert(!cmds->strs[p].value);
-    eassert(!cmds->next);
-
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR);
-    eassert(cmds->count == 2);
-
-    eassert(!memcmp(cmds->strs[p].value, "echo", 4));
-    eassert(cmds->strs[p].length == 5);
-    eassert(cmds->ops[p++] == OP_CONST);
-
-    eassert(!memcmp(cmds->strs[p].value, "$i", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_WORD);
-
-    // set the increment/decrement after LT_FOR commands
-    stmt = stmt->right;
-    cmds = stmt->commands;
-    p = 0;
-    eassert(stmt->type == LT_FOR_INCREMENT);
-    eassert(cmds->count == 2);
-    eassert(cmds->op == OP_DECREMENT);
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
-    eassert(!memcmp(cmds->strs[p].value, "--", 2));
-    eassert(cmds->strs[p].length == 3);
-    eassert(cmds->ops[p++] == OP_DECREMENT);
-
-    // jump op back to conditions
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(cmds->ops[p] == OP_JUMP);
-
-    stmt = stmt->right;
-    eassert(stmt);
-    eassert(stmt->type == LT_FOR_CONDITIONS);
-    cmds = stmt->commands;
-    eassert(cmds);
-    p = 0;
-
-    eassert(!memcmp(cmds->strs[p].value, "i", 1));
-    eassert(cmds->strs[p].length == 2);
-    eassert(cmds->ops[p++] == OP_VARIABLE);
-
+    auto cmds = res.output.stmts->head->commands;
+    eassert(cmds->count == 1);
+    eassert(cmds->ops[0] == OP_ARITH);
+    eassert(!strcmp(cmds->strs[0].value, "x += 2"));
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
@@ -2980,6 +2506,8 @@ void parser_tests()
     etest_run(parse_for_lt_test);
     etest_run(parse_for_decrement_test);
     etest_run(parse_for_decrement_ge_test);
+    etest_run(parse_for_bad_c_style_test);
+    etest_run(parse_arith_command_test);
     etest_run(parse_for_each_test);
     etest_run(parse_for_each_expansion_test);
 

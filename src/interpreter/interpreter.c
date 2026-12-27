@@ -163,7 +163,9 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         shell->pcs.job_number = 0;
         shell->exit_requested = false;
         Arena child_scratch = *scratch;
-        (void)interpreter_run_source(shell, cmd, child_scratch);
+        // the source's length is its characters, without cmd's null terminator
+        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
+        (void)interpreter_run_source(shell, source, child_scratch);
         fflush(stdout);
         fflush(stderr);
         _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell

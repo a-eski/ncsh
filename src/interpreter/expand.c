@@ -36,23 +36,8 @@ Str* expand_variable(Commands* cmds, size_t i, Vars* restrict vars, Arena* restr
         return NULL;
     }
 
-    // a number assigned as a string, like i=$((i + 1)) in the body: ++ and -- need it as a number
-    if (val->type == V_STR && estrisnum(val->val.s) && i < cmds->count - 1 &&
-        (cmds->op == OP_INCREMENT || cmds->op == OP_DECREMENT)) {
-        *val = Var_n(estrtonum(val->val.s));
-    }
-
     if (val->type == V_STR)
         return estrdup(&val->val.s, scratch);
-
-    if (i < cmds->count - 1) {
-        if (cmds->op == OP_INCREMENT) {
-            ++val->val.n.value.i;
-        }
-        else if (cmds->op == OP_DECREMENT) {
-            --val->val.n.value.i;
-        }
-    }
 
     return numtostr(val->val.n, scratch);
 }
@@ -209,7 +194,7 @@ bool expand(Vm_Data* restrict vm, Arena* restrict scratch)
         Str value = cmds->strs[i + 2];
         enum Ops op = cmds->ops[i + 2];
         if (op == OP_WORD) {
-            Str* expanded = word_expand_str(value, sh, scratch);
+            Str* expanded = word_expand_str(value, WF_ASSIGNMENT, sh, scratch);
             if (!expanded) {
                 return false;
             }
@@ -235,8 +220,8 @@ bool expand(Vm_Data* restrict vm, Arena* restrict scratch)
             break;
         }
         case OP_VARIABLE: {
-            // bare names in (( )): C style for loop conditions and increments. The parsed commands keep the name in
-            // keys (allocated once, in the statement's memory: scratch is reset after every command).
+            // a for loop's variable. The parsed commands keep the name in keys (allocated once, in the statement's
+            // memory: scratch is reset after every command).
             if (!cmds->keys[i].value) {
                 cmds->keys[i] = *estrdup(&cmds->strs[i], vm->s);
             }

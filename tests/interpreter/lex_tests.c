@@ -747,29 +747,59 @@ void lex_while_test()
 
 void lex_for_test()
 {
-    // inside (( )) arithmetic operators are lexemes of their own
-    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i; done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
-               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "1"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_LT, "<"}, {T_EQ, "="},
-               {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_PLUS, "+"}, {T_PLUS, "+"}, {T_C_PARAN, ")"},
-               {T_C_PARAN, ")"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"},
-               {T_DONE, "done"});
+    // (( )) is one lexeme, the expression between the parentheses
+    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i; done", {T_FOR, "for"}, {T_ARITH, "i = 1; i <= 5; i++"},
+               {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"}, {T_DONE, "done"});
 }
 
 void lex_for_ending_semic_test()
 {
     // done without a ; before it is an argument, like other shells
-    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
-               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "1"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_LT, "<"}, {T_EQ, "="},
-               {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_PLUS, "+"}, {T_PLUS, "+"}, {T_C_PARAN, ")"},
-               {T_C_PARAN, ")"}, {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_CONST, "done"});
+    lex_expect("for ((i = 1; i <= 5; i++)); do echo $i done", {T_FOR, "for"}, {T_ARITH, "i = 1; i <= 5; i++"},
+               {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_CONST, "done"});
 }
 
 void lex_for_decrement_test()
 {
-    lex_expect("for ((i = 5; i > 0; i--)); do echo $i; done", {T_FOR, "for"}, {T_O_PARAN, "("}, {T_O_PARAN, "("},
-               {T_CONST, "i"}, {T_EQ, "="}, {T_NUM, "5"}, {T_SEMIC, ";"}, {T_CONST, "i"}, {T_GT, ">"}, {T_NUM, "0"},
-               {T_SEMIC, ";"}, {T_CONST, "i"}, {T_MINUS, "-"}, {T_MINUS, "-"}, {T_C_PARAN, ")"}, {T_C_PARAN, ")"},
-               {T_SEMIC, ";"}, {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"}, {T_DONE, "done"});
+    // do right after )) is still a reserved word
+    lex_expect("for ((i = 5; i > 0; i--)) do echo $i; done", {T_FOR, "for"}, {T_ARITH, "i = 5; i > 0; i--"},
+               {T_DO, "do"}, {T_CONST, "echo"}, {T_WORD, "$i"}, {T_SEMIC, ";"}, {T_DONE, "done"});
+}
+
+void lex_arith_command_test()
+{
+    lex_expect("((x = (1 + 2) * 3)); echo $x", {T_ARITH, "x = (1 + 2) * 3"}, {T_SEMIC, ";"}, {T_CONST, "echo"},
+               {T_WORD, "$x"});
+}
+
+void lex_arith_condition_test()
+{
+    lex_expect("if ((x > 1)); then echo y; fi", {T_IF, "if"}, {T_ARITH, "x > 1"}, {T_SEMIC, ";"}, {T_THEN, "then"},
+               {T_CONST, "echo"}, {T_CONST, "y"}, {T_SEMIC, ";"}, {T_FI, "fi"});
+}
+
+void lex_arith_quoted_paren_test()
+{
+    // a ) in quotes doesn't end it
+    lex_expect("((x = \")\" ))", {T_ARITH, "x = \")\" "});
+}
+
+void lex_ansi_quote_test()
+{
+    // \' doesn't end $'...', it's one word
+    lex_expect("echo $'a\\'b c' d", {T_CONST, "echo"}, {T_WORD, "$'a\\'b c'"}, {T_CONST, "d"});
+}
+
+void lex_ansi_quote_in_double_quotes_test()
+{
+    // in double quotes $' is just a $ and a '
+    lex_expect("echo \"$'\" x", {T_CONST, "echo"}, {T_WORD, "\"$'\""}, {T_CONST, "x"});
+}
+
+void lex_tilde_after_equals_test()
+{
+    // a ~ after = or : makes the word expand
+    lex_expect("echo a=~/x", {T_CONST, "echo"}, {T_WORD, "a=~/x"});
 }
 
 void lex_for_each_test()
@@ -936,6 +966,12 @@ void lexer_tests()
     etest_run(lex_for_test);
     etest_run(lex_for_ending_semic_test);
     etest_run(lex_for_decrement_test);
+    etest_run(lex_arith_command_test);
+    etest_run(lex_arith_condition_test);
+    etest_run(lex_arith_quoted_paren_test);
+    etest_run(lex_ansi_quote_test);
+    etest_run(lex_ansi_quote_in_double_quotes_test);
+    etest_run(lex_tilde_after_equals_test);
     etest_run(lex_for_each_test);
     etest_run(lex_for_each_expansion_test);
 

@@ -197,7 +197,6 @@ typedef struct {
     bool word_started;   // '' and "" start a word even though they add no characters to it
 
     bool cmd_pos;        // the next word is in command position: reserved words and assignments are only found there
-    int arith_depth;     // > 0 inside (( )): arithmetic operators are lexemes of their own
     bool full;           // more lexemes than capacity
 } Lexer;
 
@@ -305,7 +304,25 @@ static void scan_single_quote(Lexer* restrict lx)
     }
 }
 
-static void scan_dollar(Lexer* restrict lx);
+static void scan_dollar(Lexer* restrict lx, bool in_dq);
+
+/* scan_ansi_quote
+ * At the ' of $'...' : like a single quote, but a backslash escapes the next character (\' doesn't end it).
+ */
+static void scan_ansi_quote(Lexer* restrict lx)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos++];
+        word_add(lx, c);
+        if (c == '\\' && lx->pos < lx->line.length) {
+            word_add(lx, lx->line.value[lx->pos++]);
+        }
+        else if (c == SINGLE_QUOTE) {
+            return;
+        }
+    }
+}
 
 /* scan_backtick
  * At a ` : add everything up to and including the closing ` to the word, backslashes escape the next character.
@@ -342,7 +359,7 @@ static void scan_double_quote(Lexer* restrict lx)
             }
         }
         else if (c == DOLLAR) {
-            scan_dollar(lx);
+            scan_dollar(lx, true);
         }
         else if (c == BACKTICK_QUOTE) {
             scan_backtick(lx);
@@ -365,6 +382,12 @@ static void scan_nested(Lexer* restrict lx, char open, char close)
     int depth = 1;
     while (lx->pos < lx->line.length) {
         char c = lx->line.value[lx->pos];
+        if (c == DOLLAR && lx->pos + 1 < lx->line.length && lx->line.value[lx->pos + 1] == SINGLE_QUOTE) {
+            word_add(lx, c);
+            ++lx->pos;
+            scan_ansi_quote(lx);
+            continue;
+        }
         switch (c) {
         case SINGLE_QUOTE:
             scan_single_quote(lx);
@@ -399,8 +422,9 @@ static void scan_nested(Lexer* restrict lx, char open, char close)
 
 /* scan_dollar
  * At a $ : $( ... ), $(( ... )) and ${ ... } are added to the word whole, they can contain blanks and operators.
+ * So is $'...', except inside double quotes.
  */
-static void scan_dollar(Lexer* restrict lx)
+static void scan_dollar(Lexer* restrict lx, bool in_dq)
 {
     word_add(lx, lx->line.value[lx->pos++]);
     lx->word_expands = true;
@@ -418,6 +442,9 @@ static void scan_dollar(Lexer* restrict lx)
         word_add(lx, c);
         ++lx->pos;
         scan_nested(lx, '{', '}');
+    }
+    else if (c == SINGLE_QUOTE && !in_dq) {
+        scan_ansi_quote(lx);
     }
 }
 
@@ -440,7 +467,7 @@ static void word_end(Lexer* restrict lx)
     else if ((len == 1 || len == 2) && w[0] == C_BRACKET && w[len - 1] == C_BRACKET) {
         tok = T_C_BRACK;
     }
-    else if (lx->cmd_pos && lx->arith_depth == 0 && lex_is_assignment(w, len)) {
+    else if (lx->cmd_pos && lex_is_assignment(w, len)) {
         tok = T_ASSIGNMENT;
     }
     else if (lx->word_expands) {
@@ -495,31 +522,47 @@ static void operator_add(Lexer* restrict lx, char c, enum Token tok)
     lx->cmd_pos = tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_O_PARAN;
 }
 
-/* lex_arith
- * One character inside (( )). Returns false when it isn't special there and belongs to a word.
+/* scan_arith
+ * At (( : the text up to the matching )) is one lexeme, the expression.
+ * Returns: false when there's no matching )), then it isn't arithmetic.
  */
 [[nodiscard]]
-static bool lex_arith(Lexer* restrict lx, char c)
+static bool scan_arith(Lexer* restrict lx)
 {
-    enum Token tok;
-    switch (c) {
-    case O_PARAN: ++lx->arith_depth; tok = T_O_PARAN; break;
-    case C_PARAN: --lx->arith_depth; tok = T_C_PARAN; break;
-    case SEMICOLON: tok = T_SEMIC; break;
-    case PLUS: tok = T_PLUS; break;
-    case MINUS: tok = T_MINUS; break;
-    case STAR: tok = T_STAR; break;
-    case FSLASH: tok = T_FSLASH; break;
-    case MOD: tok = T_MOD; break;
-    case EQ: tok = T_EQ; break;
-    case LT: tok = T_LT; break;
-    case GT: tok = T_GT; break;
-    case BANG: tok = T_BANG; break;
-    default: return false;
+    const char* line = lx->line.value;
+    size_t len = lx->line.length;
+    size_t start = lx->pos + 2;
+    int depth = 0;
+    for (size_t i = start; i < len; ++i) {
+        char c = line[i];
+        if (c == '\\') {
+            ++i;
+        }
+        else if (c == SINGLE_QUOTE || c == DOUBLE_QUOTE || c == BACKTICK_QUOTE) {
+            char quote = c;
+            for (++i; i < len && line[i] != quote; ++i) {
+                if (line[i] == '\\' && quote != SINGLE_QUOTE) {
+                    ++i;
+                }
+            }
+        }
+        else if (c == O_PARAN) {
+            ++depth;
+        }
+        else if (c == C_PARAN) {
+            if (depth == 0) {
+                if (i + 1 >= len || line[i + 1] != C_PARAN) {
+                    return false;
+                }
+                lexer_push(lx, line + start, i - start, T_ARITH);
+                lx->pos = i + 2;
+                lx->cmd_pos = true; // for (( ... )) do
+                return true;
+            }
+            --depth;
+        }
     }
-    word_end(lx);
-    lexer_push(lx, &c, 1, tok);
-    return true;
+    return false;
 }
 
 /* lex
@@ -567,11 +610,6 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             break;
         }
 
-        if (lx.arith_depth > 0 && c != '$' && lex_arith(&lx, c)) {
-            ++lx.pos;
-            continue;
-        }
-
         if (lex_is_blank(c)) {
             word_end(&lx);
             ++lx.pos;
@@ -587,12 +625,9 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
         }
 
         if (lex_is_operator(c)) {
-            // (( starts arithmetic: for ((i = 0; i < 3; i++))
-            if (c == O_PARAN && !lx.word_started && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN) {
-                operator_add(&lx, c, T_O_PARAN);
-                operator_add(&lx, c, T_O_PARAN);
-                lx.arith_depth = 2;
-                lx.pos += 2;
+            // (( expr )): the arithmetic command, and for ((i = 0; i < 3; i++))
+            if (c == O_PARAN && !lx.word_started && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN &&
+                scan_arith(&lx)) {
                 continue;
             }
 
@@ -625,7 +660,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             scan_backtick(&lx);
             break;
         case DOLLAR:
-            scan_dollar(&lx);
+            scan_dollar(&lx, false);
             break;
         case '\\':
             lx.word_expands = true;
@@ -643,7 +678,8 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             ++lx.pos;
             break;
         case TILDE:
-            if (!lx.word_started) {
+            // ~ at the start, or after = and : in a word like an assignment (a=~/x:~/y)
+            if (!lx.word_started || (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
                 lx.word_expands = true;
             }
             word_add(&lx, c);

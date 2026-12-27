@@ -10,9 +10,42 @@
  * What carries over from one line to the next while scanning a command.
  */
 typedef struct {
-    char quote;  // the open quote character, 0 outside of quotes
+    char quote;  // the open quote character, 0 outside of quotes. $ for $'...'
     int depth;   // open constructs: if/fi, for/while/until ... done, case/esac, { }
+    int subst;   // open parentheses of the innermost $( ... ): newlines inside it are kept, the command inside runs them
+    int frames;  // open $( ... ), they can be nested and inside double quotes
+    struct {
+        char quote;
+        int subst;
+    } outer[16]; // what to go back to when one closes
 } Script_State;
+
+/* subst_open, subst_close
+ * At $( and at the ) that closes it.
+ */
+static void subst_open(Script_State* restrict state)
+{
+    if (state->frames < (int)(sizeof(state->outer) / sizeof(state->outer[0]))) {
+        state->outer[state->frames].quote = state->quote;
+        state->outer[state->frames].subst = state->subst;
+    }
+    ++state->frames;
+    state->quote = 0;
+    state->subst = 1;
+}
+
+static void subst_close(Script_State* restrict state)
+{
+    --state->frames;
+    if (state->frames < (int)(sizeof(state->outer) / sizeof(state->outer[0]))) {
+        state->quote = state->outer[state->frames].quote;
+        state->subst = state->outer[state->frames].subst;
+    }
+    else {
+        state->quote = 0;
+        state->subst = 1;
+    }
+}
 
 /* Line_Scan
  * The result of scanning one line of a command.
@@ -91,13 +124,56 @@ static Line_Scan script_line_scan(const char* restrict line, size_t len, Script_
     for (size_t i = 0; i < len; ++i) {
         char c = line[i];
 
+        bool opens_subst = c == '$' && i + 1 < len && line[i + 1] == '(';
         if (state->quote) {
-            if (c == '\\' && state->quote == '"' && i + 1 < len) {
+            if (c == '\\' && (state->quote == '"' || state->quote == '$') && i + 1 < len) {
                 ++i;
             }
-            else if (c == state->quote) {
+            else if (state->quote == '"' && opens_subst) {
+                subst_open(state);
+                ++i;
+            }
+            else if (c == (state->quote == '$' ? '\'' : state->quote)) {
                 state->quote = 0;
             }
+            continue;
+        }
+
+        bool ansi = c == '$' && i + 1 < len && line[i + 1] == '\'';
+        if (state->frames) {
+            if (c == '\\') {
+                ++i;
+            }
+            else if (opens_subst) {
+                subst_open(state);
+                ++i;
+            }
+            else if (c == '\'' || c == '"' || ansi) {
+                state->quote = ansi ? '$' : c;
+                i += ansi;
+            }
+            else if (c == '(') {
+                ++state->subst;
+            }
+            else if (c == ')' && !--state->subst) {
+                subst_close(state);
+            }
+            continue;
+        }
+
+        if (ansi || opens_subst) {
+            if (!in_word) {
+                in_word = true;
+                word_start = i;
+            }
+            cmd_position = false;
+            if (ansi) {
+                state->quote = '$';
+            }
+            else {
+                subst_open(state);
+            }
+            ++i;
             continue;
         }
 
@@ -150,19 +226,19 @@ static Line_Scan script_line_scan(const char* restrict line, size_t len, Script_
         }
     }
 
-    if (in_word && cmd_position && !state->quote && end == len) {
+    if (in_word && cmd_position && !state->quote && !state->frames && end == len) {
         script_keyword(line + word_start, len - word_start, state);
     }
 
     // trailing whitespace isn't needed, except inside quotes and before a backslash continuation (it separates words)
-    if (!state->quote && !scan.backslash) {
+    if (!state->quote && !state->frames && !scan.backslash) {
         while (end > 0 && script_is_space(line[end - 1])) {
             --end;
         }
     }
     scan.length = end;
 
-    if (state->quote || scan.backslash) {
+    if (state->quote || state->frames || scan.backslash) {
         scan.continues = scan.backslash;
         return scan;
     }
@@ -254,7 +330,7 @@ bool script_next(Script* restrict script, Str* restrict cmd, Arena* restrict scr
         Line_Scan scan = script_line_scan(script->source.value + end, len, &state);
         end = next;
         ++lines;
-        if (!state.quote && state.depth <= 0 && !scan.continues) {
+        if (!state.quote && !state.frames && state.depth <= 0 && !scan.continues) {
             complete = true;
             break;
         }
@@ -270,10 +346,10 @@ bool script_next(Script* restrict script, Str* restrict cmd, Arena* restrict scr
     for (size_t pos = start; pos < end; pos = next) {
         size_t len = script_line_get(script, pos, &next);
         const char* line = script->source.value + pos;
-        bool in_quote = state.quote != 0;
+        bool in_quote = state.quote != 0 || state.frames > 0;
         Line_Scan scan = script_line_scan(line, len, &state);
 
-        if (in_quote) { // a newline inside quotes is part of the string
+        if (in_quote) { // a newline inside quotes or $( ) is part of the string or the command
             out[out_len++] = '\n';
         }
         else if (!scan.length && !scan.backslash) {

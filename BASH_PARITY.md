@@ -101,24 +101,35 @@ The parsed commands aren't modified, so loops expand their words again on every 
 - [x] `unset` removes ncsh variables and environment variables
 - [x] expansion errors (`${X:?}`, `$((1 / 0))`, bad substitutions) stop scripts like bash
 
-### 2b: command substitution and arithmetic
+### 2b: command substitution and arithmetic (done)
 
 - [x] `$(...)` and backticks: run in a forked child, capture stdout, remove trailing newlines
   * `X=$(cmd)` has `cmd`'s exit status
 - [x] `$((...))` arithmetic expansion (`arith.c`): bash precedence, assignment operators, `++`/`--`, `?:`,
   hex, octal, `base#n`, 64 bit
   * **Breaking:** replaces ncsh's `$(1 + 1)` math, which conflicts with command substitution
-- [ ] `((...))` arithmetic command, and C-style `for` using the same evaluator (C-style `for` still uses the old
-  math in `vm_math.c`)
-- [ ] `script.c` keeps `$( ... )` that spans lines as one command
-- [ ] `$-` (needs `set` options, step 3)
+- [x] `((...))` arithmetic command, also as an `if`/`while` condition. The lexer reads `(( ... ))` as one token
+  (`T_ARITH`), evaluated with `arith.c`
+- [x] C-style `for ((init; cond; step))` uses the same evaluator (any expression, empty parts, `for (( )) do`). The
+  old per-operator math in the parser and `vm_math.c` is gone
+- [x] `script.c` keeps `$( ... )` that spans lines as one command, also inside double quotes
+- [x] `$(for ...; done)`: the subshell got the command's null terminator as part of its source
+- [x] arithmetic errors point at the same token as bash (`division by 0 (error token is "0")`)
+- [x] a failing command in a `while` or C-style `for` body no longer ends the loop
+- `$-` moved to step 3, it needs `set` options
 
-### 2c: remaining expansions
+### 2c: remaining expansions (done)
 
-- [ ] tilde after `=` and `:` in assignments (`PATH=~/bin:$PATH`)
-- [ ] `${NAME/p/r}`, `${NAME//p/r}`, `${NAME:off:len}`, `${NAME^^}`, `${NAME,,}` (bash)
-- [ ] `$'...'` ANSI-C quoting (bash)
-- [ ] `"${@:2}"` and other slicing (bash)
+- [x] tilde after `=` and `:` in assignments (`PATH=~/bin:~/.local/bin`), and after the `=` of a word like an
+  assignment (`echo a=~/x`), like bash
+- [x] `${NAME/p/r}`, `${NAME//p/r}`, `${NAME/#p/r}`, `${NAME/%p/r}`; an unquoted `&` in the replacement is the
+  match (`patsub_replacement`, on by default since bash 5.2)
+- [x] `${NAME:off}`, `${NAME:off:len}`, negative offsets and lengths, arithmetic in both
+- [x] `${NAME^}`, `${NAME^^}`, `${NAME,}`, `${NAME,,}`, with an optional pattern
+- [x] `$'...'` ANSI-C quoting: `\n \t \e \xHH \nnn \uHHHH \cX`, a NUL ends the string
+  * `\u` is always UTF-8. bash in the C locale prints it as `\u00E9`
+- [x] `"${@:2}"`, `${@: -1}` and other parameter slicing
+- [x] `${@/p/r}`, `${@#p}`, `${@^}` and the other forms apply to each parameter
 
 ## Step 3: language
 
@@ -131,6 +142,7 @@ The parsed commands aren't modified, so loops expand their words again on every 
 - [ ] redirections per command, not per statement: `n>file`, `n>&m`, `n<&-`, `<>`, more than one per command
 - [ ] `set` (`-e`, `-u`, `-x`, `-o pipefail`), `unset`, `export`, `readonly`, `shift`
 - [ ] `.`/`source`, `eval`, `exec`, `command`, `type`, `wait`, `read` (`-r`, `-p`, `IFS=`)
+- [ ] `$-` with the `set` options
 - [ ] `$PIPESTATUS`, `$LINENO`, `$RANDOM`, `$SECONDS` (bash)
 - [ ] scripts on stdin are read and run command by command, not read completely first (needed for `read` in scripts)
 
