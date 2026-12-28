@@ -149,6 +149,7 @@ typedef struct Shell {
     long start_time;     // when the shell started, for $SECONDS
     Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. "" ignores the signal
     bool in_trap;        // a trap is running: no other trap runs inside it
+    uint64_t trap_locked; // signals ignored when a script started: they stay ignored (bit N for signal N), like bash
     int pipestatus[64];  // $PIPESTATUS: the statuses of the last pipeline's commands
     size_t pipestatus_count;
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments

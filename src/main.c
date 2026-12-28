@@ -636,6 +636,15 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     }
 
     shell.interactive = false;
+    // signals the shell was started with ignored stay ignored, and trap shows them, like bash (CI runners start
+    // processes with SIGPIPE ignored)
+    for (int sig = 1; sig < 64; ++sig) {
+        struct sigaction current;
+        if (sig != SIGKILL && sig != SIGSTOP && !sigaction(sig, NULL, &current) && current.sa_handler == SIG_IGN) {
+            shell.traps[sig] = Str_Lit("");
+            shell.trap_locked |= (uint64_t)1 << sig;
+        }
+    }
     env_new(&shell, envp, &shell.arena);
     vars_new(&shell);
     shell.pid = getpid();

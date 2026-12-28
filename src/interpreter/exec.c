@@ -1581,6 +1581,9 @@ static void trap_print(Shell* restrict sh, int index)
 static void trap_set(Exec* restrict ex, int index, const char* restrict cmd)
 {
     Shell* sh = ex->sh;
+    if (index > 0 && index < 64 && (sh->trap_locked & ((uint64_t)1 << index))) {
+        return; // ignored when the script started: like bash, it can't be trapped or reset
+    }
     if (!cmd) {
         sh->traps[index] = (Str){0};
     }
