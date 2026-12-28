@@ -1198,7 +1198,7 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
     if (argc > 1) {
         if (!estrisnum(argv[1]) || argv[1].value[0] == '-') {
             tty_fprintln(stderr, "ncsh: shift: %s: numeric argument required", argv[1].value);
-            return EXIT_FAILURE; // like bash
+            return 2;
         }
         n = (size_t)strtoul(argv[1].value, NULL, 10);
     }

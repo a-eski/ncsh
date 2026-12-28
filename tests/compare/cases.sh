@@ -444,7 +444,8 @@ same 'set -o | grep -E "^(errexit|nounset|pipefail|xtrace) "; set +o | grep -E "
 same 'set -q 2>/dev/null; echo $?; set -o nosuch 2>/dev/null; echo $?; set -e -u; echo $-; set +eu; echo "[$-]"'
 same 'unset -f nosuchf; echo $?; x=1; unset -v x; echo "[$x]"; unset -q 2>/dev/null; echo $?; readonly r=1; unset r 2>/dev/null; echo $?'
 same 'cd; pwd | grep -c home; unset HOME; cd 2>/dev/null; echo $?; cd - 2>/dev/null; echo $?; cd /nonexistent 2>/dev/null; echo $?'
-same 'set -- a b; shift 5; echo $?; shift x 2>/dev/null; echo $?; shift 2; echo $#'
+# (not the status of shift x: 1 or 2 depending on the bash version)
+same 'set -- a b; shift 5; echo $?; shift x 2>/dev/null; shift 2; echo $#'
 same 'alias x="echo aliased"; alias x; alias | grep -c x=; x 2>/dev/null; echo $?; unalias x; unalias nosuch 2>/dev/null; echo $?; alias nosuch 2>/dev/null; echo $?'
 
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
