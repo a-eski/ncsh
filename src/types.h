@@ -2,18 +2,45 @@
 
 #pragma once
 
+#include <termios.h>
+
 #include "arena.h"
 #include "z/z.h"
 #include "io/ac.h"
 
 #define NCSH_MAX_PROCESSES 100
 
+/* Job
+ * A background job, or a stopped one (job control).
+ */
+#define JOB_MAX_PROCS 32
+typedef enum : uint8_t {
+    JOB_RUNNING,
+    JOB_STOPPED,
+    JOB_DONE,
+} Job_State;
+
+typedef struct {
+    int number;     // %1, %2 ...; 0 when the slot is free
+    __pid_t pgid;   // the process group signals go to (the first process with job control)
+    __pid_t pids[JOB_MAX_PROCS];
+    int status[JOB_MAX_PROCS]; // the wait status of each process
+    bool done[JOB_MAX_PROCS];
+    bool stopped[JOB_MAX_PROCS];
+    size_t count;
+    Job_State state;
+    bool has_tmodes; // the terminal modes the job had when it stopped, restored by fg
+    struct termios tmodes;
+    char text[256];  // the command, for jobs and the notices
+} Job;
+
 /* struct Processes
- * Maintains details about background jobs that have been started by the user.
+ * The shell's jobs. current and previous are the job numbers %+ and %- refer to.
  */
 typedef struct {
-    size_t job_number;
-    __pid_t pids[NCSH_MAX_PROCESSES];
+    Job jobs[NCSH_MAX_PROCESSES];
+    int current;
+    int previous;
 } Processes;
 
 /* Env
@@ -120,6 +147,8 @@ typedef struct Shell {
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
     long start_time;     // when the shell started, for $SECONDS
+    Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. "" ignores the signal
+    bool in_trap;        // a trap is running: no other trap runs inside it
     int pipestatus[64];  // $PIPESTATUS: the statuses of the last pipeline's commands
     size_t pipestatus_count;
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments

@@ -16,6 +16,7 @@
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
+#include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
 #include "interpreter/script.h"
 #include "io/ac.h"
@@ -208,6 +209,121 @@ void ac_add_when_history_expanded(const char *in, int n) {
  * Called on startup to allocate memory related to the shells lifetime.
  * Returns: exit result, EXIT_SUCCESS or EXIT_FAILURE
  */
+/* rc_translate_line
+ * Lines in the older ncshrc format become shell commands: PATH+=DIR adds DIR to PATH, ALIAS NAME=VALUE defines an
+ * alias. Returns: the line to run (allocated in scratch), or the line itself.
+ */
+[[nodiscard]]
+static Str rc_translate_line(const char* restrict line, size_t len, Arena* restrict scratch)
+{
+    const char* prefix = NULL;
+    const char* rest = NULL;
+    size_t rest_len = 0;
+    if (len > 6 && !memcmp(line, "PATH+=", 6)) {
+        prefix = "PATH=\"$PATH\":";
+        rest = line + 6;
+        rest_len = len - 6;
+    }
+    else if (len > 6 && !memcmp(line, "ALIAS ", 6)) {
+        prefix = "alias ";
+        rest = line + 6;
+        rest_len = len - 6;
+    }
+    if (!prefix) {
+        return (Str){.value = (char*)line, .length = len + 1};
+    }
+    // the rest in single quotes, a ' in it as '\''
+    size_t plen = strlen(prefix);
+    char* out = arena_malloc(scratch, plen + rest_len * 4 + 3, char);
+    size_t n = 0;
+    memcpy(out, prefix, plen);
+    n += plen;
+    out[n++] = '\'';
+    for (size_t i = 0; i < rest_len; ++i) {
+        if (rest[i] == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        }
+        else {
+            out[n++] = rest[i];
+        }
+    }
+    out[n++] = '\'';
+    out[n] = 0;
+    return (Str){.value = out, .length = n + 1};
+}
+
+/* rc_run
+ * Run the rc file (ncshrc) as a script in the interactive shell: alias, export, set, functions ...
+ * Lines in the older format (PATH+=, ALIAS) still work.
+ */
+static void rc_run(Shell* restrict shell)
+{
+    if (!shell->config.file.value) {
+        return;
+    }
+    FILE* file = fopen(shell->config.file.value, "r");
+    if (!file) {
+        return;
+    }
+    Arena scratch = shell->scratch;
+    size_t capacity = 4096, len = 0;
+    char* text = arena_malloc(&scratch, capacity, char);
+    char line[NCSH_MAX_INPUT];
+    while (fgets(line, sizeof(line), file)) {
+        size_t line_len = strlen(line);
+        bool newline = line_len && line[line_len - 1] == '\n';
+        if (newline) {
+            line[--line_len] = 0;
+        }
+        if (line_len && line[line_len - 1] == '\r') {
+            line[--line_len] = 0;
+        }
+        Str translated = rc_translate_line(line, line_len, &scratch);
+        size_t need = len + translated.length + 1;
+        if (need > capacity) {
+            while (capacity < need) {
+                capacity *= 2;
+            }
+            char* grown = arena_malloc(&scratch, capacity, char);
+            memcpy(grown, text, len);
+            text = grown;
+        }
+        memcpy(text + len, translated.value, translated.length - 1);
+        len += translated.length - 1;
+        text[len++] = '\n';
+    }
+    fclose(file);
+
+    Script script = script_init((Str){.value = text, .length = len});
+    while (true) {
+        Arena cmd_scratch = scratch;
+        Str cmd;
+        if (!script_next(&script, &cmd, &cmd_scratch)) {
+            break;
+        }
+        if (script.unterminated) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", shell->config.file.value,
+                         script.cmd_line);
+            break;
+        }
+        shell->input.buffer = cmd.value;
+        shell->input.pos = cmd.length;
+        shell->line_base = script.cmd_line;
+        int rv = interpreter_run(shell, cmd_scratch);
+        if (rv == EXIT_SYNTAX_ERROR) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", shell->config.file.value, script.cmd_line);
+        }
+        if (rv == EXIT_SUCCESS_END || shell->exit_requested) { // exit in the rc file: keep the shell running
+            shell->exit_requested = false;
+            break;
+        }
+    }
+    shell->input.buffer = NULL;
+    shell->input.pos = 0;
+    shell->line_base = 0;
+}
+
 [[nodiscard]]
 static char* init(Shell* restrict shell, char** restrict envp)
 {
@@ -260,6 +376,8 @@ static char* init(Shell* restrict shell, char** restrict envp)
     bestlineHistoryLoad(shell->config.history_file.value);
     bestlineSetOnHistoryCleanCallback(history_clean);
     bestlineSetOnHistoryRemoveCallback(history_remove);
+
+    rc_run(shell);
     shell->arena = *arena_;
 
     return memory;
@@ -409,6 +527,7 @@ static int noninteractive_run(Script* restrict script, const char* restrict name
         }
     }
 
+    exec_exit_trap(shell, shell->scratch);
     return shell->status;
 }
 
@@ -639,6 +758,10 @@ int main(int argc, char** argv, char** envp)
     }
 
 exit:
+    exec_exit_trap(&shell, shell.scratch);
+    if (shell.exit_requested) {
+        rv = shell.status;
+    }
     tty_puts("exit");
     cleanup(memory, &shell);
     tty_deinit_caps();

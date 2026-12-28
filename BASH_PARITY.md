@@ -195,10 +195,21 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 
 ## Step 5: job control and interactive
 
-- [ ] `jobs`, `fg`, `bg`, `%N`, `wait`, terminal handover checked against `jobs.c`
-- [ ] `trap`, signal handling in scripts
-- [ ] aliases with spaces and arguments
-- [ ] `.ncshrc` uses builtins (`alias`, `export`, `set`) instead of its own format
+- [x] a job table (`jobs.c`): Ctrl-Z stops the foreground job (`[1]+  Stopped  cmd`), `jobs` (`-l -p`), `fg`, `bg`,
+  `disown`, `kill` with signal names, `-s`, `-l` and `%N`/`%%`/`%-`/`%string` job specs, `wait %N`
+  * background jobs print `[1] PID`, finished ones `[1]+  Done  cmd` at the next prompt, like bash
+  * the terminal's modes are saved around foreground jobs and restored for `fg`
+  * without job control (scripts), background jobs read `/dev/null`, like POSIX says
+- [x] `trap`: signals (they run between commands), `EXIT` (also in subshells and `$( )`), `ERR`, `trap - SIG`,
+  `trap '' SIG` (stays ignored in children), `trap -p`, `trap -l`
+- [x] aliases are expanded in the lexemes before parsing, like bash: an alias can have pipes, `;`, quotes; the
+  first word of a replacement can be an alias; a replacement ending in a blank makes the next word one too
+  * `alias name=value`, `alias name`, `alias` (`alias name='value'`), `unalias name`, `unalias -a`; ncsh's own
+    `alias add/rm/print` still work
+  * only in interactive shells (and the rc file), like bash
+- [x] the rc file (`ncshrc`) is a script run at startup: `alias`, `export`, `set`, functions ... The older
+  `PATH+=dir` and `ALIAS name=value` lines still work
+- [x] `type NAME` prints a function's body (the syntax tree printed back, `ast_text`)
 
 ## Step 6: associative arrays and mapfile
 

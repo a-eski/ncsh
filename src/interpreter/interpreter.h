@@ -28,3 +28,10 @@ int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch);
  * Returns: the output without trailing newlines (allocated in scratch). status is cmd's exit status.
  */
 Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* restrict scratch, int* restrict status);
+
+#include "lex.h"
+
+/* interpreter_expand_aliases
+ * Replace the aliases in lexemes, like bash does before parsing (interactive shells).
+ */
+void interpreter_expand_aliases(Lexemes* restrict lexemes, Arena* restrict scratch);

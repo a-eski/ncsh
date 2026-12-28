@@ -179,8 +179,10 @@ ncsh < script.sh                   # run a script from stdin
 * Indexed arrays work like bash: `a=(x y)`, `${a[@]}`, `${#a[@]}`, `a+=(z)`, `read -a`, `$PIPESTATUS`,
   `BASH_REMATCH`.
 
-Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): associative arrays, extglob, job control
-builtins (`jobs`, `fg`, `bg`), and `trap`.
+* Job control like bash: Ctrl-Z, `jobs`, `fg`, `bg`, `kill %1`, `wait %1`. `trap` for signals, `EXIT` and `ERR`.
+
+Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): associative arrays, `mapfile`, process
+substitution, and extglob.
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
 Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.
@@ -204,6 +206,16 @@ sudo usermod -s /bin/ncsh <username>
 * Install directory is by default /usr/local.
 * Pass in DESTDIR if you want to install it somewhere else.
 * History file ncsh_history, ncshrc, and z database files are stored at $XDG_CONFIG_HOME/ncsh if XDG_CONFIG_HOME is set, or else at $HOME/.config/ncsh.
+* ncshrc is a shell script the interactive shell runs at startup, like .bashrc:
+
+``` sh
+alias ll='ls -l'
+export EDITOR=nvim
+PATH="$PATH:$HOME/bin"
+mkcd() { mkdir -p "$1" && cd "$1"; }
+```
+
+  Lines in the older format, `PATH+=dir` and `ALIAS name=value`, still work.
 
 ## Using ncsh from bash (ncsh-bash)
 
@@ -248,7 +260,7 @@ Please see COMPILE.md.
 
 * Closer to bash, tracked in [BASH_PARITY.md](BASH_PARITY.md): multiple commands in if and for bodies, functions, case
 * Alias expansion (aliases with spaces not expanded correctly)
-* Have .ncshrc utilize builtins instead of DSL
+* ~~Have .ncshrc utilize builtins instead of DSL~~ (done: ncshrc is a script)
 * Finish set/unset, enable/disable, export implementations
 
 ### Long-term

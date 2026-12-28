@@ -9,7 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../src/alias.h"
 #include "../../src/defines.h"
+#include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/interpreter.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../../src/vars.h"
@@ -345,6 +347,48 @@ void exec_arrays_test()
     EXEC_TEST_TEARDOWN;
 }
 
+// the words of line after alias expansion, joined with spaces
+static bool aliases_give(const char* line, const char* expected, Arena scratch)
+{
+    Lexemes lexemes = {0};
+    lex(Str_Get((char*)line), &lexemes, &scratch);
+    interpreter_expand_aliases(&lexemes, &scratch);
+    char out[512] = {0};
+    size_t n = 0;
+    for (size_t i = 0; i < lexemes.count; ++i) {
+        n += (size_t)snprintf(out + n, sizeof(out) - n, "%s%s", i ? " " : "", lexemes.strs[i].value);
+    }
+    if (strcmp(out, expected)) {
+        printf("'%s' expanded to '%s', expected '%s'\n", line, out, expected);
+        return false;
+    }
+    return true;
+}
+
+void exec_aliases_test()
+{
+    EXEC_TEST_SETUP;
+
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), &shell.arena);
+    alias_set(Str_Lit("l"), Str_Lit("ls | less"), &shell.arena);
+    alias_set(Str_Lit("ls"), Str_Lit("ls --color"), &shell.arena);
+    alias_set(Str_Lit("sudo"), Str_Lit("sudo "), &shell.arena);
+    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"), &shell.arena);
+
+    eassert(aliases_give("ll /tmp", "ls --color -l /tmp", s)); // an alias in an alias, not itself again
+    eassert(aliases_give("l", "ls --color | less", s));
+    eassert(aliases_give("echo ll", "echo ll", s));            // only where a command starts
+    eassert(aliases_give("echo a; ll && ll | ll", "echo a ; ls --color -l && ls --color -l | ls --color -l", s));
+    eassert(aliases_give("\"ll\"", "\"ll\"", s));                // quoted: not an alias
+    eassert(aliases_give("sudo ll", "sudo ls --color -l", s)); // a blank at the end: the next word too
+    eassert(aliases_give("X=1 ll", "X=1 ls --color -l", s));
+    eassert(aliases_give("if ll; then g; fi", "if ls --color -l ; then git status ; echo done ; fi", s));
+    eassert(aliases_give("cat > ll", "cat > ll", s));          // a file name
+
+    alias_reset();
+    EXEC_TEST_TEARDOWN;
+}
+
 void exec_tests()
 {
     etest_start();
@@ -362,6 +406,7 @@ void exec_tests()
     etest_run(exec_errors_test);
     etest_run(exec_eval_source_test);
     etest_run(exec_arrays_test);
+    etest_run(exec_aliases_test);
 
     etest_finish();
 }

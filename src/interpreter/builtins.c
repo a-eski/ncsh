@@ -120,7 +120,6 @@ static int builtins_cd(Str* restrict strs);
 static int builtins_pwd(Str* restrict strs);
 
 #define NCSH_KILL "kill"
-static int builtins_kill(Str* restrict strs);
 
 #define NCSH_VERSION_CMD "version"
 static int builtins_version(Str* restrict strs);
@@ -194,7 +193,6 @@ static const Builtin builtins[] = {
     {.flag = BF_HELP, .str.length = sizeof(NCSH_HELP), .str.value = NCSH_HELP, .func = &builtins_help},
     {.flag = BF_CD, .str.length = sizeof(NCSH_CD), .str.value = NCSH_CD, .func = &builtins_cd},
     {.flag = BF_PWD, .str.length = sizeof(NCSH_PWD), .str.value = NCSH_PWD, .func = &builtins_pwd},
-    {.flag = BF_KILL, .str.length = sizeof(NCSH_KILL), .str.value = NCSH_KILL, .func = &builtins_kill},
     {.flag = BF_VERSION, .str.length = sizeof(NCSH_VERSION_CMD), .str.value = NCSH_VERSION_CMD, .func = &builtins_version},
     {.flag = BF_UNALIAS, .str.length = sizeof(NCSH_UNALIAS), .str.value = NCSH_UNALIAS, .func = &builtins_unalias},
     {.flag = BF_TRUE, .str.length = sizeof(NCSH_TRUE), .str.value = NCSH_TRUE, .func = &builtins_true},
@@ -343,64 +341,51 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
 {
     assert(strs && strs->value && *strs->value);
 
-    if (!strs[1].value) {
+    // alias, alias -p: all of them, alias name='value' like bash
+    Str* args = strs + 1;
+    if (!args->value || (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT)) && !args[1].value) ||
+        (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT_)) && !args[1].value)) {
         alias_print(vm_output_fd);
         return EXIT_SUCCESS;
     }
 
-    // skip first position since we know it is 'alias'
-    Str* args = strs + 1;
-    if (!args || !args->length) {
-        if (builtins_writeln(vm_output_fd, ALIAS_USAGE, sizeof(ALIAS_USAGE) - 1) == -1) {
-            return EXIT_FAILURE;
-        }
-        return EXIT_FAILURE_CONTINUE;
+    // ncsh's own forms: alias add NAME COMMAND, alias rm NAME, alias delete
+    if (estrcmp(*args, Str_Lit(NCSH_ALIAS_ADD)) && args[1].value && args[2].value) {
+        alias_set(args[1], args[2], arena);
+        return EXIT_SUCCESS;
     }
-    else if (estrcmp(*args, Str_Lit(NCSH_ALIAS_ADD))) {
-        ++args;
-        if (!args || !args->value) {
-            if (builtins_writeln(vm_output_fd, ALIAS_ADD_USAGE, sizeof(ALIAS_ADD_USAGE) - 1) == -1) {
-                return EXIT_FAILURE;
-            }
-            return EXIT_FAILURE_CONTINUE;
-        }
-        Str alias = *args;
-        ++args;
-        if (!args || !args->value) {
-            if (builtins_writeln(vm_output_fd, ALIAS_ADD_USAGE, sizeof(ALIAS_ADD_USAGE) - 1) == -1) {
-                return EXIT_FAILURE;
-            }
-            return EXIT_FAILURE_CONTINUE;
-        }
-        Str command = *args;
-        alias_add_new(alias, command, arena);
+    if ((estrcmp(*args, Str_Lit(NCSH_ALIAS_RM)) || estrcmp(*args, Str_Lit(NCSH_ALIAS_REMOVE))) && args[1].value) {
+        alias_remove(args[1]);
+        return EXIT_SUCCESS;
     }
-    else if (estrcmp(*args, Str_Lit(NCSH_ALIAS_RM)) ||
-             estrcmp(*args, Str_Lit(NCSH_ALIAS_REMOVE))) {
-        ++args;
-        if (!args || !args->value) {
-            if (builtins_writeln(vm_output_fd, ALIAS_REMOVE_USAGE, sizeof(ALIAS_REMOVE_USAGE) - 1) == -1) {
-                return EXIT_FAILURE;
-            }
-            return EXIT_FAILURE_CONTINUE;
-        }
-        alias_remove(*args);
-    }
-    else if (estrcmp(*args, Str_Lit(NCSH_ALIAS_DELETE))) {
+    if (estrcmp(*args, Str_Lit(NCSH_ALIAS_DELETE)) && !args[1].value) {
         alias_delete();
-    }
-    else if (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT)) ||
-             estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT_))) {
-        alias_print(vm_output_fd);
-    }
-    else {
-        if (builtins_writeln(vm_output_fd, ALIAS_USAGE, sizeof(ALIAS_USAGE) - 1) == -1) {
-            return EXIT_FAILURE;
-        }
-        return EXIT_FAILURE_CONTINUE;
+        return EXIT_SUCCESS;
     }
 
-    return EXIT_SUCCESS;
+    // alias NAME=VALUE... defines them, alias NAME prints it
+    int status = EXIT_SUCCESS;
+    for (; args->value; ++args) {
+        char* eq = strchr(args->value, '=');
+        if (!eq) {
+            if (!alias_print_one(vm_output_fd, *args)) {
+                tty_fprintln(stderr, "ncsh: alias: %s: not found", args->value);
+                status = EXIT_FAILURE;
+            }
+            continue;
+        }
+        size_t name_len = (size_t)(eq - args->value);
+        if (!name_len) {
+            tty_fprintln(stderr, "ncsh: alias: `%s': invalid alias name", args->value);
+            status = EXIT_FAILURE;
+            continue;
+        }
+        char* name = arena_malloc(arena, name_len + 1, char);
+        memcpy(name, args->value, name_len);
+        Str value = {.value = eq + 1, .length = args->length - name_len - 1};
+        alias_set((Str){.value = name, .length = name_len + 1}, value, arena);
+    }
+    return status;
 }
 
 #define UNALIAS_USAGE                                                                                                  \
@@ -412,38 +397,24 @@ static int builtins_unalias(Str* restrict strs)
 {
     assert(strs && strs->value);
 
-    if (!strs[1].value) {
-        alias_print(vm_output_fd);
-        return EXIT_SUCCESS;
-    }
-
-    // skip first position since we know it is 'unalias'
+    // unalias NAME..., unalias -a: all of them
     Str* args = strs + 1;
-    if (!args || !args->length) {
-        if (builtins_writeln(vm_output_fd, UNALIAS_USAGE, sizeof(UNALIAS_USAGE) - 1) == -1) {
-            return EXIT_FAILURE;
-        }
-        return EXIT_FAILURE_CONTINUE;
+    if (!args->value) {
+        tty_fprintln(stderr, "unalias: usage: unalias [-a] name [name ...]");
+        return 2;
     }
-    else if (estrcmp(*args, Str_Lit(NCSH_UNALIAS_DELETE)) ||
-        estrcmp(*args, Str_Lit(NCSH_UNALIAS_DELETE_ALIAS))) {
+    if (estrcmp(*args, Str_Lit(NCSH_UNALIAS_DELETE)) || estrcmp(*args, Str_Lit(NCSH_UNALIAS_DELETE_ALIAS))) {
         alias_delete();
         return EXIT_SUCCESS;
     }
-    else if (args) {
-        while (args) {
-            alias_remove(*args);
-            ++args;
+    int status = EXIT_SUCCESS;
+    for (; args->value; ++args) {
+        if (!alias_remove(*args)) {
+            tty_fprintln(stderr, "ncsh: unalias: %s: not found", args->value);
+            status = EXIT_FAILURE;
         }
     }
-    else {
-        if (builtins_writeln(vm_output_fd, UNALIAS_USAGE, sizeof(UNALIAS_USAGE) - 1) == -1) {
-            return EXIT_FAILURE;
-        }
-        return EXIT_FAILURE_CONTINUE;
-    }
-
-    return EXIT_SUCCESS;
+    return status;
 }
 
 [[nodiscard]]
@@ -658,46 +629,6 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
 #define KILL_NOTHING_TO_KILL "ncsh kill: nothing to kill, please pass in a process ID (PID)."
 #define KILL_COULDNT_PARSE_PID "ncsh kill: could not parse process ID (PID) from arguments."
 
-[[nodiscard]]
-static int builtins_kill(Str* restrict strs)
-{
-    assert(strs);
-    if (!strs->value) {
-        if (builtins_writeln(vm_output_fd, KILL_NOTHING_TO_KILL, sizeof(KILL_NOTHING_TO_KILL) - 1) ==
-            -1) {
-            return EXIT_FAILURE;
-        }
-
-        return EXIT_SUCCESS;
-    }
-
-    // skip first position since we know it is 'kill'
-    Str* args = strs + 1;
-    if (!args || !args->value) {
-        if (builtins_writeln(vm_output_fd, KILL_NOTHING_TO_KILL, sizeof(KILL_NOTHING_TO_KILL) - 1) ==
-            -1) {
-            return EXIT_FAILURE;
-        }
-
-        return EXIT_SUCCESS;
-    }
-
-    pid_t pid = atoi(args->value);
-    if (!pid) {
-        if (builtins_writeln(vm_output_fd, KILL_COULDNT_PARSE_PID, sizeof(KILL_COULDNT_PARSE_PID) - 1) ==
-            -1) {
-            return EXIT_FAILURE;
-        }
-        return EXIT_FAILURE_CONTINUE;
-    }
-
-    if (kill(pid, SIGTERM) != 0) {
-        tty_println("ncsh kill: could not kill process with process ID (PID): %d", pid);
-        return EXIT_FAILURE_CONTINUE;
-    }
-
-    return EXIT_SUCCESS;
-}
 
 [[nodiscard]]
 static int builtins_version([[maybe_unused]] Str* restrict strs)

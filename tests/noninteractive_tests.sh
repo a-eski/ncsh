@@ -134,6 +134,11 @@ check "crlf script" $'a\nb' 0 bash -c "printf 'echo a\r\necho b\r\n' | \"$NCSH\"
 check "stdin script with read" $'got [line one]\nline two' 0 bash -c "printf 'read a\nline one\necho \"got [\$a]\"\nhead -1\nline two\n' | \"$NCSH\""
 check "stdin script here-document" $'body\nafter' 0 bash -c "printf 'cat <<EOF\nbody\nEOF\necho after\n' | \"$NCSH\""
 check "set -e stops the script" "a" 1 "$NCSH" -c 'set -e; echo a; false; echo b'
+check "EXIT trap at the end" $'a\nbye' 0 "$NCSH" -c 'trap "echo bye" EXIT; echo a'
+check "EXIT trap after exit" $'bye' 4 "$NCSH" -c 'trap "echo bye" EXIT; exit 4; echo no'
+check "EXIT trap in a script on stdin" "bye" 0 bash -c "printf 'trap \"echo bye\" EXIT\n' | \"$NCSH\""
+check "background jobs read /dev/null" "" 0 bash -c "echo input | \"$NCSH\" -c 'cat & wait'"
+check "jobs and wait" $'[1]+  Running                 sleep 0.2 &\n0' 0 "$NCSH" -c 'sleep 0.2 & jobs; wait; echo $?'
 check "set -u stops the script" "" 127 "$NCSH" -c 'set -u; echo $NOT_SET_ANYWHERE'
 
 printf '#!%s\necho from shebang\nexit 7\n' "$NCSH" > shebang.sh

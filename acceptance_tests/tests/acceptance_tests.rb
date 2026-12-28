@@ -10,6 +10,7 @@ require './acceptance_tests/tests/autocompletion'
 require './acceptance_tests/tests/history'
 require './acceptance_tests/tests/logic'
 require './acceptance_tests/tests/if'
+require './acceptance_tests/tests/jobs'
 require './acceptance_tests/tests/keys'
 require './acceptance_tests/tests/for'
 require './acceptance_tests/tests/pipes'
@@ -54,6 +55,12 @@ def run_acceptance_tests(prompt_directory_option, prompt_user_option, is_custom_
   @tty = TTYtest.new_terminal(%(./bin/ncsh), width: 180, height: 160, use_return_for_newline: true)
   row = startup_tests(row, false)
   for_tests(row)
+  @tty.send_line(%(exit))
+
+  row = 0
+  @tty = TTYtest.new_terminal(%(./bin/ncsh), width: 180, height: 160, use_return_for_newline: true)
+  row = startup_tests(row, false)
+  jobs_tests(row)
   @tty.send_line(%(exit))
   # row = paste_tests(row)
   # row = multiline_tests(row)

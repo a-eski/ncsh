@@ -222,8 +222,7 @@ enum eresult conf_file_load(Shell* restrict shell)
         return E_SUCCESS;
     }
 
-    conf_process(file, shell);
-
+    // the rc file is a script: main.c runs it once the shell is set up (rc_run)
     fclose(file);
     return E_SUCCESS;
 }

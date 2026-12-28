@@ -17,8 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +32,7 @@
 #include "builtins.h"
 #include "exec.h"
 #include "interpreter.h"
+#include "jobs.h"
 #include "lex.h"
 #include "printf.h"
 #include "test.h"
@@ -39,6 +42,22 @@ extern char** environ;
 
 /* vm_child_pid: the foreground job, signals are forwarded to it (signals.h, main.c). Negative for a process group. */
 extern sig_atomic_t vm_child_pid;
+
+/* Traps
+ * A signal with a trap sets its pending flag, the trap runs between commands (like bash, after the foreground job).
+ */
+#define TRAP_EXIT 0
+#define TRAP_ERR 65
+static volatile sig_atomic_t trap_pending[65];
+static volatile sig_atomic_t trap_any;
+
+static void exec_trap_handler(int sig)
+{
+    if (sig > 0 && sig < 65) {
+        trap_pending[sig] = 1;
+        trap_any = 1;
+    }
+}
 
 /* vm_output_fd: where builtins write their output. Pipes and redirections are on file descriptor 1 itself. */
 int vm_output_fd = STDOUT_FILENO;
@@ -88,6 +107,61 @@ static inline bool exec_stopping(Exec* restrict ex)
 }
 
 static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch);
+static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Arena scratch);
+
+/* exec_trap_run
+ * Run a trap's command. $? is the same afterwards, like bash.
+ */
+static void exec_trap_run(Exec* restrict ex, int index, Arena scratch)
+{
+    Shell* sh = ex->sh;
+    Str cmd = sh->traps[index];
+    if (!cmd.value || cmd.length < 2 || sh->in_trap) {
+        return;
+    }
+    int status = sh->status;
+    sh->in_trap = true;
+    Str copy = *estrdup(&cmd, &scratch); // the trap can change itself while it runs
+    (void)exec_source_text(ex, copy, sh->lineno, scratch);
+    sh->in_trap = false;
+    if (!sh->exit_requested) {
+        sh->status = status;
+    }
+}
+
+/* exec_traps_pending
+ * Run the traps of signals that arrived.
+ */
+static void exec_traps_pending(Exec* restrict ex, Arena scratch)
+{
+    if (!trap_any || ex->sh->in_trap) {
+        return;
+    }
+    trap_any = 0;
+    for (int sig = 1; sig < 65; ++sig) {
+        if (trap_pending[sig]) {
+            trap_pending[sig] = 0;
+            exec_trap_run(ex, sig, scratch);
+        }
+    }
+}
+
+/* exec_traps_child
+ * In a forked child: traps aren't inherited, signals that were ignored stay ignored (like other shells).
+ */
+static void exec_traps_child(Shell* restrict sh)
+{
+    for (int sig = 1; sig < 65; ++sig) {
+        if (sh->traps[sig].value) {
+            if (sh->traps[sig].length < 2) {
+                signal(sig, SIG_IGN);
+            }
+            sh->traps[sig] = (Str){0};
+        }
+    }
+    sh->traps[TRAP_EXIT] = (Str){0};
+    sh->traps[TRAP_ERR] = (Str){0};
+}
 
 /* Exit statuses */
 
@@ -718,35 +792,6 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
 
 /* Processes */
 
-/* exec_wait_pid
- * Wait for pid to exit. Returns: its exit status, 128 + the signal number when a signal killed it.
- */
-[[nodiscard]]
-static int exec_wait_pid(pid_t pid)
-{
-    int s = 0;
-    while (true) {
-        pid_t r = waitpid(pid, &s, WUNTRACED);
-        if (r == -1) {
-            if (errno == EINTR) {
-                continue;
-            }
-            tty_perror("ncsh: Error waiting for child process to exit");
-            return EXIT_FAILURE;
-        }
-        if (WIFEXITED(s)) {
-            return WEXITSTATUS(s);
-        }
-        if (WIFSIGNALED(s)) {
-            return 128 + WTERMSIG(s);
-        }
-        if (WIFSTOPPED(s)) {
-            continue; // stopped (Ctrl-Z): there's no job control to resume it, keep waiting like before
-        }
-        return EXIT_FAILURE;
-    }
-}
-
 /* Foreground jobs
  * With job control (the interactive shell, not in a child), a foreground job gets its own process group and the
  * terminal. SIGINT and SIGQUIT are blocked while forking and waiting: they're meant for the job.
@@ -754,6 +799,8 @@ static int exec_wait_pid(pid_t pid)
 typedef struct {
     bool active;
     sigset_t old_mask;
+    bool has_modes; // the shell's terminal modes, restored after the job (it may leave the terminal raw)
+    struct termios modes;
 } Fg;
 
 [[nodiscard]]
@@ -775,6 +822,7 @@ static void fg_begin(Exec* restrict ex, Fg* restrict fg)
     sigaddset(&block, SIGINT);
     sigaddset(&block, SIGQUIT);
     sigprocmask(SIG_BLOCK, &block, &fg->old_mask);
+    fg->has_modes = !tcgetattr(STDIN_FILENO, &fg->modes);
 }
 
 static void fg_end(Exec* restrict ex, Fg* restrict fg)
@@ -784,6 +832,9 @@ static void fg_end(Exec* restrict ex, Fg* restrict fg)
         return;
     }
     tcsetpgrp(STDIN_FILENO, ex->sh->pgid);
+    if (fg->has_modes) {
+        tcsetattr(STDIN_FILENO, TCSADRAIN, &fg->modes);
+    }
 
     // the signals were meant for the job, not the shell
     sigset_t block;
@@ -819,6 +870,7 @@ static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
             sigprocmask(SIG_SETMASK, &fg->old_mask, NULL);
         }
         signal_reset();
+        exec_traps_child(ex->sh);
         ex->forked = true;
         return 0;
     }
@@ -828,35 +880,130 @@ static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
     return pid;
 }
 
+/* Job_Source
+ * What a foreground job runs, for its text when it's stopped (computed only then).
+ */
+typedef struct {
+    Node* node;
+    Str* argv;
+    size_t argc;
+} Job_Source;
+
+static void job_source_text(Job_Source* restrict src, char* restrict out, size_t size, Arena* restrict scratch)
+{
+    if (src && src->node) {
+        snprintf(out, size, "%s", ast_text(src->node, scratch));
+        return;
+    }
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; src && i < src->argc && n + 1 < size; ++i) {
+        n += (size_t)snprintf(out + n, size - n, "%s%s", i ? " " : "", src->argv[i].value);
+    }
+}
+
 /* exec_wait_job
- * Wait for the processes of a foreground job. Returns: the status of the last one.
+ * Wait for the processes of a foreground job (resumed: a job from the table, continued by fg).
+ * With job control, a job that's stopped (Ctrl-Z) goes in the job table and the shell gets the terminal back.
+ * Returns: the status of the last process (with set -o pipefail of the last that failed), 128 + the signal when
+ * the job was stopped.
  */
 [[nodiscard]]
-static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pids, size_t count)
+static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pids, size_t count,
+                         Job_Source* restrict src, Job* restrict resumed, Arena scratch)
 {
     if (fg->active) {
-        tcsetpgrp(STDIN_FILENO, pids[0]);
-        vm_child_pid = -pids[0];
+        tcsetpgrp(STDIN_FILENO, resumed && resumed->pgid ? resumed->pgid : pids[0]);
+        vm_child_pid = -(resumed && resumed->pgid ? resumed->pgid : pids[0]);
     }
     else {
         vm_child_pid = pids[count - 1];
     }
+
+    count = count < JOB_MAX_PROCS ? count : JOB_MAX_PROCS;
+    int raw[JOB_MAX_PROCS] = {0};
+    bool done[JOB_MAX_PROCS] = {0};
+    if (resumed) {
+        for (size_t i = 0; i < count; ++i) {
+            done[i] = resumed->done[i];
+            raw[i] = resumed->status[i];
+        }
+    }
+    int stop_signal = 0;
+    for (size_t i = 0; i < count && !stop_signal; ++i) {
+        if (done[i] || pids[i] <= 0) {
+            continue;
+        }
+        while (true) {
+            int st = 0;
+            pid_t r = waitpid(pids[i], &st, WUNTRACED);
+            if (r == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                done[i] = true;
+                raw[i] = 0;
+                break;
+            }
+            if (WIFSTOPPED(st)) {
+                if (!fg->active) {
+                    continue; // no job control: keep waiting
+                }
+                stop_signal = WSTOPSIG(st);
+                break;
+            }
+            done[i] = true;
+            raw[i] = st;
+            break;
+        }
+    }
+
+    if (stop_signal) { // Ctrl-Z: the job goes in the table, stopped
+        Processes* pcs = &ex->sh->pcs;
+        Job* job = resumed;
+        if (!job) {
+            char text[256];
+            job_source_text(src, text, sizeof(text), &scratch);
+            job = jobs_add(pcs, pids[0], pids, count, text, JOB_STOPPED);
+        }
+        if (job) {
+            for (size_t i = 0; i < count; ++i) {
+                job->done[i] = done[i];
+                job->status[i] = raw[i];
+                job->stopped[i] = !done[i];
+            }
+            job->state = JOB_STOPPED;
+            job->has_tmodes = !tcgetattr(STDIN_FILENO, &job->tmodes);
+            pcs->previous = pcs->current != job->number ? pcs->current : pcs->previous;
+            pcs->current = job->number;
+            fputc('\n', stdout);
+            jobs_print(pcs, job, stdout, false);
+        }
+        ex->sh->pipestatus[0] = 128 + stop_signal;
+        ex->sh->pipestatus_count = 1;
+        return 128 + stop_signal;
+    }
+    if (resumed) {
+        jobs_remove(&ex->sh->pcs, resumed);
+    }
+
     // the status of the last command, or with set -o pipefail of the last one that failed
     int status = 0;
     size_t max = sizeof(ex->sh->pipestatus) / sizeof(ex->sh->pipestatus[0]);
     ex->sh->pipestatus_count = count < max ? count : max;
     for (size_t i = 0; i < count; ++i) {
-        if (pids[i] > 0) {
-            int s = exec_wait_pid(pids[i]);
-            if (i < max) {
-                ex->sh->pipestatus[i] = s; // $PIPESTATUS
-            }
-            if (ex->sh->opt.pipefail) {
-                status = s ? s : status;
-            }
-            else if (i == count - 1) {
-                status = s;
-            }
+        int s = WIFEXITED(raw[i]) ? WEXITSTATUS(raw[i]) : WIFSIGNALED(raw[i]) ? 128 + WTERMSIG(raw[i]) : EXIT_FAILURE;
+        if (pids[i] <= 0) {
+            s = EXIT_FAILURE;
+        }
+        if (i < max) {
+            ex->sh->pipestatus[i] = s; // $PIPESTATUS
+        }
+        if (ex->sh->opt.pipefail) {
+            status = s ? s : status;
+        }
+        else if (i == count - 1) {
+            status = s;
         }
     }
     return status;
@@ -900,34 +1047,6 @@ static void exec_argv(Str* restrict argv, size_t argc, Arena* restrict scratch)
 #endif /* NCSH_FUZZ_NO_EXEC */
 }
 
-void exec_check_background(Processes* restrict pcs, bool report)
-{
-    int s;
-    pid_t pid;
-    while ((pid = waitpid(-1, &s, WNOHANG)) > 0) {
-        size_t j;
-        for (j = 0; j < pcs->job_number; ++j) {
-            if (pcs->pids[j] == pid) {
-                break;
-            }
-        }
-        if (j == pcs->job_number || !(WIFEXITED(s) || WIFSIGNALED(s))) {
-            continue; // not a background job, or still running (stopped)
-        }
-
-        if (report && WIFEXITED(s)) {
-            tty_println("job [%zu] pid [%d]: exited with code %d", j + 1, pid, WEXITSTATUS(s));
-        }
-        else if (report) {
-            tty_println("job [%zu] pid [%d]: killed by signal %d", j + 1, pid, WTERMSIG(s));
-        }
-
-        for (size_t k = j; k + 1 < pcs->job_number; ++k) {
-            pcs->pids[k] = pcs->pids[k + 1];
-        }
-        --pcs->job_number;
-    }
-}
 
 /* Builtins that need the executor */
 
@@ -1117,7 +1236,8 @@ static const char* exec_reserved_words[] = {"if",   "then",  "else", "elif",    
 
 static const char* exec_own_builtins[] = {"break", "continue", "return", "local", "eval",   ".",    "source",
                                           "exec",  "command",  "type",   ":",     "test",   "[",    "wait",
-                                          "export", "read",    "readonly", "printf", "declare", "typeset"};
+                                          "export", "read",    "readonly", "printf", "declare", "typeset",
+                                          "jobs",   "fg",      "bg",       "kill",   "disown",  "trap"};
 
 [[nodiscard]]
 static bool exec_is_own_builtin(Str name)
@@ -1149,6 +1269,8 @@ static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc,
         }
         else if (func_find(ex->sh, name)) {
             tty_println("%s is a function", name.value);
+            Node* body = func_find(ex->sh, name);
+            tty_println("%s () %s", name.value, ast_text(body, scratch));
         }
         else if (exec_is_own_builtin(name) || builtins_is(name)) {
             tty_println("%s is a shell builtin", name.value);
@@ -1172,43 +1294,486 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
                         Str* restrict values, size_t assigns, Redir* restrict redirs, Arena scratch, bool no_fork,
                         bool skip_functions);
 
+/* exec_wait_background
+ * Wait for a background job to finish (wait, not job control: a stopped job keeps it waiting). Returns: its status.
+ */
+[[nodiscard]]
+static int exec_wait_background(Processes* restrict pcs, Job* restrict job)
+{
+    for (size_t i = 0; i < job->count; ++i) {
+        while (!job->done[i]) {
+            int st;
+            pid_t r = waitpid(job->pids[i], &st, 0);
+            if (r == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                job->done[i] = true; // reaped elsewhere
+                break;
+            }
+            (void)jobs_update(pcs, r, st);
+        }
+    }
+    int status = jobs_status(job);
+    jobs_remove(pcs, job);
+    return status;
+}
+
 /* exec_builtin_wait
- * wait [PID...]: wait for background jobs, all of them without arguments. The status is the last one's.
+ * wait [%JOB | PID]...: wait for background jobs, all of them without arguments. The status is the last one's.
  */
 [[nodiscard]]
 static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
 {
     Processes* pcs = &ex->sh->pcs;
-    int status = EXIT_SUCCESS;
     if (argc < 2) {
-        for (size_t i = 0; i < pcs->job_number; ++i) {
-            status = exec_wait_pid(pcs->pids[i]);
+        for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
+            if (pcs->jobs[i].number) {
+                (void)exec_wait_background(pcs, &pcs->jobs[i]);
+            }
         }
-        pcs->job_number = 0;
-        return status;
+        return EXIT_SUCCESS;
     }
+    int status = EXIT_SUCCESS;
     for (size_t i = 1; i < argc; ++i) {
+        const char* arg = argv[i].value;
+        Job* job = NULL;
+        if (arg[0] == '%') {
+            job = jobs_find_spec(pcs, arg, "wait");
+            if (!job) {
+                status = 127;
+                continue;
+            }
+        }
+        else {
+            char* end;
+            long pid = strtol(arg, &end, 10);
+            if (*end || pid <= 0) {
+                tty_fprintln(stderr, "ncsh: wait: `%s': not a pid or valid job spec", arg);
+                status = 2;
+                continue;
+            }
+            job = jobs_find_pid(pcs, (pid_t)pid);
+            if (!job) {
+                tty_fprintln(stderr, "ncsh: wait: pid %ld is not a child of this shell", pid);
+                status = 127;
+                continue;
+            }
+        }
+        status = exec_wait_background(pcs, job);
+    }
+    return status;
+}
+
+/* exec_builtin_jobs
+ * jobs [-lp] [%JOB...]: the jobs, then the ones that finished are forgotten.
+ */
+[[nodiscard]]
+static int exec_builtin_jobs(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    Processes* pcs = &ex->sh->pcs;
+    bool long_format = false, pids_only = false;
+    size_t i = 1;
+    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
+        for (const char* c = argv[i].value + 1; *c; ++c) {
+            if (*c == 'l') {
+                long_format = true;
+            }
+            else if (*c == 'p') {
+                pids_only = true;
+            }
+            else if (*c != 'r' && *c != 's') {
+                tty_fprintln(stderr, "ncsh: jobs: -%c: invalid option", *c);
+                return 2;
+            }
+        }
+    }
+    fflush(stdout);
+    jobs_poll(pcs);
+    int status = EXIT_SUCCESS;
+    for (int number = 1; number <= 1000; ++number) { // in order
+        Job* job = NULL;
+        for (size_t k = 0; k < NCSH_MAX_PROCESSES; ++k) {
+            if (pcs->jobs[k].number == number) {
+                job = &pcs->jobs[k];
+            }
+        }
+        if (!job) {
+            continue;
+        }
+        if (i < argc) {
+            bool listed = false;
+            for (size_t a = i; a < argc; ++a) {
+                Job* wanted = jobs_find_spec(pcs, argv[a].value, "jobs");
+                listed |= wanted == job;
+            }
+            if (!listed) {
+                continue;
+            }
+        }
+        if (pids_only) {
+            printf("%d\n", job->pgid ? job->pgid : job->pids[0]);
+        }
+        else {
+            jobs_print(pcs, job, stdout, long_format);
+        }
+    }
+    fflush(stdout);
+    jobs_notify(pcs, false); // shown as Done above, now gone
+    return status;
+}
+
+[[nodiscard]]
+static Job* exec_job_arg(Exec* restrict ex, Str* restrict argv, size_t argc, const char* restrict builtin)
+{
+    return jobs_find_spec(&ex->sh->pcs, argc > 1 ? argv[1].value : NULL, builtin);
+}
+
+/* job_signal
+ * Send sig to a job: its process group with job control, otherwise each process.
+ */
+static int job_signal(Job* restrict job, int sig)
+{
+    if (job->pgid) {
+        return kill(-job->pgid, sig);
+    }
+    int rv = 0;
+    for (size_t i = 0; i < job->count; ++i) {
+        if (!job->done[i] && kill(job->pids[i], sig)) {
+            rv = -1;
+        }
+    }
+    return rv;
+}
+
+/* exec_builtin_fg
+ * fg [%JOB]: continue the job in the foreground, with the terminal.
+ */
+[[nodiscard]]
+static int exec_builtin_fg(Exec* restrict ex, Str* restrict argv, size_t argc, Arena scratch)
+{
+    if (!exec_job_control(ex)) {
+        tty_fprintln(stderr, "ncsh: fg: no job control");
+        return EXIT_FAILURE;
+    }
+    jobs_poll(&ex->sh->pcs);
+    Job* job = exec_job_arg(ex, argv, argc, "fg");
+    if (!job) {
+        return EXIT_FAILURE;
+    }
+    printf("%s\n", job->text);
+    Fg fg = {0};
+    fg_begin(ex, &fg);
+    if (job->has_tmodes) {
+        tcsetattr(STDIN_FILENO, TCSADRAIN, &job->tmodes);
+    }
+    for (size_t i = 0; i < job->count; ++i) {
+        job->stopped[i] = false;
+    }
+    job->state = JOB_RUNNING;
+    if (job->pgid) {
+        tcsetpgrp(STDIN_FILENO, job->pgid);
+    }
+    (void)job_signal(job, SIGCONT);
+    Job_Source src = {0};
+    int status = exec_wait_job(ex, &fg, job->pids, job->count, &src, job, scratch);
+    fg_end(ex, &fg);
+    return status;
+}
+
+/* exec_builtin_bg
+ * bg [%JOB...]: continue stopped jobs in the background.
+ */
+[[nodiscard]]
+static int exec_builtin_bg(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    if (!exec_job_control(ex)) {
+        tty_fprintln(stderr, "ncsh: bg: no job control");
+        return EXIT_FAILURE;
+    }
+    Processes* pcs = &ex->sh->pcs;
+    jobs_poll(pcs);
+    int status = EXIT_SUCCESS;
+    size_t i = 1;
+    do {
+        Job* job = jobs_find_spec(pcs, i < argc ? argv[i].value : NULL, "bg");
+        if (!job) {
+            status = EXIT_FAILURE;
+            continue;
+        }
+        for (size_t p = 0; p < job->count; ++p) {
+            job->stopped[p] = false;
+        }
+        job->state = JOB_RUNNING;
+        (void)job_signal(job, SIGCONT);
+        char mark = job->number == pcs->current ? '+' : job->number == pcs->previous ? '-' : ' ';
+        printf("[%d]%c %s &\n", job->number, mark, job->text);
+    } while (++i < argc);
+    fflush(stdout);
+    return status;
+}
+
+/* exec_builtin_disown
+ * disown [-a] [%JOB...]: forget jobs, they keep running.
+ */
+[[nodiscard]]
+static int exec_builtin_disown(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    Processes* pcs = &ex->sh->pcs;
+    if (argc > 1 && !strcmp(argv[1].value, "-a")) {
+        jobs_clear(pcs);
+        return EXIT_SUCCESS;
+    }
+    int status = EXIT_SUCCESS;
+    size_t i = 1;
+    do {
+        Job* job = jobs_find_spec(pcs, i < argc ? argv[i].value : NULL, "disown");
+        if (!job) {
+            status = EXIT_FAILURE;
+            continue;
+        }
+        jobs_remove(pcs, job);
+    } while (++i < argc);
+    return status;
+}
+
+/* trap_index
+ * The trap a condition names: a signal (INT, SIGINT, 2), EXIT (or 0), or ERR. -1 when it isn't one.
+ */
+[[nodiscard]]
+static int trap_index(const char* restrict spec)
+{
+    if (!strcasecmp(spec, "EXIT") || !strcmp(spec, "0")) {
+        return TRAP_EXIT;
+    }
+    if (!strcasecmp(spec, "ERR")) {
+        return TRAP_ERR;
+    }
+    if (!strcasecmp(spec, "DEBUG") || !strcasecmp(spec, "RETURN")) {
+        return -2; // accepted, never run
+    }
+    int sig = signal_number(spec);
+    return sig > 0 && sig < 65 ? sig : -1;
+}
+
+static void trap_print(Shell* restrict sh, int index)
+{
+    Str cmd = sh->traps[index];
+    if (!cmd.value) {
+        return;
+    }
+    fputs("trap -- '", stdout);
+    for (const char* c = cmd.value; *c; ++c) {
+        if (*c == '\'') {
+            fputs("'\\''", stdout);
+        }
+        else {
+            fputc(*c, stdout);
+        }
+    }
+    const char* name = index == TRAP_EXIT ? "EXIT" : index == TRAP_ERR ? "ERR" : signal_name(index);
+    printf("' %s%s\n", index == TRAP_EXIT || index == TRAP_ERR ? "" : "SIG", name ? name : "?");
+}
+
+/* trap_set
+ * Set the trap for index: NULL resets it, "" ignores the signal, anything else runs on the signal.
+ */
+static void trap_set(Exec* restrict ex, int index, const char* restrict cmd)
+{
+    Shell* sh = ex->sh;
+    if (!cmd) {
+        sh->traps[index] = (Str){0};
+    }
+    else {
+        Str value = Str_Get((char*)cmd);
+        sh->traps[index] = *estrdup(&value, &sh->arena);
+    }
+    if (index == TRAP_EXIT || index == TRAP_ERR) {
+        return;
+    }
+
+    struct sigaction sa = {0};
+    sigemptyset(&sa.sa_mask);
+    if (!cmd) { // back to how the shell handles it
+        bool shell_handles = sh->interactive && (index == SIGINT || index == SIGQUIT || index == SIGTERM);
+        bool shell_ignores = sh->interactive && (index == SIGTSTP || index == SIGTTIN || index == SIGTTOU);
+        if (shell_handles) {
+            sa.sa_sigaction = signal_handler;
+            sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        }
+        else {
+            sa.sa_handler = shell_ignores ? SIG_IGN : SIG_DFL;
+        }
+    }
+    else if (!*cmd) {
+        sa.sa_handler = SIG_IGN;
+    }
+    else {
+        sa.sa_handler = exec_trap_handler;
+        sa.sa_flags = SA_RESTART;
+    }
+    sigaction(index, &sa, NULL);
+}
+
+/* exec_builtin_trap
+ * trap [-lp] [[COMMAND] CONDITION...]: run COMMAND when a signal arrives, at EXIT, or after a command fails (ERR).
+ * trap - SIG resets, trap '' SIG ignores the signal, trap and trap -p list them.
+ */
+[[nodiscard]]
+static int exec_builtin_trap(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    Shell* sh = ex->sh;
+    size_t i = 1;
+    if (i < argc && !strcmp(argv[i].value, "-l")) {
+        signal_list(stdout);
+        fflush(stdout);
+        return EXIT_SUCCESS;
+    }
+    bool print = false;
+    if (i < argc && !strcmp(argv[i].value, "-p")) {
+        print = true;
+        ++i;
+    }
+    if (i < argc && !strcmp(argv[i].value, "--")) {
+        ++i;
+    }
+    if (i >= argc || print) {
+        if (i >= argc) {
+            for (int k = 0; k < 66; ++k) {
+                trap_print(sh, k);
+            }
+        }
+        for (; i < argc; ++i) {
+            int index = trap_index(argv[i].value);
+            if (index >= 0) {
+                trap_print(sh, index);
+            }
+        }
+        fflush(stdout);
+        return EXIT_SUCCESS;
+    }
+
+    // trap SIG..., trap N...: reset them (the first argument is a condition, not a command)
+    const char* cmd = argv[i].value;
+    bool reset = !strcmp(cmd, "-");
+    bool first_is_number = cmd[0] >= '0' && cmd[0] <= '9' && signal_number(cmd) >= 0;
+    if (argc - i == 1 || first_is_number) {
+        reset = true;
+    }
+    else {
+        ++i;
+    }
+    if (reset && strcmp(cmd, "-") && !first_is_number && argc - i != 1) {
+        reset = false;
+    }
+
+    int status = EXIT_SUCCESS;
+    for (; i < argc; ++i) {
+        int index = trap_index(argv[i].value);
+        if (index == -2) {
+            continue;
+        }
+        if (index < 0) {
+            tty_fprintln(stderr, "ncsh: trap: %s: invalid signal specification", argv[i].value);
+            status = EXIT_FAILURE;
+            continue;
+        }
+        if (index == SIGKILL || index == SIGSTOP) {
+            continue; // they can't be caught: accepted and ignored, like bash
+        }
+        trap_set(ex, index, reset ? NULL : cmd);
+    }
+    return status;
+}
+
+/* exec_builtin_kill
+ * kill [-s SIG | -n NUM | -SIG] PID|%JOB..., kill -l [NUM]: send a signal (TERM by default).
+ */
+[[nodiscard]]
+static int exec_builtin_kill(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    int sig = SIGTERM;
+    size_t i = 1;
+    if (i < argc && (!strcmp(argv[i].value, "-l") || !strcmp(argv[i].value, "-L"))) {
+        if (i + 1 < argc) { // kill -l 15: TERM, kill -l TERM: 15
+            for (size_t k = i + 1; k < argc; ++k) {
+                bool numeric = argv[k].value[0] >= '0' && argv[k].value[0] <= '9';
+                int n = numeric ? atoi(argv[k].value) : signal_number(argv[k].value);
+                if (numeric && n > 128) {
+                    n -= 128; // an exit status, 128 + the signal
+                }
+                if (numeric && !signal_name(n)) {
+                    n = -1;
+                }
+                if (n < 0) {
+                    tty_fprintln(stderr, "ncsh: kill: %s: invalid signal specification", argv[k].value);
+                    return EXIT_FAILURE;
+                }
+                if (numeric) {
+                    printf("%s\n", signal_name(n));
+                }
+                else {
+                    printf("%d\n", n);
+                }
+            }
+        }
+        else {
+            signal_list(stdout);
+        }
+        fflush(stdout);
+        return EXIT_SUCCESS;
+    }
+    if (i < argc && (!strcmp(argv[i].value, "-s") || !strcmp(argv[i].value, "-n"))) {
+        if (i + 1 >= argc || (sig = signal_number(argv[i + 1].value)) < 0) {
+            tty_fprintln(stderr, "ncsh: kill: %s: invalid signal specification", i + 1 < argc ? argv[i + 1].value : "");
+            return EXIT_FAILURE;
+        }
+        i += 2;
+    }
+    else if (i < argc && argv[i].value[0] == '-' && argv[i].value[1] && strcmp(argv[i].value, "--")) {
+        if ((sig = signal_number(argv[i].value + 1)) < 0) {
+            tty_fprintln(stderr, "ncsh: kill: %s: invalid signal specification", argv[i].value + 1);
+            return EXIT_FAILURE;
+        }
+        ++i;
+    }
+    if (i < argc && !strcmp(argv[i].value, "--")) {
+        ++i;
+    }
+    if (i >= argc) {
+        tty_fprintln(stderr, "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
+        return 2;
+    }
+
+    int status = EXIT_SUCCESS;
+    for (; i < argc; ++i) {
+        const char* target = argv[i].value;
+        if (target[0] == '%') {
+            Job* job = jobs_find_spec(&ex->sh->pcs, target, "kill");
+            if (!job || job_signal(job, sig)) {
+                if (job) {
+                    tty_fprintln(stderr, "ncsh: kill: %s: %s", target, strerror(errno));
+                }
+                status = EXIT_FAILURE;
+            }
+            else if (job->state == JOB_STOPPED && sig != SIGSTOP && sig != SIGTSTP && sig != SIGTTIN &&
+                     sig != SIGTTOU) {
+                (void)job_signal(job, SIGCONT); // like bash: a stopped job gets the signal when it continues
+                job->state = JOB_RUNNING;
+            }
+            continue;
+        }
         char* end;
-        long pid = strtol(argv[i].value, &end, 10);
-        if (*end || pid <= 0) {
-            tty_fprintln(stderr, "ncsh: wait: `%s': not a pid", argv[i].value);
-            status = 2;
+        long pid = strtol(target, &end, 10);
+        if (*end || end == target) {
+            tty_fprintln(stderr, "ncsh: kill: %s: arguments must be process or job IDs", target);
+            status = EXIT_FAILURE;
             continue;
         }
-        size_t j = 0;
-        while (j < pcs->job_number && pcs->pids[j] != (pid_t)pid) {
-            ++j;
+        if (kill((pid_t)pid, sig)) {
+            tty_fprintln(stderr, "ncsh: kill: (%ld) - %s", pid, strerror(errno));
+            status = EXIT_FAILURE;
         }
-        if (j == pcs->job_number) {
-            tty_fprintln(stderr, "ncsh: wait: pid %ld is not a child of this shell", pid);
-            status = 127;
-            continue;
-        }
-        status = exec_wait_pid((pid_t)pid);
-        for (size_t k = j; k + 1 < pcs->job_number; ++k) {
-            pcs->pids[k] = pcs->pids[k + 1];
-        }
-        --pcs->job_number;
     }
     return status;
 }
@@ -1737,6 +2302,24 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
             *status = exec_command(ex, argv + skip, argc - skip, NULL, NULL, 0, NULL, *scratch, false, true);
         }
     }
+    else if (!strcmp(name, "trap")) {
+        *status = exec_builtin_trap(ex, argv, argc);
+    }
+    else if (!strcmp(name, "jobs")) {
+        *status = exec_builtin_jobs(ex, argv, argc);
+    }
+    else if (!strcmp(name, "fg")) {
+        *status = exec_builtin_fg(ex, argv, argc, *scratch);
+    }
+    else if (!strcmp(name, "bg")) {
+        *status = exec_builtin_bg(ex, argv, argc);
+    }
+    else if (!strcmp(name, "disown")) {
+        *status = exec_builtin_disown(ex, argv, argc);
+    }
+    else if (!strcmp(name, "kill")) {
+        *status = exec_builtin_kill(ex, argv, argc);
+    }
     else if (!strcmp(name, "wait")) {
         *status = exec_builtin_wait(ex, argv, argc);
     }
@@ -1840,7 +2423,8 @@ static int exec_external(Exec* restrict ex, Str* restrict argv, size_t argc, Str
         }
         exec_argv(argv, argc, &scratch);
     }
-    int status = exec_wait_job(ex, &fg, &pid, 1);
+    Job_Source src = {.argv = argv, .argc = argc};
+    int status = exec_wait_job(ex, &fg, &pid, 1, &src, NULL, scratch);
     fg_end(ex, &fg);
     return status;
 }
@@ -1960,50 +2544,6 @@ static void xtrace(Exec* restrict ex, const char* restrict prefix, Str* restrict
     fflush(stderr);
 }
 
-/* exec_alias
- * The command name is an alias (and wasn't quoted): its words replace it.
- */
-static void exec_alias(Fields* restrict f, Str raw, Arena* restrict scratch)
-{
-    if (!f->count || word_needs_expansion(raw)) {
-        return;
-    }
-    Str alias = alias_check(f->strs[0]);
-    if (!alias.length || alias.length < 2) {
-        return;
-    }
-    // split the alias on blanks
-    size_t words = 0;
-    Str* parts = arena_malloc(scratch, alias.length + f->count + 1, Str);
-    const char* a = alias.value;
-    while (*a) {
-        while (*a == ' ' || *a == '\t') {
-            ++a;
-        }
-        if (!*a) {
-            break;
-        }
-        const char* start = a;
-        while (*a && *a != ' ' && *a != '\t') {
-            ++a;
-        }
-        size_t len = (size_t)(a - start);
-        char* w = arena_malloc(scratch, len + 1, char);
-        memcpy(w, start, len);
-        parts[words++] = (Str){.value = w, .length = len + 1};
-    }
-    if (!words) {
-        return;
-    }
-    for (size_t i = 1; i < f->count; ++i) {
-        parts[words++] = f->strs[i];
-    }
-    parts[words] = (Str){0};
-    f->strs = parts;
-    f->count = words;
-    f->cap = words + 1;
-}
-
 [[nodiscard]]
 static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool no_fork)
 {
@@ -2025,9 +2565,6 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
     }
     else if (!exec_expand_words(sh, n->cmd.words, n->cmd.count, &f, &scratch)) {
         return exec_expansion_failed(ex);
-    }
-    if (n->cmd.count) {
-        exec_alias(&f, n->cmd.words[0], &scratch);
     }
 
     if (!f.count) {
@@ -2139,7 +2676,8 @@ static int exec_pipeline(Exec* restrict ex, Node* restrict n, Arena scratch)
         close(prev_read);
     }
 
-    int status = pgid ? exec_wait_job(ex, &fg, pids, count) : EXIT_FAILURE;
+    Job_Source src = {.node = n};
+    int status = pgid ? exec_wait_job(ex, &fg, pids, count, &src, NULL, scratch) : EXIT_FAILURE;
     fg_end(ex, &fg);
     return status;
 }
@@ -2159,7 +2697,15 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
         if (job_control) {
             setpgid(0, 0);
         }
+        else { // no job control: an asynchronous command doesn't read the shell's stdin, like POSIX says
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd >= 0) {
+                dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
+        }
         signal_reset();
+        exec_traps_child(ex->sh);
         ex->forked = true;
         Node* child = n->one.child;
         int status = child->type == N_CMD ? exec_simple(ex, child, scratch, true) : exec_node(ex, child, scratch);
@@ -2170,12 +2716,9 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
         setpgid(pid, pid);
     }
     Processes* pcs = &ex->sh->pcs;
-    if (pcs->job_number < NCSH_MAX_PROCESSES) { // past the limit the job runs but isn't tracked
-        size_t job_number = ++pcs->job_number;
-        if (ex->sh->interactive && !ex->forked) {
-            tty_println("job [%zu] pid [%d]", job_number, pid);
-        }
-        pcs->pids[job_number - 1] = pid;
+    Job* job = jobs_add(pcs, job_control ? pid : 0, &pid, 1, ast_text(n->one.child, &scratch), JOB_RUNNING);
+    if (job && ex->sh->interactive && !ex->forked) {
+        tty_println("[%d] %d", job->number, pid); // like bash
     }
     ex->sh->last_bg_pid = pid;
     return EXIT_SUCCESS;
@@ -2197,9 +2740,11 @@ static int exec_subshell(Exec* restrict ex, Node* restrict n, Arena scratch)
         }
         ex->loop_depth = 0;
         int status = exec_node(ex, n->one.child, scratch);
-        exec_child_exit(status);
+        exec_exit_trap(ex->sh, scratch); // (trap ... EXIT; ...): when the subshell ends
+        exec_child_exit(ex->sh->exit_requested ? ex->sh->status : status);
     }
-    int status = exec_wait_job(ex, &fg, &pid, 1);
+    Job_Source src = {.node = n};
+    int status = exec_wait_job(ex, &fg, &pid, 1, &src, NULL, scratch);
     fg_end(ex, &fg);
     return status;
 }
@@ -2637,7 +3182,13 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     if (n->line) {
         ex->sh->lineno = n->line;
     }
+    if (trap_any) {
+        exec_traps_pending(ex, scratch);
+    }
     int status = exec_node_inner(ex, n, scratch);
+    if (trap_any) {
+        exec_traps_pending(ex, scratch);
+    }
 
     if (redirected) {
         redirs_restore(&save);
@@ -2652,10 +3203,15 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
         ex->sh->status = exec_status_normalize(status);
     }
 
-    // set -e: a failing command (not a list or a compound command, whose failure came from one) exits
-    if (status && ex->sh->opt.errexit && !ex->no_errexit && !exec_stopping(ex) &&
+    // trap ... ERR, and set -e: a failing command (not a list or a compound command, whose failure came from one)
+    if (status && !ex->no_errexit && !exec_stopping(ex) &&
         (n->type == N_CMD || n->type == N_PIPE || n->type == N_SUBSHELL || n->type == N_ARITH || n->type == N_COND)) {
-        ex->sh->exit_requested = true;
+        if (ex->sh->traps[TRAP_ERR].value) {
+            exec_trap_run(ex, TRAP_ERR, scratch);
+        }
+        if (ex->sh->opt.errexit) {
+            ex->sh->exit_requested = true;
+        }
     }
     return exec_status_normalize(status);
 }
@@ -2671,6 +3227,9 @@ static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Are
         tty_fprintln(stderr, "ncsh: input too long, the limit is %d characters", LEX_MAX_INPUT);
         return 2;
     }
+    if (ex->sh->interactive) {
+        interpreter_expand_aliases(&lexemes, &scratch);
+    }
     lexemes.line_base = line_base ? line_base : 1;
     Parser_Output parsed = parse(&lexemes, &scratch);
     if (parsed.parser_errno == PE_NOTHING) {
@@ -2683,11 +3242,25 @@ static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Are
     return exec_node(ex, parsed.root, scratch);
 }
 
+void exec_exit_trap(Shell* restrict shell, Arena scratch)
+{
+    if (!shell->traps[TRAP_EXIT].value) {
+        return;
+    }
+    // the shell's status stays, unless the trap runs exit N
+    Exec ex = {.sh = shell};
+    bool exiting = shell->exit_requested;
+    shell->exit_requested = false;
+    exec_trap_run(&ex, TRAP_EXIT, scratch);
+    shell->traps[TRAP_EXIT] = (Str){0}; // once
+    shell->exit_requested = exiting || shell->exit_requested;
+}
+
 int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch)
 {
     assert(root); assert(shell);
-    if (shell->pcs.job_number > 0) {
-        exec_check_background(&shell->pcs, shell->interactive);
+    if (jobs_count(&shell->pcs)) { // Done notices for background jobs, at the prompt like bash
+        jobs_notify(&shell->pcs, shell->interactive);
     }
 
     Exec ex = {.sh = shell};

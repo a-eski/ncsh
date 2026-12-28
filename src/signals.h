@@ -106,12 +106,8 @@ static void signal_reset()
     sigaction(SIGWINCH, &sa_dfl, NULL);
     sigaction(SIGPIPE, &sa_dfl, NULL);
 
-    struct sigaction sa_ign;
-    sa_ign.sa_handler = SIG_IGN;
-    sigemptyset(&sa_ign.sa_mask);
-    sa_ign.sa_flags = 0;
-
-    sigaction(SIGTSTP, &sa_ign, NULL);
-    sigaction(SIGTTIN, &sa_ign, NULL);
-    sigaction(SIGTTOU, &sa_ign, NULL);
+    // job control: Ctrl-Z stops the job, a background job reading or writing the terminal stops
+    sigaction(SIGTSTP, &sa_dfl, NULL);
+    sigaction(SIGTTIN, &sa_dfl, NULL);
+    sigaction(SIGTTOU, &sa_dfl, NULL);
 }

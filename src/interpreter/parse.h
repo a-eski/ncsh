@@ -153,3 +153,9 @@ Parser_Output parse(Lexemes* restrict lexemes, Arena* restrict scratch);
  */
 [[nodiscard]]
 Node* ast_copy(Node* restrict node, Arena* restrict arena);
+
+/* ast_text
+ * The command node is, as one line of shell text (allocated in arena): for jobs, and type printing a function.
+ */
+[[nodiscard]]
+char* ast_text(Node* restrict node, Arena* restrict arena);

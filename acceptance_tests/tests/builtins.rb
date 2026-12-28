@@ -135,7 +135,7 @@ def nothing_to_kill_test(row)
   assert_check_new_row(row)
   @tty.send_line('kill')
   row += 1
-  @tty.assert_row_like(row, 'nothing to kill')
+  @tty.assert_row_like(row, 'usage') # like bash: kill: usage: kill [-s sigspec ...
   row += 1
   test_passed('nothing to kill test')
   row
@@ -145,7 +145,7 @@ def kill_test(row)
   assert_check_new_row(row)
   @tty.send_line('kill 10000')
   row += 1
-  @tty.assert_row_like(row, 'could not kill')
+  @tty.assert_row_like(row, 'No such process') # like bash: kill: (10000) - No such process
   row += 1
   test_passed('kill test')
   row
