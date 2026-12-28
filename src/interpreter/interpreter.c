@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "../alias.h"
+#include "../coverage.h"
 #include "../defines.h" // used for macros like EXIT_FAILURE_CONTINUE
 #include "exec.h"
 #include "jobs.h"
@@ -326,6 +327,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         exec_exit_trap(shell, child_scratch);
         fflush(stdout);
         fflush(stderr);
+        coverage_dump();
         _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
     }
 
@@ -411,6 +413,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
         exec_exit_trap(shell, child_scratch);
         fflush(stdout);
         fflush(stderr);
+        coverage_dump();
         _exit(shell->status & 0xFF);
     }
     close(child_end);

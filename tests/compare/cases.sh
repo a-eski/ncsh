@@ -373,6 +373,80 @@ same 'while read l; do echo "got $l"; done < <(printf "1\n2\n"); mapfile -t arr 
 same 'echo x > >(cat); sleep 0.1; v=$(cat <(echo inner)); echo $v; echo "<(x)"'
 same 'paste <(printf "a\nb\n") <(printf "1\n2\n"); for i in 1 2 3; do cat <(echo $i); done; wc -l < <(seq 5)'
 
+# test and [ ]: file tests, comparisons, the POSIX rules by argument count, errors
+same 'touch f; ln -s f l; mkfifo p; chmod 600 f; [ -e f ] && [ -a f ] && [ -f f ] && [ -L l ] && [ -h l ] && [ -p p ] && [ -r f ] && [ -w f ] && [ ! -x f ] && [ ! -s f ] && echo files'
+same 'echo x > s; [ -s s ] && [ -O s ] && [ -G s ] && [ ! -u s ] && [ ! -g s ] && [ ! -k s ] && [ ! -b s ] && [ ! -c s ] && [ -c /dev/null ] && [ ! -S s ] && [ -d . ] && echo more'
+same 'touch -d "2020-01-01" old; touch new; [ new -nt old ] && [ old -ot new ] && [ new -nt nope ] && [ ! nope -nt new ] && [ new -ef new ] && [ ! new -ef old ] && echo times'
+same '[ a != b ] && [ a \< b ] && [ b \> a ] && [ 1 -ne 2 ] && [ " 3 " -eq 3 ] && [ -5 -lt 3 ] && [ +2 -ge 2 ] && echo compare'
+same '[ ! x ]; echo $?; [ ! "" ]; echo $?; [ x -a "" ]; echo $?; [ x -o "" ]; echo $?; [ \( x \) ]; echo $?; [ ! a = b ]; echo $?'
+same '[ \( a = a \) -a \( b = b -o c = d \) ] && echo grouped; [ ! \( a = b \) ] && echo not; [ a = a -o b ]; echo $?; [ "" -o "" -o x ]; echo $?'
+same '[ -t 0 ]; echo $?; [ -N nope ]; echo $?; [ -e nope ]; echo $?'
+same '[ a b ]; echo $?; [ a b c ]; echo $?; [ x -eq 1 ]; echo $?; [ 1 -eq y ]; echo $?; [ \( a ]; echo $?; test a b c d e; echo $?; [ a; echo $?; [ ]; echo $?'
+same 'touch -d "2020-01-01" old; touch new; [[ new -nt old && old -ot new && ! new -ef old ]] && echo cond-times; [[ -f new && ! -d new ]] && echo cond-files'
+same '[[ a < b && b > a && a != b ]] && echo cond; re="["; [[ x =~ $re ]]; echo $?; [[ ( a == a ) ]] && echo paren; [[ ! ( a == b ) || x ]] && echo orparen'
+same '[[ 3 -ne 4 && 2 -le 2 && 5 -ge 1 ]] && echo arith-ops; [[ -z "" && -n x ]] && echo zn; [[ x ]]; echo $?; [[ "" ]]; echo $?'
+
+# printf: escapes, %q, numbers, errors
+same 'printf "\a\b\e\f\r\v\"\?\x41|\101\n" | od -c | head -2'
+same 'printf "%q\n" "a\$b" "x'"'"'y" "" "*"; printf "%q" "new
+line"; echo'
+same 'printf "%f %.1f %e %G\n" 1 2.25 3 1e20; printf "%f\n" abc; echo $?; printf "%u\n" 18446744073709551615'
+same 'printf "%*.*s|\n" 6 2 abcdef; printf "%.*d\n" 4 7; printf "%-5d|%5x|%#o\n" 3 255 8; printf "%s %c %d|\n"'
+same 'printf "%z\n"; echo $?; printf; echo $?; printf -v; echo $?'
+same 'printf "%b\n" "a\tb\\\\c\0101" "\x41\c"; echo; printf "%s\n" "%d" | head -1'
+
+# type, command, ., source
+same 'type sh; command -v sh; command -v nosuch; echo $?; type nosuch 2>/dev/null; echo $?; command -V cd >/dev/null; echo $?'
+same 'f() { echo f; }; command f 2>/dev/null; echo $?; command -v f; command echo via-command; command -- echo dashes'
+same 'echo "echo sourced \$1; return 3; echo no" > s.sh; . ./s.sh arg; echo $?; PATH=.:$PATH; . s.sh other; . nosuch 2>/dev/null; echo $?; .; echo $?'
+same 'echo "x=from_file" > v.sh; source ./v.sh; echo $x; echo "return 7" > r.sh; . ./r.sh; echo $?'
+
+# read, declare, export, readonly
+same 'printf "a:b:c\n" | { IFS=: read x y; echo "$x|$y"; }; printf "  a  b  \n" | { read -r x; echo "[$x]"; }; read -z 2>/dev/null; echo $?'
+same 'printf "x\\\\\n y\n" | { read v; echo "[$v]"; }; printf "1 2 3\n" | { read a b c d; echo "$a|$b|$c|$d"; }; printf "a,,b\n" | { IFS=, read x y z; echo "[$x][$y][$z]"; }'
+same 'read 1bad <<< x; echo $?; read -p "prompt" v <<< typed; echo "$v"; read -r -- dd <<< dashes; echo $dd'
+same 'declare -x DX=1; sh -c "echo \$DX"; declare +x DX; sh -c "echo [\$DX]"; declare -z x 2>/dev/null; echo $?; declare 1x=2 2>/dev/null; echo $?; declare -p nosuch 2>/dev/null; echo $?'
+same 'f() { declare -g G=global; local L=1; declare -p L; }; f; echo $G; local outside 2>/dev/null; echo $?'
+same 'readonly A=1; readonly -p | grep -c "A="; export E1=e; export -p | grep -c "E1="; export 1bad 2>/dev/null; echo $?'
+same 'declare -a da; declare -p da; declare -r -x RX=1; declare -p RX; typeset T=t; echo $T'
+
+# mapfile, kill, jobs options and errors
+same 'mapfile -q x 2>/dev/null; echo $?; mapfile -t 1bad < /dev/null 2>/dev/null; echo $?; mapfile -t -u 3 fromfd 3< <(printf "a\nb\n"); echo ${fromfd[1]}'
+same 'sleep 5 & kill -n 9 $!; wait $!; echo $?; kill abc 2>/dev/null; echo $?; kill 2147483647 2>/dev/null; echo $?; kill -l 999 2>/dev/null; echo $?; kill 2>/dev/null; echo $?'
+same 'sleep 0.3 & jobs -p | grep -c .; jobs -z 2>/dev/null; echo $?; jobs %1 | tr -s " "; jobs %9 2>/dev/null; wait; echo $?'
+
+# redirections: large here-documents, errors, file descriptors
+same 'x=$(printf "%070000d" 0); cat <<EOF | wc -c
+$x
+EOF'
+same 'x=$(printf "%070000d" 0); cat <<< "$x" | wc -c'
+same 'echo a 2>&9; echo $?; echo b >&both.txt; cat both.txt; exec 3<> rw; echo hi >&3; exec 3>&-; cat rw'
+same 'cat < nofile 2>/dev/null; echo $?; echo x > /nonexistent/f 2>/dev/null; echo $?; { echo out; echo err >&2; } 3>&1 1>&2 2>&3 2>/dev/null'
+same 'echo a 1>&- 2>/dev/null; echo $?; cat 0<&- 2>/dev/null; echo $?; echo x >> app; echo y >> app; cat app'
+
+# set -x output, PS4
+same '{ set -x; X="a b"; echo $X "c d" '"'"'e'"'"'; f() { :; }; f 1; ((1+1)); [[ x ]]; for i in 1; do :; done; } 2>&1'
+same '{ PS4=">> "; set -x; echo traced; } 2>&1'
+
+# expansion edges: bad substitutions, lists, ANSI-C escapes, indirection
+same 'echo ${x!}; echo after'
+same 'echo ${}; echo after'
+same 'set -- a b; echo ${@:-def} ${*:+alt}; set --; echo ${@:-def} "[${*:+alt}]"; a=(x); echo ${a[@]:+set}'
+same 'x=abc; echo ${x:2:-10}; echo after'
+same 'echo $'"'"'\cA\cz\c?'"'"' | od -c | head -1; echo $'"'"'\x4G\q\'"'"''"'"' | od -c | head -1'
+same 'echo ${!nosuch}; echo after'
+same 'v=x; x=y; y=z; echo ${!v} ${!v:-d}'
+same 'echo {a,"b,c"}d {"{x,y}"} \{a,b}'
+same 'x=1; echo $((x)) ${#}; sleep 0.1 & echo $! | grep -c .; wait; echo $-'
+
+# set, unset, cd, shift, alias in scripts
+same 'set -o | grep -E "^(errexit|nounset|pipefail|xtrace) "; set +o | grep -E "o (errexit|pipefail)$"'
+same 'set -q 2>/dev/null; echo $?; set -o nosuch 2>/dev/null; echo $?; set -e -u; echo $-; set +eu; echo "[$-]"'
+same 'unset -f nosuchf; echo $?; x=1; unset -v x; echo "[$x]"; unset -q 2>/dev/null; echo $?; readonly r=1; unset r 2>/dev/null; echo $?'
+same 'cd; pwd | grep -c home; unset HOME; cd 2>/dev/null; echo $?; cd - 2>/dev/null; echo $?; cd /nonexistent 2>/dev/null; echo $?'
+same 'set -- a b; shift 5; echo $?; shift x 2>/dev/null; echo $?; shift 2; echo $#'
+same 'alias x="echo aliased"; alias x; alias | grep -c x=; x 2>/dev/null; echo $?; unalias x; unalias nosuch 2>/dev/null; echo $?; alias nosuch 2>/dev/null; echo $?'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'

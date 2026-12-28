@@ -427,6 +427,10 @@ static int builtins_exit([[maybe_unused]] Str* strs)
 static int builtins_echo(Str* restrict strs)
 {
     assert(strs && *strs->value);
+    if (fcntl(vm_output_fd, F_GETFD) == -1) { // echo a >&-: like bash, a write error
+        tty_fprintln(stderr, "ncsh: echo: write error: %s", strerror(errno));
+        return EXIT_FAILURE;
+    }
     Str* args = strs + 1;
     if (!args || !args->value) {
         tty_dsend(vm_output_fd, &tcaps.newline); // not stdout: echo a | cat writes to the pipe
@@ -1194,7 +1198,7 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
     if (argc > 1) {
         if (!estrisnum(argv[1]) || argv[1].value[0] == '-') {
             tty_fprintln(stderr, "ncsh: shift: %s: numeric argument required", argv[1].value);
-            return 2;
+            return EXIT_FAILURE; // like bash
         }
         n = (size_t)strtoul(argv[1].value, NULL, 10);
     }

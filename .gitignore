@@ -33,3 +33,7 @@ src/ttyio/*
 acceptance_tests/ncsh_history
 acceptance_tests/ncsh_history_test
 acceptance_tests/_z_database.bin
+*.gcov
+*.gcda
+*.gcno
+__pycache__/

@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Interactive end to end tests: ncsh runs in a pseudo-terminal, like at a prompt.
+
+Covers what only the interactive shell does: the rc file, aliases, continuation lines (> prompt), job control
+(Ctrl-Z, jobs, fg, bg, kill %1, Done notices) and traps at the prompt. Scripts are covered by
+tests/noninteractive_tests.sh and tests/compare, the line editor by the acceptance tests.
+
+Usage: tests/interactive_tests.py [path to ncsh]
+"""
+
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import sys
+import tempfile
+import termios
+import time
+
+NCSH = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "./bin/ncsh")
+PROMPT = "❱ "
+CONTINUATION = "> "
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[()][A-Z0-9]|\r")
+
+RC = """# new style: a script
+alias ll='echo LL | tr L l'
+alias sudo2='echo sudo2 '
+alias inner='echo inner'
+export RC_VAR=from_rc
+greet() { echo "hi $1"; }
+# the older format still works
+ALIAS oldstyle=echo old style
+PATH+=/opt/ncsh-interactive-test
+"""
+
+
+class Shell:
+    def __init__(self, home):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            env = {"HOME": home, "TERM": "xterm", "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "LANG": "C.UTF-8"}
+            os.chdir(home)
+            os.execve(NCSH, ["ncsh"], env)
+        # a window size like a real terminal: without one the line editor asks for the cursor position on every
+        # redraw, and keys typed ahead of the answer get mixed up with it
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+        self.out = ""
+        self.read_until(lambda text: text.count(PROMPT) >= 1, 5)
+
+    def _read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return False
+        try:
+            data = os.read(self.fd, 65536)
+        except OSError:
+            return False
+        if not data:
+            return False
+        # bestline asks for the cursor position: answer it
+        for _ in range(data.count(b"\x1b[6n")):
+            os.write(self.fd, b"\x1b[1;1R")
+        self.out += data.decode(errors="replace")
+        return True
+
+    def drain(self, quiet=0.15):
+        """Read until nothing arrives for quiet seconds: redraws of the prompt are done."""
+        while self._read(quiet):
+            pass
+
+    def read_until(self, done, timeout, quiet=0.15):
+        """Read until done(text) holds and then nothing more arrives for quiet seconds."""
+        end = time.time() + timeout
+        start = len(self.out)
+        while time.time() < end:
+            if done(ANSI.sub("", self.out[start:])):
+                if not self._read(quiet):
+                    break
+                continue
+            self._read(0.05)
+        return ANSI.sub("", self.out[start:])
+
+    @staticmethod
+    def _after_newline_has(text, wait_for):
+        newline = text.find("\n")
+        return newline >= 0 and wait_for in text[newline:]
+
+    def send(self, line, wait_for=PROMPT, timeout=5):
+        """Send a line, return what's printed up to the next prompt (wait_for)."""
+        self.drain()
+        os.write(self.fd, line.encode() + b"\r")
+        return self.read_until(lambda t: self._after_newline_has(t, wait_for), timeout)
+
+    def key(self, byte, wait_for=PROMPT, timeout=5):
+        os.write(self.fd, bytes([byte]))
+        return self.read_until(lambda t: wait_for in t, timeout)
+
+    def close(self):
+        try:
+            os.write(self.fd, b"exit\r")
+            time.sleep(0.2)
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+
+
+passed = 0
+failed = 0
+
+
+def check(name, output, *expected, absent=()):
+    global passed, failed
+    missing = [e for e in expected if e not in output]
+    present = [a for a in absent if a in output]
+    if missing or present:
+        failed += 1
+        print(f"FAILED: {name}")
+        for m in missing:
+            print(f"  expected: {m!r}")
+        for p in present:
+            print(f"  not expected: {p!r}")
+        print(f"  output: {output!r}")
+    else:
+        passed += 1
+
+
+def main():
+    home = tempfile.mkdtemp(prefix="ncsh-interactive-")
+    os.makedirs(os.path.join(home, ".config", "ncsh"))
+    with open(os.path.join(home, ".config", "ncsh", "ncshrc"), "w") as f:
+        f.write(RC)
+    sh = Shell(home)
+    try:
+        # the rc file
+        check("rc alias", sh.send("ll"), "ll")
+        check("rc export", sh.send("echo $RC_VAR"), "from_rc")
+        check("rc function", sh.send("greet you"), "hi you")
+        check("rc old ALIAS line", sh.send("oldstyle"), "old style")
+        check("rc old PATH+= line", sh.send("echo $PATH"), "/opt/ncsh-interactive-test")
+
+        # aliases
+        check("alias with a trailing blank", sh.send("sudo2 inner"), "sudo2 echo inner")
+        check("alias defined at the prompt", sh.send("alias up='echo abc | tr a-z A-Z'; true"), PROMPT)
+        check("alias with a pipe", sh.send("up"), "ABC")
+        check("alias listing", sh.send("alias up"), "alias up='echo abc | tr a-z A-Z'")
+        check("alias not in argument position", sh.send("echo up"), "up", absent=("ABC",))
+        check("quoted alias name", sh.send("'up'"), "command not found")
+        # like bash, the whole line is read (and its aliases expanded) before any of it runs: unalias takes effect
+        # on the next line
+        check("unalias takes effect on the next line", sh.send("unalias up; up"), "ABC")
+        check("unalias", sh.send("up"), "command not found")
+        check("alias in eval", sh.send("eval ll"), "ll")
+
+        # continuation lines
+        out = sh.send("if true", wait_for=CONTINUATION)
+        out += sh.send("then echo multi", wait_for=CONTINUATION)
+        check("continuation of if", out + sh.send("fi"), "multi")
+        out = sh.send("echo 'open", wait_for=CONTINUATION)
+        check("continuation of a quote", out + sh.send("close'"), "open\nclose")
+        out = sh.send("echo piped |", wait_for=CONTINUATION)
+        check("continuation after |", out + sh.send("cat"), "piped")
+        out = sh.send("cat <<EOF", wait_for=CONTINUATION)
+        out += sh.send("here doc", wait_for=CONTINUATION)
+        check("continuation of a here-document", out + sh.send("EOF"), "here doc")
+        out = sh.send("f() {", wait_for=CONTINUATION)
+        out += sh.send("echo in f", wait_for=CONTINUATION)
+        check("continuation of a function", out + sh.send("}; f"), "in f")
+        # a command typed over several lines is one line in the history, like bash
+        sh.drain()
+        os.write(sh.fd, b"\x1b[A")  # up: the function above
+        time.sleep(0.3)
+        check("multi-line command in the history", sh.send(""), "f() { echo in f; }; f", "in f")
+        out = sh.send("for i in 1 2; do", wait_for=CONTINUATION)
+        out += sh.send("echo i$i", wait_for=CONTINUATION)
+        out += sh.send("done")
+        sh.drain()
+        os.write(sh.fd, b"\x1b[A")
+        time.sleep(0.3)
+        check("multi-line loop in the history", sh.send(""), "for i in 1 2; do echo i$i; done", "i2")
+        check("syntax error at the prompt", sh.send("fi"), "syntax error")
+        check("status after a syntax error", sh.send("echo $?"), "2")
+
+        # job control
+        sh.drain()
+        os.write(sh.fd, b"sleep 30\r")
+        time.sleep(0.5)
+        check("Ctrl-Z stops the job", sh.key(26), "[1]+  Stopped                 sleep 30")
+        check("status of a stopped job", sh.send("echo $?"), "148")
+        check("jobs", sh.send("jobs"), "[1]+  Stopped                 sleep 30")
+        check("jobs -l", sh.send("jobs -l"), "[1]+ ")
+        check("bg", sh.send("bg"), "[1]+ sleep 30 &")
+        check("jobs running", sh.send("jobs"), "Running                 sleep 30 &")
+        check("kill %1", sh.send("kill %1; sleep 0.2; jobs"), "Terminated              sleep 30")
+        check("background job", sh.send("sleep 0.2 &"), "[1] ")
+        time.sleep(0.5)
+        check("Done notice", sh.send("echo after"), "[1]+  Done                    sleep 0.2")
+        sh.drain()
+        os.write(sh.fd, b"cat\r")
+        time.sleep(0.5)
+        check("Ctrl-Z on cat", sh.key(26), "Stopped")
+        sh.drain()
+        os.write(sh.fd, b"fg\r")
+        out = sh.read_until(lambda t: "cat" in t[t.find("\n"):], 5)
+        os.write(sh.fd, b"back in cat\r")
+        out += sh.read_until(lambda t: t.count("back in cat") >= 2, 5)
+        check("fg", out + sh.key(4), "back in cat")
+        check("no jobs left", sh.send("jobs; echo none"), "none", absent=("Stopped",))
+        check("disown", sh.send("sleep 5 & disown; jobs; echo empty"), "empty", absent=("Running",))
+        check("kill a job by name", sh.send("sleep 7 & kill %sleep; wait; echo killed"), "killed")
+        check("wait for a job", sh.send("(exit 4) & wait %1; echo $?"), "4")
+        check("fg without jobs", sh.send("fg"), "no such job")
+
+        # traps and signals at the prompt
+        check("trap at the prompt", sh.send("trap 'echo trapped' USR1; kill -USR1 $$"), "trapped")
+        check("trap -p", sh.send("trap -p USR1"), "trap -- 'echo trapped' SIGUSR1")
+        check("Ctrl-C at the prompt keeps the shell", sh.key(3) + sh.send("echo alive"), "alive")
+        sh.drain()
+        os.write(sh.fd, b"sleep 30\r")
+        time.sleep(0.5)
+        check("Ctrl-C ends the foreground job", sh.key(3) + sh.send("echo $?"), "130")
+
+        # the rest of the language at the prompt
+        check("arrays", sh.send("a=(x 'y z'); echo ${#a[@]} \"${a[1]}\""), "2 y z")
+        check("associative arrays", sh.send("declare -A m=([k]=v); echo ${m[k]}"), "v")
+        check("process substitution", sh.send("cat <(echo procsub)"), "procsub")
+        check("type of a function", sh.send("type greet"), "greet () { echo \"hi $1\"; }")
+        check("exit status", sh.send("false; echo $?"), "1")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+    print(f"interactive tests: {passed} passed, {failed} failed")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

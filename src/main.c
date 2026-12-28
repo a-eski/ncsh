@@ -209,6 +209,95 @@ void ac_add_when_history_expanded(const char *in, int n) {
  * Called on startup to allocate memory related to the shells lifetime.
  * Returns: exit result, EXIT_SUCCESS or EXIT_FAILURE
  */
+/* history_join_lines
+ * A command typed over several lines as one line: a newline becomes "; ", or a space after a word or operator that
+ * takes a command next (then, do, {, |, && ...). Newlines in quotes or here-documents can't be joined: then the text
+ * is kept as typed and joinable is false.
+ */
+[[nodiscard]]
+static char* history_join_lines(const char* restrict text, bool* restrict joinable, Arena* restrict scratch)
+{
+    size_t len = strlen(text);
+    char* out = arena_malloc(scratch, len * 2 + 1, char);
+    size_t n = 0;
+    char quote = 0;
+    *joinable = !strstr(text, "<<");
+    for (size_t i = 0; i < len && *joinable; ++i) {
+        char c = text[i];
+        if (quote) {
+            if (c == '\n') {
+                *joinable = false;
+            }
+            if (c == '\\' && quote != '\'' && i + 1 < len) {
+                out[n++] = c;
+                c = text[++i];
+            }
+            else if (c == quote) {
+                quote = 0;
+            }
+            out[n++] = c;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+            quote = c;
+            out[n++] = c;
+            continue;
+        }
+        if (c == '\\' && i + 1 < len) {
+            out[n++] = c;
+            out[n++] = text[++i];
+            continue;
+        }
+        if (c != '\n') {
+            out[n++] = c;
+            continue;
+        }
+        while (n && (out[n - 1] == ' ' || out[n - 1] == '\t')) {
+            --n;
+        }
+        if (!n) {
+            continue;
+        }
+        size_t w = n;
+        while (w && out[w - 1] != ' ' && out[w - 1] != '\t' && out[w - 1] != ';') {
+            --w;
+        }
+        const char* last = out + w;
+        size_t last_len = n - w;
+        static const char* continues[] = {"then", "do", "else", "elif", "{", "(", "|", "&&", "||", ";", "&", "in"};
+        bool space = false;
+        for (size_t k = 0; k < sizeof(continues) / sizeof(continues[0]); ++k) {
+            size_t klen = strlen(continues[k]);
+            if ((last_len == klen && !memcmp(last, continues[k], klen)) ||
+                (klen <= 2 && strchr("|&;({", continues[k][0]) && n && out[n - 1] == continues[k][klen - 1] &&
+                 klen == 1)) {
+                space = true;
+            }
+        }
+        if (n >= 2 && (!memcmp(out + n - 2, "&&", 2) || !memcmp(out + n - 2, "||", 2))) {
+            space = true;
+        }
+        if (space) {
+            out[n++] = ' ';
+        }
+        else {
+            out[n++] = ';';
+            out[n++] = ' ';
+        }
+        while (i + 1 < len && (text[i + 1] == ' ' || text[i + 1] == '\t')) { // the next line's indentation
+            ++i;
+        }
+    }
+    if (!*joinable) {
+        return (char*)text;
+    }
+    while (n && (out[n - 1] == ' ' || out[n - 1] == ';')) {
+        --n;
+    }
+    out[n] = 0;
+    return out;
+}
+
 /* rc_translate_line
  * Lines in the older ncshrc format become shell commands: PATH+=DIR adds DIR to PATH, ALIAS NAME=VALUE defines an
  * alias. Returns: the line to run (allocated in scratch), or the line itself.
@@ -602,8 +691,10 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     const char* name = command ? "-c" : file ? file : "stdin";
     char* buffer = NULL;
     Script script;
+    char invocation = 0;
     if (command) {
         script = script_init((Str){.value = (char*)command, .length = strlen(command)});
+        invocation = 'c';
     }
     else if (file) {
         int fd = open(file, O_RDONLY | O_CLOEXEC);
@@ -625,6 +716,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     else {
         // stdin is read as the script runs: commands in it can read the lines after them (read, cat)
         script = script_init_fd(STDIN_FILENO);
+        invocation = 's';
     }
 
     Shell shell = {0};
@@ -636,6 +728,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     }
 
     shell.interactive = false;
+    shell.invocation = invocation;
     // signals the shell was started with ignored stay ignored, and trap shows them, like bash (CI runners start
     // processes with SIGPIPE ignored)
     for (int sig = 1; sig < 64; ++sig) {
@@ -760,8 +853,17 @@ int main(int argc, char** argv, char** envp)
             break;
         }
 
-        bestlineHistoryAdd(shell.input.buffer);
-        ac_add(shell.input.buffer, shell.input.pos, shell.input.autocompletions_tree, &shell.arena);
+        // a command typed over several lines goes in the history as one line, like bash: the line editor shows one
+        // line, and history entries and ghost text with newlines in them confuse it
+        char* history_text = shell.input.buffer;
+        bool joinable = true;
+        if (strchr(history_text, '\n')) {
+            history_text = history_join_lines(history_text, &joinable, &shell.scratch);
+        }
+        bestlineHistoryAdd(history_text);
+        if (joinable) {
+            ac_add(history_text, strlen(history_text) + 1, shell.input.autocompletions_tree, &shell.arena);
+        }
         shell.input.pos = 0;
         free(shell.input.buffer);
     }

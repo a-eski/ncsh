@@ -178,15 +178,32 @@ check:
 	make test_parse
 	make test_arith
 	make test_exec
+	make test_jobs
+	make test_vars
 	make test_env
 	make test_conf
 	make test_z
 	make test_ncsh_bash
 	make test_noninteractive
 	make test_compare
+	make test_interactive
 .PHONY: c
 c:
 	make check
+
+# Line coverage of the unit and end to end tests together (gcc, gcov): tests/coverage/coverage.sh
+.PHONY: coverage
+coverage:
+	./tests/coverage/coverage.sh
+	rm -f obj/*.o obj/*.d obj/*.gcda obj/*.gcno $(target)
+
+# Interactive end to end tests: ncsh in a pseudo-terminal (rc file, aliases, continuation lines, job control, traps)
+.PHONY: test_interactive
+test_interactive:
+	make debug
+	python3 ./tests/interactive_tests.py ./bin/ncsh
+ti:
+	make test_interactive
 
 # Run User Acceptance Tests
 .PHONY: acceptance_tests
@@ -391,8 +408,22 @@ ths:
 test_exec:
 	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/exec_tests.c -o ./bin/exec_tests
 	./bin/exec_tests
+
+# Run job table tests
+.PHONY: test_jobs
+test_jobs:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/jobs_tests.c -o ./bin/jobs_tests
+	./bin/jobs_tests
+
+# Run variable, array and associative array tests
+.PHONY: test_vars
+test_vars:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/vars_tests.c -o ./bin/vars_tests
+	./bin/vars_tests
 tex:
 	make test_exec
+	make test_jobs
+	make test_vars
 
 # Run environment tests
 test_env:

@@ -35,6 +35,8 @@ nvim .
 gcc main.c -o prog
 ```
 
+A command typed over several lines (an `if`, a loop, a function) is saved as one line, like bash: `for i in 1 2; do echo $i; done`.
+
 You can add entries to history or remove entries from history. Typing 'history' displays the history.
 
 If spaces included, surround with any type of quotes.

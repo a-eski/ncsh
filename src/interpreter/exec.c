@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "../alias.h"
+#include "../coverage.h"
 #include "../defines.h"
 #include "../signals.h"
 #include "../ttyio/ttyio.h"
@@ -1095,6 +1096,7 @@ static void exec_child_exit(int status)
 {
     fflush(stdout);
     fflush(stderr);
+    coverage_dump();
     _exit(exec_status_normalize(status));
 }
 
@@ -1111,6 +1113,7 @@ static void exec_argv(Str* restrict argv, size_t argc, Arena* restrict scratch)
 #ifdef NCSH_FUZZ_NO_EXEC
     _exit(127); // fuzzers run their input: never as commands on the machine
 #else
+    coverage_dump();
     execvp(*args, args);
     int exec_errno = errno;
     // not found in PATH (an entry that isn't a directory gives ENOTDIR), like bash
@@ -1950,7 +1953,7 @@ static void print_declaration(Shell* restrict sh, Str name, Var* restrict v)
     }
     flags[f] = 0;
     printf("declare -%s %s", flags, name.value);
-    if (v && v->type == V_ARRAY) {
+    if (v && v->type == V_ARRAY && v->val.a->count) { // an empty one is just declare -a name
         fputs("=(", stdout);
         Array* a = v->val.a;
         for (size_t i = 0; i < a->count; ++i) {
@@ -3386,8 +3389,21 @@ static int exec_node_inner(Exec* restrict ex, Node* restrict n, Arena scratch)
         return v ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     case N_COND:
-        if (ex->sh->opt.xtrace) {
-            xtrace(ex, "[[", NULL, NULL, 0, n->cond.words, n->cond.count, " ]]", scratch);
+        if (ex->sh->opt.xtrace) { // the words expanded, and a lone word as -n word, like bash
+            size_t count = n->cond.count;
+            Str* shown = arena_malloc(&scratch, count + 2, Str);
+            size_t k = 0;
+            if (count == 1) {
+                shown[k++] = Str_Lit("-n");
+            }
+            for (size_t w = 0; w < count; ++w) {
+                const char* raw = n->cond.words[w].value;
+                bool op = !strcmp(raw, "&&") || !strcmp(raw, "||") || !strcmp(raw, "!") || !strcmp(raw, "(") ||
+                          !strcmp(raw, ")") || test_is_unary(raw) || test_is_binary(raw) || !strcmp(raw, "=~");
+                Str* e = op ? NULL : word_expand_str(n->cond.words[w], WF_NONE, ex->sh, &scratch);
+                shown[k++] = e ? *e : n->cond.words[w];
+            }
+            xtrace(ex, "[[", NULL, NULL, 0, shown, k, " ]]", scratch);
         }
         return exec_cond(ex, n, scratch);
     case N_FUNC:

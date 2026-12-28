@@ -140,6 +140,7 @@ typedef struct Shell {
     __pid_t pgid;
 
     bool interactive;   // job control, history, z, and the rc file only in interactive mode
+    char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
 

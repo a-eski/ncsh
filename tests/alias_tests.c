@@ -1,4 +1,6 @@
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "../src/alias.h"
 #include "etest.h"
@@ -99,6 +101,70 @@ void alias_add_then_delete_test()
     eassert(result.value == NULL);
 }
 
+// what fn prints to a file descriptor
+static char* captured(void (*fn)(int fd, void* arg), void* arg)
+{
+    static char buf[1024];
+    int fds[2];
+    if (pipe(fds)) {
+        return NULL;
+    }
+    fn(fds[1], arg);
+    close(fds[1]);
+    ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+    close(fds[0]);
+    buf[n > 0 ? n : 0] = 0;
+    return buf;
+}
+
+static void print_one(int fd, void* name)
+{
+    alias_print_one(fd, *(Str*)name);
+}
+
+static void print_all(int fd, [[maybe_unused]] void* arg)
+{
+    alias_print(fd);
+}
+
+void alias_set_replaces_test()
+{
+    alias_delete();
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), ar);
+    alias_set(Str_Lit("ll"), Str_Lit("ls -la"), ar);
+    Str result = alias_check(Str_Lit("ll"));
+    eassert(result.value && !strcmp(result.value, "ls -la"));
+}
+
+void alias_remove_by_name_test()
+{
+    alias_delete();
+    alias_set(Str_Lit("g"), Str_Lit("git"), ar);
+    eassert(!alias_remove(Str_Lit("git"))); // the value isn't a name
+    eassert(alias_check(Str_Lit("g")).value);
+    eassert(alias_remove(Str_Lit("g")));
+    eassert(!alias_check(Str_Lit("g")).value);
+    eassert(!alias_remove(Str_Lit("g")));
+}
+
+void alias_print_one_quotes_test()
+{
+    alias_delete();
+    alias_set(Str_Lit("q"), Str_Lit("echo it's"), ar);
+    Str name = Str_Lit("q");
+    eassert(!strcmp(captured(print_one, &name), "alias q='echo it'\\''s'\n"));
+    Str missing = Str_Lit("nosuch");
+    eassert(!alias_print_one(STDOUT_FILENO, missing));
+}
+
+void alias_print_all_test()
+{
+    alias_delete();
+    alias_set(Str_Lit("a"), Str_Lit("echo a"), ar);
+    alias_set(Str_Lit("b"), Str_Lit("echo b"), ar);
+    eassert(!strcmp(captured(print_all, NULL), "alias a='echo a'\nalias b='echo b'\n"));
+}
+
 void alias_tests()
 {
     ARENA_TEST_SETUP;
@@ -114,6 +180,10 @@ void alias_tests()
     etest_run(alias_add_new_then_check_alias_found_multiple_chars_test);
     etest_run(alias_add_then_remove_test);
     etest_run(alias_add_then_delete_test);
+    etest_run(alias_set_replaces_test);
+    etest_run(alias_remove_by_name_test);
+    etest_run(alias_print_one_quotes_test);
+    etest_run(alias_print_all_test);
 
     etest_finish();
 

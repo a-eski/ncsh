@@ -275,13 +275,18 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
         case '-': { // the set options that are on
             char flags[16];
             size_t f = 0;
+            // in bash's order: h (command hashing) and B (brace expansion) are always on in bash and ncsh
             if (sh->opt.allexport) flags[f++] = 'a';
             if (sh->opt.errexit) flags[f++] = 'e';
             if (sh->opt.noglob) flags[f++] = 'f';
+            flags[f++] = 'h';
             if (sh->interactive) flags[f++] = 'i';
+            if (sh->interactive) flags[f++] = 'm';
             if (sh->opt.nounset) flags[f++] = 'u';
             if (sh->opt.xtrace) flags[f++] = 'x';
+            flags[f++] = 'B';
             if (sh->opt.noclobber) flags[f++] = 'C';
+            if (sh->invocation) flags[f++] = sh->invocation;
             *value = word_str_dup_n(flags, f, ctx->scratch);
             return true;
         }
