@@ -968,6 +968,11 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
                 (void)vars_unset(shell, name);
                 continue;
             }
+            Assoc* m = vars_assoc_get(shell->vars, name);
+            if (m) { // unset 'm[key]': the key as it is
+                assoc_unset(m, sub, &shell->arena);
+                continue;
+            }
             Array* arr = vars_array_get(shell->vars, name);
             int64_t idx;
             if (!word_arith(sub, shell, scratch, &idx)) {
@@ -1086,6 +1091,14 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
             }
             if (var->type == V_NUM) {
                 tty_dprint(vm_output_fd, "%s=%d\n", shell->vars->keys[k].value, var->val.n.value.i);
+            }
+            else if (var->type == V_ASSOC) { // name=([key]="value" )
+                Assoc* m = var->val.m;
+                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                for (size_t e = 0; e < m->count; ++e) {
+                    tty_dprint(vm_output_fd, "[%s]=\"%s\" ", m->keys[e].value, m->vals[e].value);
+                }
+                tty_dprint(vm_output_fd, ")\n");
             }
             else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
                 Array* arr = var->val.a;

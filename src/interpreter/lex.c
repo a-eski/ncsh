@@ -924,6 +924,16 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
                 continue;
             }
 
+            // <(cmd) and >(cmd): process substitution, part of a word like $(cmd) (bash)
+            if ((c == LT || c == GT) && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN) {
+                lx.word_expands = true;
+                word_add(&lx, c);
+                word_add(&lx, O_PARAN);
+                lx.pos += 2;
+                scan_nested(&lx, O_PARAN, C_PARAN);
+                continue;
+            }
+
             // NAME=( ... ): an array assignment, the list is part of the word (also after local and declare)
             if (c == O_PARAN && lx.word_started && lx.word_len &&
                 lex_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {

@@ -181,8 +181,10 @@ ncsh < script.sh                   # run a script from stdin
 
 * Job control like bash: Ctrl-Z, `jobs`, `fg`, `bg`, `kill %1`, `wait %1`. `trap` for signals, `EXIT` and `ERR`.
 
-Known limitations (being worked on, see [BASH_PARITY.md](BASH_PARITY.md)): associative arrays, `mapfile`, process
-substitution, and extglob.
+* Associative arrays (`declare -A`), `mapfile`/`readarray`, and process substitution (`<(cmd)`, `>(cmd)`) work like
+  bash.
+
+Known limitations (see [BASH_PARITY.md](BASH_PARITY.md)): extglob, and quoted parts of a `[[ =~ ]]` regex.
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
 Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.

@@ -365,3 +365,76 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
     buf[len] = 0;
     return (Str){.value = buf, .length = len + 1};
 }
+
+Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output, Arena* restrict scratch)
+{
+    if (shell->procsub_count >= sizeof(shell->procsub_fds) / sizeof(shell->procsub_fds[0])) {
+        tty_fprintln(stderr, "ncsh: too many process substitutions in one command");
+        return Str_Lit("/dev/null");
+    }
+    int fds[2];
+    if (pipe(fds) == -1) {
+        tty_perror("ncsh: process substitution: pipe");
+        return Str_Lit("/dev/null");
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        tty_perror("ncsh: process substitution: fork");
+        close(fds[0]);
+        close(fds[1]);
+        return Str_Lit("/dev/null");
+    }
+    // <(cmd): cmd writes to the pipe, the command reads /dev/fd/N. >(cmd): the other way around
+    int shell_end = output ? fds[1] : fds[0];
+    int child_end = output ? fds[0] : fds[1];
+    if (pid == 0) {
+        close(shell_end);
+        dup2(child_end, output ? STDIN_FILENO : STDOUT_FILENO);
+        close(child_end);
+        for (size_t i = 0; i < shell->procsub_count; ++i) { // the parent's other substitutions aren't its own
+            close(shell->procsub_fds[i]);
+        }
+        shell->procsub_count = 0;
+        shell->interactive = false;
+        shell->exit_requested = false;
+        jobs_clear(&shell->pcs);
+        for (size_t t = 0; t < sizeof(shell->traps) / sizeof(shell->traps[0]); ++t) {
+            if (shell->traps[t].length > 1) {
+                shell->traps[t] = (Str){0};
+            }
+        }
+        Arena child_scratch = *scratch;
+        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
+        (void)interpreter_run_source(shell, source, child_scratch);
+        exec_exit_trap(shell, child_scratch);
+        fflush(stdout);
+        fflush(stderr);
+        _exit(shell->status & 0xFF);
+    }
+    close(child_end);
+    shell->procsub_fds[shell->procsub_count] = shell_end;
+    shell->procsub_pids[shell->procsub_count] = pid;
+    ++shell->procsub_count;
+    shell->last_bg_pid = pid; // $! like bash
+
+    char path[32];
+    int n = snprintf(path, sizeof(path), "/dev/fd/%d", shell_end);
+    char* v = arena_malloc(scratch, (size_t)n + 1, char);
+    memcpy(v, path, (size_t)n + 1);
+    return (Str){.value = v, .length = (size_t)n + 1};
+}
+
+void interpreter_process_substitutions_end(Shell* restrict shell, size_t mark)
+{
+    for (size_t i = mark; i < shell->procsub_count; ++i) {
+        close(shell->procsub_fds[i]);
+    }
+    // reap the ones that finished (usually all of them by now): like bash, the shell doesn't wait for the others
+    for (size_t i = mark; i < shell->procsub_count; ++i) {
+        int st;
+        (void)waitpid(shell->procsub_pids[i], &st, WNOHANG);
+    }
+    shell->procsub_count = mark;
+}

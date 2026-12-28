@@ -351,6 +351,28 @@ same 'sleep 0.1 & wait $!; echo $?; (exit 7) & wait $!; echo $?; wait 999999; ec
 same 'kill %1; echo $?; kill -s NOSIG $$; echo $?'
 same 'f() { echo hi; }; type f | head -1'
 
+# associative arrays, mapfile, process substitution (step 6). Keys are listed sorted: their order is a hash order.
+same 'declare -A m=([a]=1 [b]="x y" ["c d"]=3); echo ${m[a]} "${m[b]}" ${m["c d"]} ${#m[@]}; k=b; echo ${m[$k]}'
+same 'declare -A m=([a]=1); m[e]=5; m[a]+=0; echo ${m[a]} ${m[e]}; unset "m[a]"; echo ${#m[@]} ${!m[@]}'
+same 'declare -A m=([x]=1 [y]=2 [z]=3); printf "%s\n" "${!m[@]}" | sort; printf "%s\n" "${m[@]}" | sort'
+same 'declare -A n; n[x]=1; echo $((n[x] + 1)); ((n[x]++)); echo ${n[x]}; ((n[new] = 7)); echo ${n[new]}'
+same 'declare -A m=([a]=1); [[ -v m[a] ]] && echo set; [[ -v m[zz] ]] || echo unset; z=1; [[ -v z ]] && echo zset; test -v nope || echo nope'
+same 'arr=(1 2); [[ -v arr[1] ]] && echo arr1; [[ -v arr[5] ]] || echo noarr5; [ -v arr ] && echo arr0'
+same 'f() { local -A l=([q]=1); echo ${l[q]}; }; f; echo "[${l[q]}]"'
+same 'declare -A p=(k1 v1 k2 v2); echo ${p[k2]}; declare -A e; echo ${#e[@]}; declare -A s; s[0]=zero; echo $s'
+same 'declare -A m=([old]=1); m=([new]=1); echo ${!m[@]}; m+=([more]=2); echo ${#m[@]}'
+same 'declare -A q=([x]=1); declare -p q; declare -A r=(["a b"]="c"); declare -p r'
+same 'declare -A m=([k]=hello); echo ${m[k]^} ${m[k]:1:2} ${m[k]/l/L} ${#m[k]}'
+same 'declare -A m=([a]=1); for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done'
+same 'mapfile -t lines <<< $'"'"'a\nb\nc'"'"'; echo ${#lines[@]} ${lines[1]}; mapfile x <<< "one"; printf "[%s]" "${x[0]}"; echo'
+same 'printf "1\n2\n3\n4\n" | { mapfile -t -s 1 -n 2 y; echo ${y[@]}; }; printf "a,b,c" | { mapfile -t -d , z; echo ${z[2]} ${#z[@]}; }'
+same 'readarray -t -O 5 w <<< "q"; echo ${!w[@]}; echo hi | { mapfile; echo ${MAPFILE[0]}; }; mapfile -t e < /dev/null; echo ${#e[@]}'
+same 'printf "x\ny\n" | { mapfile -n 1 -t one; cat; echo ${one[0]}; }'
+same 'cat <(echo hi); diff <(echo a) <(echo a) && echo same; echo <(true) | grep -c /dev/fd'
+same 'while read l; do echo "got $l"; done < <(printf "1\n2\n"); mapfile -t arr < <(printf "p\nq\n"); echo ${arr[1]}'
+same 'echo x > >(cat); sleep 0.1; v=$(cat <(echo inner)); echo $v; echo "<(x)"'
+same 'paste <(printf "a\nb\n") <(printf "1\n2\n"); for i in 1 2 3; do cat <(echo $i); done; wc -l < <(seq 5)'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'

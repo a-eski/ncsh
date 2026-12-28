@@ -21,6 +21,11 @@ bool test_is_unary(const char* restrict op);
 [[nodiscard]]
 bool test_is_binary(const char* restrict op);
 
+/* test_var_is_set
+ * For -v: whether the variable named name (or name[sub]) is set. Set by the shell.
+ */
+extern bool (*test_var_is_set)(const char* name);
+
 /* test_unary
  * Returns: 0 true, 1 false.
  */

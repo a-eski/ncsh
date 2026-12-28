@@ -68,6 +68,29 @@ Array* vars_array_get(Vars* restrict vars, Str key);
 [[nodiscard]]
 Array* vars_array(Shell* restrict shell, Str key, bool clear);
 
+/* Associative arrays (bash's declare -A) */
+
+[[nodiscard]]
+Str* assoc_get(Assoc* restrict m, Str key);
+
+void assoc_set(Assoc* restrict m, Str key, Str value, Arena* restrict arena);
+
+void assoc_unset(Assoc* restrict m, Str key, Arena* restrict arena);
+
+/* vars_assoc_get
+ * Returns: the associative array named key, NULL when it isn't one.
+ */
+[[nodiscard]]
+Assoc* vars_assoc_get(Vars* restrict vars, Str key);
+
+/* vars_assoc
+ * The associative array named key, to change (declare -A): an unset variable becomes an empty one, a scalar one with
+ * its value at "0". clear: a new empty one replaces it (NAME=(...)).
+ * Returns: NULL when the variable is readonly or an indexed array (the error was printed).
+ */
+[[nodiscard]]
+Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear);
+
 /* vars_unset
  * Remove the variable named key, from the environment too.
  * Returns: false when it's readonly (the error was printed).

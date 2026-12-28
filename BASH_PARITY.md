@@ -9,7 +9,7 @@ Full bash compatibility would take years. The target is **POSIX sh plus the bash
 scripts and at the prompt**:
 
 * `[[ ]]`, `$(( ))`, `${var:-x}` and the other `${}` forms, brace expansion, `local`
-* indexed arrays (done, see "Arrays" below), associative arrays and `mapfile` (step 6)
+* indexed arrays (done, see "Arrays" below), associative arrays and `mapfile` (done, step 6)
 
 Out of scope unless something changes: readline (ncsh has bestline and its own completion), `bind`/inputrc,
 programmable completion (`complete`/`compgen`), coprocesses, and the locale/multibyte layer.
@@ -211,17 +211,21 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   `PATH+=dir` and `ALIAS name=value` lines still work
 - [x] `type NAME` prints a function's body (the syntax tree printed back, `ast_text`)
 
-## Step 6: associative arrays and mapfile
+## Step 6: associative arrays and mapfile (done)
 
-- [ ] associative arrays: `declare -A m`, `m=([key]=value [other]="x y")`, `m[key]=v`, `m[key]+=v`
+- [x] associative arrays: `declare -A m`, `m=([key]=value [other]="x y")`, `m=(k1 v1 k2 v2)`, `m[key]=v`,
+  `m[key]+=v`, `m+=([k]=v)`
   * keys are strings, expanded but not evaluated as arithmetic (`m[$k]`, `m["a b"]`)
-  * `${m[key]}`, `${m[@]}`, `"${m[@]}"`, `${!m[@]}` (the keys), `${#m[@]}`, `unset 'm[key]'`
-  * `local -A`, `declare -p` for them, `-v` tests with `[[ -v m[key] ]]`
-  * a new variable type next to `V_ARRAY`, a hash table per array; the order of `${!m[@]}` can differ from bash's,
-    which is a hash order too
-- [ ] `mapfile`/`readarray`: `-t` (remove the newline), `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`,
-  `mapfile -t lines < file`, `readarray -t lines < <(cmd)` once process substitution exists
-- [ ] process substitution `<(cmd)` and `>(cmd)`, needed for the common `mapfile < <(cmd)` (bash)
+  * `${m[key]}`, `$m` (`${m[0]}`), `${m[@]}`, `"${m[@]}"`, `${!m[@]}` (the keys), `${#m[@]}`, the `${}` forms
+    per element, `unset 'm[key]'`, `m[key]` in arithmetic
+  * `local -A`, `declare -A`, `declare -p` for them
+  * a new variable type next to `V_ARRAY` (`Assoc` in `vars.c`): the keys in the order they were added, with a hash
+    index. `${!m[@]}` lists them in that order, bash in its hash order (neither is specified)
+- [x] `test -v NAME`, `[[ -v NAME ]]`, also `a[i]` and `m[key]`
+- [x] `mapfile`/`readarray`: `-t`, `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`; with `-n` the input is
+  read a byte at a time so the rest is left for the commands after it
+- [x] process substitution `<(cmd)` and `>(cmd)` (bash): `/dev/fd/N` for a pipe to `cmd`, closed when the command
+  that used it finishes; works in redirections (`done < <(cmd)`) and in the middle of a word, like bash
 
 ## Memory
 

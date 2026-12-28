@@ -64,18 +64,32 @@ typedef struct {
     size_t cap;
 } Array;
 
+/* Assoc
+ * An associative array (bash's declare -A): string keys, kept in the order they were added, with a hash index.
+ */
+typedef struct {
+    Str* keys;
+    Str* vals;
+    size_t count;
+    size_t cap;
+    uint32_t* slots; // the position + 1 of the key with that hash, 0 when empty
+    size_t nslots;
+} Assoc;
+
 typedef struct {
     enum {
         V_EMPTY = 0,
         V_STR,
         V_NUM,
-        V_ARRAY
+        V_ARRAY,
+        V_ASSOC
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
     union {
         Str s;
         Num n;
         Array* a;
+        Assoc* m;
     } val;
 } Var;
 
@@ -150,6 +164,9 @@ typedef struct Shell {
     Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. "" ignores the signal
     bool in_trap;        // a trap is running: no other trap runs inside it
     uint64_t trap_locked; // signals ignored when a script started: they stay ignored (bit N for signal N), like bash
+    int procsub_fds[32]; // <(cmd) and >(cmd): the shell's ends of their pipes, closed when the command finishes
+    __pid_t procsub_pids[32];
+    size_t procsub_count;
     int pipestatus[64];  // $PIPESTATUS: the statuses of the last pipeline's commands
     size_t pipestatus_count;
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments

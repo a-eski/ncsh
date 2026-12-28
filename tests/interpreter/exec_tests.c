@@ -347,6 +347,27 @@ void exec_arrays_test()
     EXEC_TEST_TEARDOWN;
 }
 
+void exec_assoc_mapfile_test()
+{
+    EXEC_TEST_SETUP;
+
+    run(&shell, "declare -A m=([a]=1 [\"b c\"]=two); k='b c'; r=${m[$k]}; m[z]+=3; n=${#m[@]}", s);
+    eassert(var_is(&shell, "r", "two"));
+    eassert(var_is(&shell, "n", "3"));
+    Assoc* m = vars_assoc_get(shell.vars, Str_Lit("m"));
+    eassert(m && assoc_get(m, Str_Lit("z")) && !strcmp(assoc_get(m, Str_Lit("z"))->value, "3"));
+    run(&shell, "unset 'm[a]'; [[ -v m[a] ]] || r=gone; (( m[count] += 2 )); c=${m[count]}", s);
+    eassert(var_is(&shell, "r", "gone"));
+    eassert(var_is(&shell, "c", "2"));
+    run(&shell, "mapfile -t lines <<< $'x\\ny\\nz'; r=${lines[2]}; n=${#lines[@]}", s);
+    eassert(var_is(&shell, "r", "z"));
+    eassert(var_is(&shell, "n", "3"));
+    run(&shell, "mapfile -t from < <(printf 'p\\nq\\n'); r=${from[1]}", s);
+    eassert(var_is(&shell, "r", "q"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
 // the words of line after alias expansion, joined with spaces
 static bool aliases_give(const char* line, const char* expected, Arena scratch)
 {
@@ -407,6 +428,7 @@ void exec_tests()
     etest_run(exec_eval_source_test);
     etest_run(exec_arrays_test);
     etest_run(exec_aliases_test);
+    etest_run(exec_assoc_mapfile_test);
 
     etest_finish();
 }

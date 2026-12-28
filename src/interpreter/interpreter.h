@@ -35,3 +35,15 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
  * Replace the aliases in lexemes, like bash does before parsing (interactive shells).
  */
 void interpreter_expand_aliases(Lexemes* restrict lexemes, Arena* restrict scratch);
+
+/* interpreter_process_substitution
+ * <(cmd) (output false) and >(cmd): run cmd in a child connected to a pipe. The shell's end stays open until the
+ * command that uses it finishes (interpreter_process_substitutions_end).
+ * Returns: the path of the shell's end, /dev/fd/N (allocated in scratch).
+ */
+Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output, Arena* restrict scratch);
+
+/* interpreter_process_substitutions_end
+ * Close the process substitutions opened since mark (shell->procsub_count before the command).
+ */
+void interpreter_process_substitutions_end(Shell* restrict shell, size_t mark);

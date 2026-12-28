@@ -161,6 +161,9 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     Array* arr = vars_array(&shell, Str_Lit("ARR"), true); // ${ARR[@]}, ${!ARR[@]}, ${ARR[3]} ...
     array_set(arr, 0, Str_Lit("zero"), &shell.arena);
     array_set(arr, 3, Str_Lit("t h"), &shell.arena);
+    Assoc* map = vars_assoc(&shell, Str_Lit("MAP"), true); // ${MAP[key]}, ${!MAP[@]} ...
+    assoc_set(map, Str_Lit("key"), Str_Lit("value"), &shell.arena);
+    assoc_set(map, Str_Lit("a b"), Str_Lit(""), &shell.arena);
     shell.params_count = 2;
     shell.params = arena_malloc(&shell.arena, 2, Str);
     shell.params[0] = Str_Lit("p 1");

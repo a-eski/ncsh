@@ -119,6 +119,10 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
         array_set(var->val.a, 0, (Str){.value = copy, .length = len + 1}, &shell->arena);
         return true;
     }
+    if (var->type == V_ASSOC) { // and on an associative array the element "0"
+        assoc_set(var->val.m, Str_Lit("0"), (Str){.value = copy, .length = len + 1}, &shell->arena);
+        return true;
+    }
     *var = Var_s(((Str){.value = copy, .length = len + 1}));
     var->readonly = false;
 
@@ -261,4 +265,149 @@ Array* vars_array(Shell* restrict shell, Str key, bool clear)
     var->type = V_ARRAY;
     var->val.a = a;
     return a;
+}
+
+/* Associative arrays */
+
+[[nodiscard]]
+static uint32_t assoc_hash(Str key)
+{
+    uint32_t h = 2166136261u; // FNV-1a
+    for (size_t i = 0; i + 1 < key.length; ++i) {
+        h ^= (unsigned char)key.value[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void assoc_reindex(Assoc* restrict m, Arena* restrict arena)
+{
+    size_t nslots = 16;
+    while (nslots < m->count * 2 + 2) {
+        nslots *= 2;
+    }
+    if (nslots != m->nslots) {
+        m->slots = arena_malloc(arena, nslots, uint32_t);
+        m->nslots = nslots;
+    }
+    else {
+        memset(m->slots, 0, nslots * sizeof(uint32_t));
+    }
+    for (size_t i = 0; i < m->count; ++i) {
+        size_t s = assoc_hash(m->keys[i]) & (m->nslots - 1);
+        while (m->slots[s]) {
+            s = (s + 1) & (m->nslots - 1);
+        }
+        m->slots[s] = (uint32_t)i + 1;
+    }
+}
+
+/* assoc_find
+ * Returns: the position of key, or count when it isn't there.
+ */
+[[nodiscard]]
+static size_t assoc_find(Assoc* restrict m, Str key)
+{
+    if (!m->nslots) {
+        return m->count;
+    }
+    size_t s = assoc_hash(key) & (m->nslots - 1);
+    while (m->slots[s]) {
+        size_t i = m->slots[s] - 1;
+        if (estrcmp(m->keys[i], key)) {
+            return i;
+        }
+        s = (s + 1) & (m->nslots - 1);
+    }
+    return m->count;
+}
+
+Str* assoc_get(Assoc* restrict m, Str key)
+{
+    if (!m) {
+        return NULL;
+    }
+    size_t i = assoc_find(m, key);
+    return i < m->count ? &m->vals[i] : NULL;
+}
+
+void assoc_set(Assoc* restrict m, Str key, Str value, Arena* restrict arena)
+{
+    Str v = *estrdup(&value, arena);
+    size_t i = assoc_find(m, key);
+    if (i < m->count) {
+        m->vals[i] = v;
+        return;
+    }
+    if (m->count == m->cap) {
+        size_t capacity = m->cap ? m->cap * 2 : 8;
+        Str* keys = arena_malloc(arena, capacity, Str);
+        Str* vals = arena_malloc(arena, capacity, Str);
+        if (m->count) {
+            memcpy(keys, m->keys, m->count * sizeof(Str));
+            memcpy(vals, m->vals, m->count * sizeof(Str));
+        }
+        m->keys = keys;
+        m->vals = vals;
+        m->cap = capacity;
+    }
+    m->keys[m->count] = *estrdup(&key, arena);
+    m->vals[m->count] = v;
+    ++m->count;
+    if (m->count * 2 + 2 > m->nslots) {
+        assoc_reindex(m, arena);
+    }
+    else {
+        size_t s = assoc_hash(key) & (m->nslots - 1);
+        while (m->slots[s]) {
+            s = (s + 1) & (m->nslots - 1);
+        }
+        m->slots[s] = (uint32_t)m->count;
+    }
+}
+
+void assoc_unset(Assoc* restrict m, Str key, Arena* restrict arena)
+{
+    size_t i = assoc_find(m, key);
+    if (i >= m->count) {
+        return;
+    }
+    memmove(m->keys + i, m->keys + i + 1, (m->count - i - 1) * sizeof(Str));
+    memmove(m->vals + i, m->vals + i + 1, (m->count - i - 1) * sizeof(Str));
+    --m->count;
+    assoc_reindex(m, arena); // positions after i moved
+}
+
+Assoc* vars_assoc_get(Vars* restrict vars, Str key)
+{
+    Var* var = vars_get(vars, key);
+    return var && var->type == V_ASSOC ? var->val.m : NULL;
+}
+
+Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
+{
+    assert(shell);
+    Var* var = vars_add_or_get(shell->vars, key, &shell->arena);
+    if (!var) {
+        return NULL;
+    }
+    if (var->readonly) {
+        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        return NULL;
+    }
+    if (var->type == V_ASSOC && !clear) {
+        return var->val.m;
+    }
+    if (var->type == V_ARRAY) {
+        fprintf(stderr, "ncsh: %.*s: cannot convert indexed to associative array\n", (int)(key.length - 1), key.value);
+        return NULL;
+    }
+    Assoc* m = arena_malloc(&shell->arena, 1, Assoc);
+    if (!clear && (var->type == V_STR || var->type == V_NUM)) { // a scalar becomes the element "0"
+        Str old = var->type == V_STR ? var->val.s : *numtostr(var->val.n, &shell->arena);
+        assoc_set(m, Str_Lit("0"), old, &shell->arena);
+    }
+    var->type = V_ASSOC;
+    var->val.m = m;
+    return m;
 }
