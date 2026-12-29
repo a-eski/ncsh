@@ -33,6 +33,7 @@ typedef struct {
         V_STR,
         V_NUM
     } type;
+    bool readonly; // readonly NAME: assigning or unsetting it is an error
     union {
         Str s;
         Num n;
@@ -80,6 +81,8 @@ typedef struct {
  * Certain parts of Args are freed in the main shell loop,
  * they live for the lifetime of the main shell loop.
  */
+struct Func_Table; // the shell's functions (exec.c)
+
 typedef struct Shell {
     __pid_t pgid;
 
@@ -93,6 +96,18 @@ typedef struct Shell {
     size_t params_count; // $#
     __pid_t pid;         // $$: the shell's pid, also in command substitutions (they're forked copies)
     __pid_t last_bg_pid; // $!: the last background job, 0 when there hasn't been one
+    struct {
+        bool errexit;   // set -e: exit when a command fails, outside of conditions
+        bool nounset;   // set -u: expanding an unset variable is an error
+        bool xtrace;    // set -x: print commands before running them
+        bool noglob;    // set -f: no pathname expansion
+        bool noclobber; // set -C: > doesn't overwrite files, >| does
+        bool pipefail;  // set -o pipefail: a pipeline fails when any command in it fails
+        bool allexport; // set -a: assignments export the variables
+    } opt;
+    size_t line_base;    // the line number of the first line of the input being run (scripts)
+    size_t lineno;       // $LINENO: the line of the command running
+    long start_time;     // when the shell started, for $SECONDS
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments
     bool cmdsub_ran;     // a command substitution ran while expanding the current command
 
@@ -107,4 +122,6 @@ typedef struct Shell {
     Processes pcs;
 
     z_Database z_db;
+
+    struct Func_Table* funcs;
 } Shell;

@@ -130,6 +130,11 @@ check "script on stdin" "$script_out" 4 bash -c "\"$NCSH\" < script.sh"
 check "script piped" "$script_out" 4 bash -c "cat script.sh | \"$NCSH\""
 check "script from -" "$script_out" 4 bash -c "\"$NCSH\" - < script.sh"
 check "crlf script" $'a\nb' 0 bash -c "printf 'echo a\r\necho b\r\n' | \"$NCSH\""
+# a script on stdin is read as it runs: commands in it read the lines after them, like bash
+check "stdin script with read" $'got [line one]\nline two' 0 bash -c "printf 'read a\nline one\necho \"got [\$a]\"\nhead -1\nline two\n' | \"$NCSH\""
+check "stdin script here-document" $'body\nafter' 0 bash -c "printf 'cat <<EOF\nbody\nEOF\necho after\n' | \"$NCSH\""
+check "set -e stops the script" "a" 1 "$NCSH" -c 'set -e; echo a; false; echo b'
+check "set -u stops the script" "" 127 "$NCSH" -c 'set -u; echo $NOT_SET_ANYWHERE'
 
 printf '#!%s\necho from shebang\nexit 7\n' "$NCSH" > shebang.sh
 chmod +x shebang.sh

@@ -18,6 +18,12 @@ typedef struct {
     size_t line;      // line number of the next line, starts at 1
     size_t cmd_line;  // line number the last command returned by script_next started on
     bool unterminated; // the script ended inside a quote or a construct like if without fi
+
+    // reading from a file descriptor (a script on stdin): lines are read when they're needed, so commands in the
+    // script that read stdin (read, cat) get the lines after the command running, like other shells
+    int fd;           // -1 when source is the whole script
+    size_t capacity;  // of source.value, malloc'd
+    bool eof;
 } Script;
 
 /* script_init
@@ -25,11 +31,19 @@ typedef struct {
  */
 Script script_init(Str source);
 
+/* script_init_fd
+ * Read the script from fd as it runs. Free it with script_free.
+ */
+Script script_init_fd(int fd);
+
+/* script_free
+ * Free what script_init_fd allocated.
+ */
+void script_free(Script* restrict script);
+
 /* script_next
- * Get the next complete command: one line, or several lines when a quote, a construct (if/fi, for/while/until ...
- * done, case/esac, { }), a trailing |, &&, || or a trailing backslash continues it on the next line.
- * Comments are removed and the lines are joined into one line the lexer and parser understand:
- * "if true; then\n echo a\nfi" becomes "if true; then echo a; fi".
+ * Get the next complete command: one line, or as many lines as it takes for the parser to see a complete command
+ * (a quote, if ... fi, a trailing | or &&, a here-document's body ...). The lines keep their newlines.
  * Lines with only whitespace or a comment are skipped.
  * Returns: false at the end of the script. Otherwise cmd is the command (null terminated, length includes the null
  * terminator), allocated in scratch.

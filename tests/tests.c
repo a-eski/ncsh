@@ -3,8 +3,6 @@ extern void arena_tests();
 extern void config_tests();
 extern void env_tests();
 extern void str_tests();
-extern void vm_next_tests();
-extern void vm_tests();
 extern void expansions_tests();
 extern void lexer_tests();
 extern void parser_tests();
@@ -24,8 +22,6 @@ int main(int argc, char** argv)
     config_tests();
     env_tests();
     str_tests();
-    vm_next_tests();
-    vm_tests();
     ac_tests();
     hashset_tests();
     history_tests();

@@ -56,7 +56,7 @@ void script_crlf_test()
 
 void script_empty_and_comment_lines_test()
 {
-    script_tester("#!/bin/ncsh\n\n# comment\n   \necho a # trailing\n\t# indented comment\n", "echo a");
+    script_tester("#!/bin/ncsh\n\n# comment\n   \necho a # trailing\n\t# indented comment\n", "echo a # trailing");
 }
 
 void script_only_comments_test()
@@ -71,51 +71,51 @@ void script_only_comments_test()
 
 void script_if_test()
 {
-    script_tester("if [ 1 -eq 1 ]; then\n    echo a\nfi\necho b\n", "if [ 1 -eq 1 ]; then echo a; fi", "echo b");
+    script_tester("if [ 1 -eq 1 ]; then\n    echo a\nfi\necho b\n", "if [ 1 -eq 1 ]; then\n    echo a\nfi", "echo b");
 }
 
 void script_if_else_test()
 {
     script_tester("if [ 1 -eq 2 ]; then\n  echo a\nelse\n  echo b\nfi",
-                  "if [ 1 -eq 2 ]; then echo a; else echo b; fi");
+                  "if [ 1 -eq 2 ]; then\n  echo a\nelse\n  echo b\nfi");
 }
 
 void script_if_comments_test()
 {
     script_tester("if [ 1 -eq 1 ]; then # why\n  # explain\n  echo a # what\nfi # done",
-                  "if [ 1 -eq 1 ]; then echo a; fi");
+                  "if [ 1 -eq 1 ]; then # why\n  # explain\n  echo a # what\nfi # done");
 }
 
 void script_for_do_own_line_test()
 {
-    script_tester("for i in 1 2\ndo\n  echo $i\ndone", "for i in 1 2; do echo $i; done");
+    script_tester("for i in 1 2\ndo\n  echo $i\ndone", "for i in 1 2\ndo\n  echo $i\ndone");
 }
 
 void script_while_test()
 {
-    script_tester("while [ 1 -eq 2 ]; do\n  echo a\n  echo b\ndone", "while [ 1 -eq 2 ]; do echo a; echo b; done");
+    script_tester("while [ 1 -eq 2 ]; do\n  echo a\n  echo b\ndone", "while [ 1 -eq 2 ]; do\n  echo a\n  echo b\ndone");
 }
 
 void script_nested_test()
 {
     script_tester("for i in 1; do\n  if [ 1 -eq 1 ]; then\n    echo $i\n  fi\ndone\necho after",
-                  "for i in 1; do if [ 1 -eq 1 ]; then echo $i; fi; done", "echo after");
+                  "for i in 1; do\n  if [ 1 -eq 1 ]; then\n    echo $i\n  fi\ndone", "echo after");
 }
 
 void script_backslash_test()
 {
-    // the backslash and newline are removed, the whitespace around them separates the words
-    script_tester("echo a \\\n  b\necho c\\\nd", "echo a   b", "echo cd");
+    // the lines are kept, the lexer removes the backslash and newline
+    script_tester("echo a \\\n  b\necho c\\\nd", "echo a \\\n  b", "echo c\\\nd");
 }
 
 void script_pipe_continuation_test()
 {
-    script_tester("ls |\n  wc -l\necho a", "ls | wc -l", "echo a");
+    script_tester("ls |\n  wc -l\necho a", "ls |\n  wc -l", "echo a");
 }
 
 void script_and_or_continuation_test()
 {
-    script_tester("true &&\n  echo a ||\n  echo b", "true && echo a || echo b");
+    script_tester("true &&\n  echo a ||\n  echo b", "true &&\n  echo a ||\n  echo b");
 }
 
 void script_comment_in_quotes_test()
@@ -141,7 +141,24 @@ void script_keywords_not_in_command_position_test()
 
 void script_semicolon_line_end_test()
 {
-    script_tester("if [ 1 -eq 1 ]; then\n  echo a;\nfi", "if [ 1 -eq 1 ]; then echo a; fi");
+    script_tester("if [ 1 -eq 1 ]; then\n  echo a;\nfi", "if [ 1 -eq 1 ]; then\n  echo a;\nfi");
+}
+
+void script_heredoc_test()
+{
+    // the body belongs to the command, even when it looks like commands
+    script_tester("cat <<EOF\nif\nEOF\necho after", "cat <<EOF\nif\nEOF", "echo after");
+}
+
+void script_case_test()
+{
+    script_tester("case $x in\n  a) echo a;;\n  *) echo other;;\nesac\necho b",
+                  "case $x in\n  a) echo a;;\n  *) echo other;;\nesac", "echo b");
+}
+
+void script_function_test()
+{
+    script_tester("f() {\n  echo in f\n}\nf", "f() {\n  echo in f\n}", "f");
 }
 
 void script_unterminated_test()
@@ -208,6 +225,9 @@ void script_tests()
     etest_run(script_multiline_quote_test);
     etest_run(script_keywords_not_in_command_position_test);
     etest_run(script_semicolon_line_end_test);
+    etest_run(script_heredoc_test);
+    etest_run(script_case_test);
+    etest_run(script_function_test);
     etest_run(script_unterminated_test);
     etest_run(script_unterminated_quote_test);
     etest_run(script_line_numbers_test);

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "../arena.h"
 #include "../eskilib/str.h"
@@ -17,7 +18,7 @@
  * Maximum length of input lex accepts at once (a command line, or a multi-line construct in a script).
  * Longer input sets Lexemes.too_long and produces no lexemes.
  */
-#define LEX_MAX_INPUT (1 << 14)
+#define LEX_MAX_INPUT (1 << 18)
 
 enum Token {
     T_NONE,
@@ -27,13 +28,27 @@ enum Token {
     T_ASSIGNMENT,// NAME=value in command position (the value can need expanding)
     T_O_PARAN,   // (
     T_C_PARAN,   // )
-    T_O_BRACK,   // [ (the whole word [ or [[, test conditions)
-    T_C_BRACK,   // ] (the whole word ] or ]])
     T_SEMIC,     // ;
     T_PIPE,      // |
     T_AMP,       // &
     T_GT,        // >
     T_LT,        // <
+    T_NEWLINE,   // an unquoted newline, separates commands like ;
+    T_AND_IF,    // &&
+    T_OR_IF,     // ||
+    T_DSEMI,     // ;; (case)
+    T_SEMI_AND,  // ;& (case: run the next item's commands too)
+    T_DGREAT,    // >>
+    T_DLESS,     // << (here-document)
+    T_DLESSDASH, // <<- (here-document, leading tabs removed)
+    T_TLESS,     // <<< (here-string)
+    T_GREATAND,  // >&
+    T_LESSAND,   // <&
+    T_ANDGREAT,  // &>
+    T_ANDDGREAT, // &>>
+    T_LESSGREAT, // <>
+    T_CLOBBER,   // >|
+    T_IO_NUMBER, // the digits right before a redirection: the 2 of 2>err.txt
     T_ARITH,     // (( expr )): the lexeme is expr, the text between the parentheses
     // reserved words, only in command position (echo if prints if)
     T_IF,
@@ -55,15 +70,30 @@ enum Token {
     T_FALSE,    // false
 };
 
+/* Heredoc
+ * The body of a here-document, in the order the << appear in the input.
+ */
+typedef struct {
+    Str body;    // the lines up to the delimiter, each with its newline
+    bool quoted; // the delimiter was quoted (<<'EOF'): the body isn't expanded
+} Heredoc;
+
 typedef struct {
     size_t count;
     uint8_t* ops;
     Str* strs;
-    bool too_long; // the input was longer than LEX_MAX_INPUT, count is 0
+    bool too_long;   // the input was longer than LEX_MAX_INPUT, count is 0
+    bool incomplete; // the input ended inside a quote, $( ), ${ }, or after a trailing backslash: more lines are needed
+    bool heredoc_eof; // a here-document ended at the end of the input, not at its delimiter
+    Heredoc* heredocs;
+    size_t heredocs_count;
+    uint32_t* lines; // the line each lexeme starts on, 0 for the first line of the input
+    size_t line_base; // added to lines by the parser: the line number of the input's first line (set by the caller)
 } Lexemes;
 
 /* lex
  * Splits the line into words and operators, like other shells: only unquoted blanks and | & ; ( ) < > separate words.
+ * Newlines are T_NEWLINE lexemes. The bodies of here-documents (the lines after the line with <<) are in heredocs.
  * Words keep their quotes, backslashes, and $ expressions, they're expanded when the command runs (word.h):
  * echo "a  b"$X'c d' is two lexemes, echo and "a  b"$X'c d' (T_WORD).
  * (( expr )) is one lexeme, T_ARITH, whose text is expr: the arithmetic command and C style for loops.

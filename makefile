@@ -13,11 +13,15 @@ debug_flags = $(main_flags) -D_FORTIFY_SOURCE=3 -fsanitize=address,undefined,lea
 test_flags =  $(debug_flags)
 
 release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
+# clang 19 warns about -march=native on some CPUs (avx10.1-256 promoted to avx10.1-512), seen on CI runners
+ifneq (,$(findstring clang,$(CC)))
+	release_flags += -Wno-invalid-feature-combination
+endif
 # release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/pipe.o obj/redirection.o obj/vm_math.o obj/vm.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/expand.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -51,26 +55,29 @@ TTYIO_IN = $(TTYIO_DEFINES) $(TTYIO_FILES)
 $(target): $(objects)
 	$(cc_with_flags) -o $(target) $(objects)
 
+# objects are rebuilt when a header they include changes (-MMD writes the dependencies to obj/*.d)
+-include $(objects:.o=.d)
+
 obj/%.o: src/ttyio/lib/%.c
-	$(cc_with_flags) $(TTYIO_DEFINES) -c $< -o $@
+	$(cc_with_flags) -MMD -MP $(TTYIO_DEFINES) -c $< -o $@
 
 obj/%.o: src/ttyio/%.c
-	$(cc_with_flags) -DTTY_USE_NEWLINE_FB -c $< -o $@
+	$(cc_with_flags) -MMD -MP -DTTY_USE_NEWLINE_FB -c $< -o $@
 
 obj/%.o: src/io/%.c
-	$(cc_with_flags) -c $< -o $@
+	$(cc_with_flags) -MMD -MP -c $< -o $@
 
 obj/%.o: src/interpreter/%.c
-	$(cc_with_flags) -c $< -o $@
+	$(cc_with_flags) -MMD -MP -c $< -o $@
 
 obj/%.o: src/eskilib/%.c
-	$(cc_with_flags) -c $< -o $@
+	$(cc_with_flags) -MMD -MP -c $< -o $@
 
 obj/%.o: src/z/%.c
-	$(cc_with_flags) -c $< -o $@
+	$(cc_with_flags) -MMD -MP -c $< -o $@
 
 obj/%.o: src/%.c
-	$(cc_with_flags) -c $< -o $@
+	$(cc_with_flags) -MMD -MP -c $< -o $@
 
 # ncsh-bash: ncsh's line editor (ghost text autocompletions), history, and z for bash
 # Use with: eval "$$(ncsh-bash init bash)" in ~/.bashrc
@@ -169,10 +176,8 @@ check:
 	make test_lex
 	make test_script
 	make test_parse
-	make test_vm_next
 	make test_arith
-	make test_expand
-	make test_vm
+	make test_exec
 	make test_env
 	make test_conf
 	make test_z
@@ -255,7 +260,7 @@ tlx:
 
 # Run script tests (splitting scripts into commands for noninteractive mode)
 test_script:
-	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/script.c ./tests/interpreter/script_tests.c -o ./bin/script_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/script.c ./tests/interpreter/script_tests.c -o ./bin/script_tests
 	./bin/script_tests
 tsc:
 	make test_script
@@ -295,14 +300,14 @@ fp:
 # Run parser tests
 .PHONY: test_parse
 test_parse:
-	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
 	./bin/parse_tests
 .PHONY: tp
 tp:
 	make test_parse
 
 bench_parse:
-	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
 	hyperfine --warmup 1000 --shell=none './bin/parse_tests'
 bp:
 	make bench_parse
@@ -366,17 +371,7 @@ bench_str:
 	hyperfine --warmup 10000 --shell=none './bin/str_bench'
 
 # Run VM sanity tests
-test_vm:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/vars.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_tests.c -o ./bin/vm_tests
-	./bin/vm_tests
-tvm:
-	make test_vm
 
-test_vm_next:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/vars.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_next_tests.c -o ./bin/vm_next_tests
-	./bin/vm_next_tests
-tvmn:
-	make test_vm_next
 
 # Run $(( )) arithmetic tests
 test_arith:
@@ -392,12 +387,12 @@ test_hashset:
 ths:
 	make test_hashset
 
-# Run expand tests
-test_expand:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/builtins.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/expand_tests.c -o ./bin/expand_tests
-	./bin/expand_tests
-te:
-	make test_expand
+# Run exec tests: commands run by the executor, checked through the shell's variables and exit status
+test_exec:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/exec_tests.c -o ./bin/exec_tests
+	./bin/exec_tests
+tex:
+	make test_exec
 
 # Run environment tests
 test_env:
@@ -441,13 +436,13 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-vm_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./tests/fuzz/expand_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/builtins.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c -o ./bin/expand_fuzz
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/expand_fuzzing.c $(interp_sources) -o ./bin/expand_fuzz
 	./bin/expand_fuzz tests/fuzz/corpus/expand/ INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fex:
 	make fuzz_expand
@@ -456,7 +451,7 @@ fex:
 fuzz_vm_math:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./tests/fuzz/vm_math_fuzzing.c $(vm_sources) -o ./bin/vm_math_fuzz
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/vm_math_fuzzing.c $(interp_sources) -o ./bin/vm_math_fuzz
 	./bin/vm_math_fuzz tests/fuzz/corpus/vm_math/ -detect_leaks=0 -rss_limit_mb=8192 -close_fd_mask=2 $(FUZZ_ARGS)
 fvm:
 	make fuzz_vm_math
@@ -515,7 +510,7 @@ dumpdot:
 .PHONY: clean
 clean:
 	rm -f $(bash_target) $(bash_init_header)
-	rm $(target) $(objects)
+	rm -f $(target) $(objects) $(objects:.o=.d)
 .PHONY: cl
 cl :
 	make clean

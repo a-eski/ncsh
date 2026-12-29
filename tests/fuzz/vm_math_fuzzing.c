@@ -1,4 +1,4 @@
-/* Fuzzes math: $(( )) arithmetic expressions (arith_eval) and numeric conditions like [ 1 -lt 2 ].
+/* Fuzzes math: $(( )) arithmetic expressions (arith_eval) and test conditions like [ 1 -lt 2 ] (test.c).
  * Nothing is executed. */
 
 #include <setjmp.h>
@@ -12,8 +12,7 @@
 #include "../../src/interpreter/arith.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/parse.h"
-#include "../../src/interpreter/vm_math.h"
-#include "../../src/interpreter/vm_types.h"
+#include "../../src/interpreter/test.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../lib/arena_test_helper.h"
 #include "../lib/shell_test_helper.h"
@@ -46,7 +45,7 @@ static bool parse_line(const char* prefix, const uint8_t* data, size_t size, con
     Lexemes lexemes = {0};
     lex(line, &lexemes, scratch);
     *out = parse(&lexemes, scratch);
-    return !out->parser_errno && out->output.stmts && out->output.stmts->head && out->output.stmts->head->commands;
+    return !out->parser_errno && out->root;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
@@ -67,12 +66,16 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     }
 
     Parser_Output rv;
-    // condition: the input's first command group, vm_math_condition validates the operands and operator itself
+    // a condition: the words of the input's first simple command, given to test
     if (parse_line("", Data, Size, "", &rv, &scratch_arena)) {
-        Vm_Data vm = {.stmts = rv.output.stmts, .cur_stmt = rv.output.stmts->head, .s = &scratch_arena};
-        vm.cmds = vm.cur_stmt->commands;
-        if (vm.cmds->count >= 3) {
-            vm_math_condition(&vm);
+        Node* n = rv.root->type == N_LIST ? rv.root->list.items[0] : rv.root;
+        if (n->type == N_CMD && n->cmd.count) {
+            Str* argv = arena_malloc(&scratch_arena, n->cmd.count + 2, Str);
+            argv[0] = Str_Lit("test");
+            for (size_t i = 0; i < n->cmd.count; ++i) {
+                argv[i + 1] = n->cmd.words[i];
+            }
+            (void)test_builtin(argv, n->cmd.count + 1);
         }
     }
 

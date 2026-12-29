@@ -12,7 +12,8 @@
  * Do not change scratch arena to Arena*.
  * The exit status of the command is stored in shell->status.
  * Returns: EXIT_SUCCESS to keep going, EXIT_SUCCESS_END when the exit builtin ran, EXIT_SYNTAX_ERROR when the input
- * couldn't be parsed, EXIT_FAILURE on an unrecoverable failure.
+ * couldn't be parsed, EXIT_FAILURE on an unrecoverable failure. In interactive mode, EXIT_INCOMPLETE when the input
+ * needs more lines (if without fi, an open quote): nothing ran.
  */
 int interpreter_run(Shell* restrict shell, Arena scratch);
 

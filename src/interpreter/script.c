@@ -1,65 +1,76 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
-/* script.c: split a script (a file, stdin, or a -c argument) into complete commands for the interpreter */
+/* script.c: split a script (a file, stdin, or a -c argument) into complete commands for the interpreter.
+ * A command is complete when the parser doesn't need more lines for it, so the parser's grammar decides,
+ * not a separate set of rules here.
+ */
 
 #include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "lex.h"
+#include "parse.h"
 #include "script.h"
-
-/* Script_State
- * What carries over from one line to the next while scanning a command.
- */
-typedef struct {
-    char quote;  // the open quote character, 0 outside of quotes. $ for $'...'
-    int depth;   // open constructs: if/fi, for/while/until ... done, case/esac, { }
-    int subst;   // open parentheses of the innermost $( ... ): newlines inside it are kept, the command inside runs them
-    int frames;  // open $( ... ), they can be nested and inside double quotes
-    struct {
-        char quote;
-        int subst;
-    } outer[16]; // what to go back to when one closes
-} Script_State;
-
-/* subst_open, subst_close
- * At $( and at the ) that closes it.
- */
-static void subst_open(Script_State* restrict state)
-{
-    if (state->frames < (int)(sizeof(state->outer) / sizeof(state->outer[0]))) {
-        state->outer[state->frames].quote = state->quote;
-        state->outer[state->frames].subst = state->subst;
-    }
-    ++state->frames;
-    state->quote = 0;
-    state->subst = 1;
-}
-
-static void subst_close(Script_State* restrict state)
-{
-    --state->frames;
-    if (state->frames < (int)(sizeof(state->outer) / sizeof(state->outer[0]))) {
-        state->quote = state->outer[state->frames].quote;
-        state->subst = state->outer[state->frames].subst;
-    }
-    else {
-        state->quote = 0;
-        state->subst = 1;
-    }
-}
-
-/* Line_Scan
- * The result of scanning one line of a command.
- */
-typedef struct {
-    size_t length;          // characters to keep: up to a comment, without a trailing backslash or whitespace
-    bool continues;         // ends with |, &&, || or a backslash: the command continues on the next line
-    bool backslash;         // ends with a backslash: join the next line without a separator
-    bool joins_with_space;  // ends with a token the next line can follow without a ';' (then, do, else, {, (, ;)
-} Line_Scan;
 
 Script script_init(Str source)
 {
-    return (Script){.source = source, .pos = 0, .line = 1, .cmd_line = 1, .unterminated = false};
+    return (Script){.source = source, .pos = 0, .line = 1, .cmd_line = 1, .unterminated = false, .fd = -1};
+}
+
+Script script_init_fd(int fd)
+{
+    Script script = script_init((Str){0});
+    script.fd = fd;
+    return script;
+}
+
+void script_free(Script* restrict script)
+{
+    if (script->fd >= 0) {
+        free(script->source.value);
+        script->source = (Str){0};
+    }
+}
+
+/* script_fill
+ * Reading from a file descriptor: make sure the line starting at pos is complete, reading a byte at a time so
+ * nothing after the line is taken from the file descriptor.
+ */
+static void script_fill(Script* restrict script, size_t pos)
+{
+    if (script->fd < 0 || script->eof) {
+        return;
+    }
+    if (pos < script->source.length && memchr(script->source.value + pos, '\n', script->source.length - pos)) {
+        return;
+    }
+    while (true) {
+        if (script->source.length + 1 >= script->capacity) {
+            size_t capacity = script->capacity ? script->capacity * 2 : 4096;
+            char* grown = realloc(script->source.value, capacity);
+            if (!grown) {
+                script->eof = true;
+                return;
+            }
+            script->source.value = grown;
+            script->capacity = capacity;
+        }
+        char c;
+        ssize_t r = read(script->fd, &c, 1);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            script->eof = true;
+            return;
+        }
+        script->source.value[script->source.length++] = c;
+        if (c == '\n') {
+            return;
+        }
+    }
 }
 
 [[nodiscard]]
@@ -68,218 +79,17 @@ static inline bool script_is_space(char c)
     return c == ' ' || c == '\t' || c == '\r';
 }
 
-/* script_is_separator
- * Characters that end a word and put the next word in command position.
+/* script_line_end
+ * Where the line starting at pos ends: the index after its newline, or the end of the source.
  */
 [[nodiscard]]
-static inline bool script_is_separator(char c)
+static size_t script_line_end(Script* restrict script, size_t pos)
 {
-    return c == ';' || c == '|' || c == '&' || c == '(' || c == ')';
-}
-
-[[nodiscard]]
-static bool script_word_is(const char* restrict word, size_t len, const char* restrict keyword)
-{
-    size_t keyword_len = strlen(keyword);
-    return len == keyword_len && !memcmp(word, keyword, len);
-}
-
-/* script_keyword
- * Update the depth for a word in command position.
- * Returns: true when the word is a keyword the next word is also in command position after (if, then, do, ...).
- */
-static bool script_keyword(const char* restrict word, size_t len, Script_State* restrict state)
-{
-    // loops open at for/while/until, not at do: do can be on the next line (for i in 1 2\ndo)
-    if (script_word_is(word, len, "if") || script_word_is(word, len, "while") || script_word_is(word, len, "until") ||
-        script_word_is(word, len, "{")) {
-        ++state->depth;
-        return true;
-    }
-    if (script_word_is(word, len, "for") || script_word_is(word, len, "case")) {
-        ++state->depth;
-        return false; // followed by a name or a word, not a command
-    }
-    if (script_word_is(word, len, "fi") || script_word_is(word, len, "done") || script_word_is(word, len, "esac") ||
-        script_word_is(word, len, "}")) {
-        --state->depth;
-        return false;
-    }
-    return script_word_is(word, len, "then") || script_word_is(word, len, "else") ||
-           script_word_is(word, len, "elif") || script_word_is(word, len, "do") || script_word_is(word, len, "!");
-}
-
-/* script_line_scan
- * Scan one line (without its newline), updating state for quotes and constructs.
- */
-[[nodiscard]]
-static Line_Scan script_line_scan(const char* restrict line, size_t len, Script_State* restrict state)
-{
-    Line_Scan scan = {0};
-    bool cmd_position = true; // the next word is a command, so it can be a keyword
-    size_t word_start = 0;
-    bool in_word = false;
-    size_t end = len;
-
-    for (size_t i = 0; i < len; ++i) {
-        char c = line[i];
-
-        bool opens_subst = c == '$' && i + 1 < len && line[i + 1] == '(';
-        if (state->quote) {
-            if (c == '\\' && (state->quote == '"' || state->quote == '$') && i + 1 < len) {
-                ++i;
-            }
-            else if (state->quote == '"' && opens_subst) {
-                subst_open(state);
-                ++i;
-            }
-            else if (c == (state->quote == '$' ? '\'' : state->quote)) {
-                state->quote = 0;
-            }
-            continue;
-        }
-
-        bool ansi = c == '$' && i + 1 < len && line[i + 1] == '\'';
-        if (state->frames) {
-            if (c == '\\') {
-                ++i;
-            }
-            else if (opens_subst) {
-                subst_open(state);
-                ++i;
-            }
-            else if (c == '\'' || c == '"' || ansi) {
-                state->quote = ansi ? '$' : c;
-                i += ansi;
-            }
-            else if (c == '(') {
-                ++state->subst;
-            }
-            else if (c == ')' && !--state->subst) {
-                subst_close(state);
-            }
-            continue;
-        }
-
-        if (ansi || opens_subst) {
-            if (!in_word) {
-                in_word = true;
-                word_start = i;
-            }
-            cmd_position = false;
-            if (ansi) {
-                state->quote = '$';
-            }
-            else {
-                subst_open(state);
-            }
-            ++i;
-            continue;
-        }
-
-        if (c == '\\') {
-            if (i + 1 == len) { // line continuation
-                scan.backslash = true;
-                end = i;
-                break;
-            }
-            if (!in_word) {
-                in_word = true;
-                word_start = i;
-            }
-            ++i;
-            continue;
-        }
-
-        if (c == '\'' || c == '"') {
-            if (!in_word) {
-                in_word = true;
-                word_start = i;
-            }
-            cmd_position = false; // a quoted word is never a keyword
-            state->quote = c;
-            continue;
-        }
-
-        if (c == '#' && !in_word) { // a comment runs to the end of the line
-            end = i;
-            break;
-        }
-
-        if (script_is_space(c) || script_is_separator(c)) {
-            if (in_word && cmd_position) {
-                cmd_position = script_keyword(line + word_start, i - word_start, state);
-            }
-            else if (in_word) {
-                cmd_position = false;
-            }
-            in_word = false;
-            if (script_is_separator(c)) {
-                cmd_position = true;
-            }
-            continue;
-        }
-
-        if (!in_word) {
-            in_word = true;
-            word_start = i;
-        }
-    }
-
-    if (in_word && cmd_position && !state->quote && !state->frames && end == len) {
-        script_keyword(line + word_start, len - word_start, state);
-    }
-
-    // trailing whitespace isn't needed, except inside quotes and before a backslash continuation (it separates words)
-    if (!state->quote && !state->frames && !scan.backslash) {
-        while (end > 0 && script_is_space(line[end - 1])) {
-            --end;
-        }
-    }
-    scan.length = end;
-
-    if (state->quote || state->frames || scan.backslash) {
-        scan.continues = scan.backslash;
-        return scan;
-    }
-
-    // what the line ends with decides whether the next line continues the command and how they're joined
-    if (end >= 2 && (!memcmp(line + end - 2, "&&", 2) || !memcmp(line + end - 2, "||", 2))) {
-        scan.continues = true;
-        scan.joins_with_space = true;
-    }
-    else if (end >= 1 && (line[end - 1] == '|' || line[end - 1] == ';' || line[end - 1] == '(' ||
-                          line[end - 1] == '&')) {
-        scan.continues = line[end - 1] == '|';
-        scan.joins_with_space = true;
-    }
-    else {
-        size_t last_word = end;
-        while (last_word > 0 && !script_is_space(line[last_word - 1]) && !script_is_separator(line[last_word - 1])) {
-            --last_word;
-        }
-        const char* word = line + last_word;
-        size_t word_len = end - last_word;
-        scan.joins_with_space = script_word_is(word, word_len, "then") || script_word_is(word, word_len, "do") ||
-                                script_word_is(word, word_len, "else") || script_word_is(word, word_len, "{");
-    }
-
-    return scan;
-}
-
-/* script_line_get
- * The line starting at pos, without its newline.
- * Returns: the length of the line, *next is where the line after it starts.
- */
-[[nodiscard]]
-static size_t script_line_get(Script* restrict script, size_t pos, size_t* restrict next)
-{
+    script_fill(script, pos);
     const char* start = script->source.value + pos;
     size_t remaining = script->source.length - pos;
     const char* newline = memchr(start, '\n', remaining);
-    size_t len = newline ? (size_t)(newline - start) : remaining;
-    *next = newline ? pos + len + 1 : script->source.length;
-    return len;
+    return newline ? (size_t)(newline - script->source.value) + 1 : script->source.length;
 }
 
 /* script_line_is_empty
@@ -292,11 +102,49 @@ static bool script_line_is_empty(const char* restrict line, size_t len)
         if (line[i] == '#') {
             return true;
         }
-        if (!script_is_space(line[i])) {
+        if (!script_is_space(line[i]) && line[i] != '\n') {
             return false;
         }
     }
     return true;
+}
+
+/* script_incomplete
+ * Whether the text needs more lines: an unterminated quote, construct, or here-document.
+ */
+[[nodiscard]]
+static bool script_incomplete(const char* restrict text, size_t len, Arena scratch)
+{
+    char* copy = arena_malloc(&scratch, len + 1, char);
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    Lexemes lexemes = {0};
+    lex((Str){.value = copy, .length = len + 1}, &lexemes, &scratch);
+    if (lexemes.too_long) {
+        return false; // the interpreter reports it
+    }
+    if (lexemes.incomplete || lexemes.heredoc_eof) {
+        return true;
+    }
+    Parser_Output parsed = parse(&lexemes, &scratch);
+    return parsed.parser_errno == PE_INCOMPLETE;
+}
+
+/* script_incomplete_not_heredoc
+ * Incomplete for a reason other than a here-document without its delimiter.
+ */
+[[nodiscard]]
+static bool script_incomplete_not_heredoc(const char* restrict text, size_t len, Arena scratch)
+{
+    Lexemes lexemes = {0};
+    lex((Str){.value = (char*)text, .length = len + 1}, &lexemes, &scratch);
+    if (lexemes.too_long) {
+        return false;
+    }
+    if (lexemes.incomplete) {
+        return true;
+    }
+    return parse(&lexemes, &scratch).parser_errno == PE_INCOMPLETE;
 }
 
 [[nodiscard]]
@@ -305,82 +153,43 @@ bool script_next(Script* restrict script, Str* restrict cmd, Arena* restrict scr
     assert(script); assert(cmd); assert(scratch);
 
     // skip empty and comment lines
-    size_t next;
+    script_fill(script, script->pos);
     while (script->pos < script->source.length) {
-        size_t len = script_line_get(script, script->pos, &next);
-        if (!script_line_is_empty(script->source.value + script->pos, len)) {
+        size_t end = script_line_end(script, script->pos);
+        if (!script_line_is_empty(script->source.value + script->pos, end - script->pos)) {
             break;
         }
-        script->pos = next;
+        script->pos = end;
         ++script->line;
+        script_fill(script, script->pos);
     }
     if (script->pos >= script->source.length) {
         return false;
     }
 
-    // first pass: find where the command ends, so the output can be allocated once.
-    // joining adds at most 2 characters ("; ") per line, replacing the newline.
     size_t start = script->pos;
-    size_t end = start;
-    size_t lines = 0;
-    Script_State state = {0};
-    bool complete = false;
-    while (end < script->source.length) {
-        size_t len = script_line_get(script, end, &next);
-        Line_Scan scan = script_line_scan(script->source.value + end, len, &state);
-        end = next;
+    size_t end = script_line_end(script, start);
+    size_t lines = 1;
+    bool incomplete;
+    while ((incomplete = script_incomplete(script->source.value + start, end - start, *scratch)) &&
+           (script_fill(script, end), end < script->source.length)) {
+        end = script_line_end(script, end);
         ++lines;
-        if (!state.quote && !state.frames && state.depth <= 0 && !scan.continues) {
-            complete = true;
-            break;
-        }
     }
 
-    // second pass: join the lines
-    size_t capacity = (end - start) + lines * 2 + 1;
-    char* out = arena_malloc(scratch, capacity, char);
-    size_t out_len = 0;
-    state = (Script_State){0};
-    Line_Scan prev = {.joins_with_space = true};
-    bool first = true;
-    for (size_t pos = start; pos < end; pos = next) {
-        size_t len = script_line_get(script, pos, &next);
-        const char* line = script->source.value + pos;
-        bool in_quote = state.quote != 0 || state.frames > 0;
-        Line_Scan scan = script_line_scan(line, len, &state);
-
-        if (in_quote) { // a newline inside quotes or $( ) is part of the string or the command
-            out[out_len++] = '\n';
-        }
-        else if (!scan.length && !scan.backslash) {
-            continue; // empty or comment line inside a construct
-        }
-        else if (!first && !prev.backslash) {
-            if (!prev.joins_with_space) {
-                out[out_len++] = ';';
-            }
-            out[out_len++] = ' ';
-        }
-
-        // leading whitespace isn't needed, except inside quotes and after a backslash continuation
-        size_t skip = 0;
-        if (!in_quote && !prev.backslash) {
-            while (skip < scan.length && script_is_space(line[skip])) {
-                ++skip;
-            }
-        }
-        memcpy(out + out_len, line + skip, scan.length - skip);
-        out_len += scan.length - skip;
-        prev = scan;
-        first = false;
+    size_t len = end - start;
+    while (len && (script->source.value[start + len - 1] == '\n' || script->source.value[start + len - 1] == '\r')) {
+        --len; // the last line's newline
     }
-    assert(out_len < capacity);
-    out[out_len] = '\0';
+    char* out = arena_malloc(scratch, len + 1, char);
+    memcpy(out, script->source.value + start, len);
+    out[len] = 0;
 
     script->cmd_line = script->line;
     script->line += lines;
     script->pos = end;
-    script->unterminated = !complete;
-    *cmd = (Str){.value = out, .length = out_len + 1};
+    // a here-document can end at the end of the script, like bash (with a warning)
+    script->unterminated = incomplete && script_incomplete_not_heredoc(out, len, *scratch);
+    *cmd = (Str){.value = out, .length = len + 1};
     return true;
 }

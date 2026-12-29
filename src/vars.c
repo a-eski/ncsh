@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdint.h>
+#include <stdio.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,10 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     if (!var) {
         return false;
     }
+    if (var->readonly) {
+        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        return false;
+    }
 
     size_t len = value.length ? value.length - 1 : 0;
     char* copy = arena_malloc(&shell->arena, len + 1, char);
@@ -111,6 +116,7 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
         memcpy(copy, value.value, len);
     }
     *var = Var_s(((Str){.value = copy, .length = len + 1}));
+    var->readonly = false;
 
     // keep exported variables exported: commands get the environment, not the shell's variables
     size_t key_len = key.length - 1;
@@ -118,9 +124,24 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     if (key_len < sizeof(name)) {
         memcpy(name, key.value, key_len);
         name[key_len] = 0;
-        if (getenv(name)) {
+        if (getenv(name) || shell->opt.allexport) { // set -a exports every assignment
             setenv(name, copy, 1);
         }
     }
+    return true;
+}
+
+bool vars_unset(Shell* restrict shell, Str key)
+{
+    assert(shell);
+    Var* var = vars_get(shell->vars, key);
+    if (var && var->readonly) {
+        fprintf(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable\n", (int)(key.length - 1), key.value);
+        return false;
+    }
+    if (var) {
+        *var = (Var){0};
+    }
+    unsetenv(key.value);
     return true;
 }

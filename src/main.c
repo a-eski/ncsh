@@ -221,6 +221,7 @@ static char* init(Shell* restrict shell, char** restrict envp)
 
     shell->interactive = true;
     shell->pid = getpid();
+    shell->start_time = (long)time(NULL);
     shell->name = Str_Lit("ncsh");
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
@@ -369,9 +370,8 @@ static char* noninteractive_read_all(int fd, size_t* restrict len)
  * Returns: exit status, the status of the last command or of exit.
  */
 [[nodiscard]]
-static int noninteractive_run(Str source, const char* restrict name, Shell* restrict shell)
+static int noninteractive_run(Script* restrict script, const char* restrict name, Shell* restrict shell)
 {
-    Script script = script_init(source);
 
     // builtins longjmp here on unrecoverable write failures
     if (setjmp(env_jmp_buf)) {
@@ -381,17 +381,18 @@ static int noninteractive_run(Str source, const char* restrict name, Shell* rest
     while (true) {
         Arena scratch = shell->scratch; // reset for each command
         Str cmd;
-        if (!script_next(&script, &cmd, &scratch)) {
+        if (!script_next(script, &cmd, &scratch)) {
             break;
         }
 
-        if (script.unterminated) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", name, script.cmd_line);
+        if (script->unterminated) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", name, script->cmd_line);
             return 2;
         }
 
         shell->input.buffer = cmd.value;
         shell->input.pos = cmd.length;
+        shell->line_base = script->cmd_line;
         int rv = interpreter_run(shell, scratch);
         shell->input.buffer = NULL;
         shell->input.pos = 0;
@@ -400,7 +401,7 @@ static int noninteractive_run(Str source, const char* restrict name, Shell* rest
             break;
         }
         if (rv == EXIT_SYNTAX_ERROR) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", name, script.cmd_line);
+            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", name, script->cmd_line);
             return 2;
         }
         if (rv == EXIT_FAILURE) {
@@ -481,31 +482,30 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     // the script
     const char* name = command ? "-c" : file ? file : "stdin";
     char* buffer = NULL;
-    Str source;
+    Script script;
     if (command) {
-        source = (Str){.value = (char*)command, .length = strlen(command)};
+        script = script_init((Str){.value = (char*)command, .length = strlen(command)});
     }
-    else {
-        int fd = STDIN_FILENO;
-        if (file) {
-            fd = open(file, O_RDONLY | O_CLOEXEC);
-            if (fd < 0) {
-                int open_errno = errno;
-                tty_fprintln(stderr, "ncsh: %s: %s", file, strerror(open_errno));
-                return open_errno == ENOENT ? 127 : 126;
-            }
+    else if (file) {
+        int fd = open(file, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            int open_errno = errno;
+            tty_fprintln(stderr, "ncsh: %s: %s", file, strerror(open_errno));
+            return open_errno == ENOENT ? 127 : 126;
         }
         size_t len = 0;
         buffer = noninteractive_read_all(fd, &len);
         int read_errno = errno;
-        if (file) {
-            close(fd);
-        }
+        close(fd);
         if (!buffer) {
             tty_fprintln(stderr, "ncsh: %s: %s", name, strerror(read_errno));
             return 126;
         }
-        source = (Str){.value = buffer, .length = len};
+        script = script_init((Str){.value = buffer, .length = len});
+    }
+    else {
+        // stdin is read as the script runs: commands in it can read the lines after them (read, cat)
+        script = script_init_fd(STDIN_FILENO);
     }
 
     Shell shell = {0};
@@ -520,6 +520,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     env_new(&shell, envp, &shell.arena);
     vars_new(&shell);
     shell.pid = getpid();
+    shell.start_time = (long)time(NULL);
     shell.name = Str_Get((char*)param_name);
     if (params_start < argc) {
         shell.params_count = (size_t)(argc - params_start);
@@ -529,8 +530,9 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
         }
     }
 
-    int rv = noninteractive_run(source, name, &shell);
+    int rv = noninteractive_run(&script, name, &shell);
 
+    script_free(&script);
     free(memory);
     free(buffer);
     return rv;
@@ -593,6 +595,34 @@ int main(int argc, char** argv, char** envp)
         shell.input.pos = strlen(shell.input.buffer) + 1;
 
         int command_result = interpreter_run(&shell, shell.scratch);
+        while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
+            char* more = bestline("> ");
+            if (!more) { // Ctrl-D or Ctrl-C: the command is dropped
+                if (errno != EINTR) {
+                    tty_fprintln(stderr, "ncsh: syntax error: unexpected end of file");
+                    shell.status = 2;
+                }
+                errno = 0;
+                command_result = EXIT_SYNTAX_ERROR;
+                break;
+            }
+            size_t len = strlen(shell.input.buffer);
+            size_t more_len = strlen(more);
+            char* joined = malloc(len + more_len + 2);
+            if (!joined) {
+                free(more);
+                command_result = EXIT_FAILURE;
+                break;
+            }
+            memcpy(joined, shell.input.buffer, len);
+            joined[len] = '\n';
+            memcpy(joined + len + 1, more, more_len + 1);
+            free(more);
+            free(shell.input.buffer);
+            shell.input.buffer = joined;
+            shell.input.pos = len + more_len + 2;
+            command_result = interpreter_run(&shell, shell.scratch);
+        }
         if (command_result == EXIT_FAILURE) {
             rv = EXIT_FAILURE;
             break;

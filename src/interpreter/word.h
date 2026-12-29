@@ -47,12 +47,33 @@ bool word_expand(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* 
 [[nodiscard]]
 Str* word_expand_str(Str word, enum Word_Flags flags, Shell* restrict shell, Arena* restrict scratch);
 
+/* word_expand_heredoc
+ * A here-document's body: parameter, command and arithmetic expansion, backslashes escape $ ` \ and newlines.
+ * Returns: the body (allocated in scratch), or NULL when expansion failed (the error was printed).
+ */
+[[nodiscard]]
+Str* word_expand_heredoc(Str body, Shell* restrict shell, Arena* restrict scratch);
+
+/* word_expand_pattern
+ * Expand word into an fnmatch pattern: quoted characters are escaped so they match themselves (case, [[ == ]]).
+ * Returns: the pattern (allocated in scratch), or NULL when expansion failed.
+ */
+[[nodiscard]]
+Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratch);
+
 /* word_arith
  * (( expr )): expand expr like in double quotes ($X, $(cmd)), then evaluate it (arith.h).
  * Returns: false on an error (printed). Otherwise the value is in out.
  */
 [[nodiscard]]
 bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_t* restrict out);
+
+/* word_braces
+ * Brace expansion of the raw word: {a,b}c is ac bc, {1..3} is 1 2 3 (bash). The words are expanded afterwards.
+ * Returns: the number of words in out (allocated in scratch), 1 when there's nothing to expand.
+ */
+[[nodiscard]]
+size_t word_braces(Str word, Arena* restrict scratch, Str** restrict out);
 
 /* word_needs_expansion
  * Whether s contains anything word_expand would change: quotes, backslashes, $, `, ~, or * ? [.

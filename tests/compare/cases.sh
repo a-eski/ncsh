@@ -191,15 +191,127 @@ same 'n=0; while [ $n -lt 3 ]; do n=$((n + 1)); false; echo $n; done'
 same 'for i in 1 2; do ls /nonexistent; done; echo $?'
 same 'for ((i = 0; i < 2; i++)); do ls /nonexistent; done; echo $?'
 
+# language (step 3): the syntax tree parser and executor
+same 'if true; then echo a; echo b; elif false; then echo c; else echo d; fi'
+same 'for i in 1 2 3; do if [ $i = 2 ]; then continue; fi; echo $i; done'
+same 'for i in a b; do for j in 1 2; do [ $j = 2 ] && continue 2; echo $i$j; done; done'
+same 'i=0; while true; do i=$((i + 1)); [ $i -gt 3 ] && break; echo $i; done'
+same 'for i in 1 2; do for j in 1 2; do echo $i$j; break 2; done; done; echo after'
+same 'n=0; until [ $n -ge 3 ]; do n=$((n + 1)); done; echo $n'
+same '! false; echo $?; ! true; echo $?'
+same '{ echo a; echo b; } | tr a-z A-Z'
+same 'x=1; { x=2; }; echo $x; (x=3; echo in $x); echo $x'
+same '(exit 3); echo $?'
+same 'case foo.c in *.h) echo h;; *.c | *.cc) echo c;; *) echo other;; esac'
+same 'case x in y) echo y;; esac; echo $?'
+same 'p="*"; case abc in "$p") echo quoted;; $p) echo pattern;; esac'
+same 'case abc in a*) echo first;;& *c) echo second;; esac'
+same 'case 5 in [0-9]) echo digit;; esac'
+same 'f() { echo "f: $# $1 $2"; }; f a "b c"'
+same 'f() { local x=in; echo $x; }; x=out; f; echo $x'
+same 'f() { return 3; }; f; echo $?'
+same 'function g { echo g $1; }; g x'
+same 'fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(( $1 - 1 ))) )); fi; }; fact 6'
+same 'f() { echo in; }; f | tr a-z A-Z'
+same 'set -- a b; f() { echo $1; }; f c; echo $1'
+same 'count() { n=0; for i; do n=$((n + 1)); done; echo $n; }; count a b c'
+same 'cat <<EOF
+x $HOME
+EOF'
+same 'cat <<-EOF
+	tab
+	EOF'
+same "cat <<'EOF'
+\$HOME \`x\`
+EOF"
+same 'cat <<< "here string"'
+same 'echo err >&2 2>/dev/null; echo two 2>&1 | cat'
+same 'ls /nonexistent 2>&1 | wc -l'
+same 'echo a > f1; echo b >> f1; cat < f1; cat f1 | wc -l'
+same 'for i in 1 2; do echo $i; done > f2; cat f2'
+same 'if true; then echo yes; fi > f3; cat f3'
+same 'exec 3>f4; echo three >&3; exec 3>&-; cat f4'
+same '[ abc = abc ] && echo eq; [ 3 -lt 5 ] && echo lt; [ -d . ] && echo dir; [ ! -f nope ] && echo none'
+same '[ -n "" ] || echo empty; [ x ] && echo nonempty; [ 1 -eq 1 -a 2 -gt 1 ] && echo and'
+same '[ x -eq 1 ]; echo $?'
+same '[[ abc == a* ]] && echo glob; [[ abc == "a*" ]] || echo literal; [[ x =~ ^x$ ]] && echo re'
+same '[[ -n x && ( 1 -lt 2 || -z y ) ]] && echo grouped; [[ 2+3 -eq 5 ]] && echo arith'
+same 'x="a b"; [[ $x == "a b" ]] && echo nosplit'
+same 'eval "y=5; echo \$y"; cmd="echo hi"; eval $cmd'
+same 'type cd; type if'
+same 'command echo hi; f() { echo f; }; command -v f'
+same 'yes | head -3'
+same 'true | false; echo $?; false | true; echo $?'
+same 'echo a && echo b || echo c; false && echo d || echo e'
+same 'sleep 0.1 & echo bg; wait 2>/dev/null; echo done'
+same 'x=$(for i in 1 2; do echo $i; done); echo $x'
+same 'for f in *.txt; do echo $f; done'
+same 'while read_line=x; [ -z "$done" ]; do done=1; echo once; done'
+
+same 'printf "a b c\nd e\n" | while read x y; do echo "[$x][$y]"; done'
+same 'printf "  lead  trail  \n" | { read l; echo "[$l]"; }'
+same 'IFS=: read a b c <<< "1:2:3:4"; echo $a $b $c'
+same 'printf "x\\\\y\n" | { read v; echo $v; }; printf "x\\\\y\n" | { read -r v; echo $v; }'
+same 'echo -n last | { read v; echo "$? $v"; }'
+same 'read <<< "reply line"; echo "$REPLY"'
+same 'export FOO=bar; sh -c "echo \$FOO"; X=1; export X; sh -c "echo \$X"'
+same 'sleep 0.1 & wait $!; echo $?; (exit 4) & wait $!; echo $?'
+same 'printf "1\n2\n3\n" > nums; while read n; do echo "n=$n"; done < nums'
+
+# set options, readonly, dynamic variables (step 3)
+same 'set -e; false || echo or; if false; then :; fi; ! true; false && echo x; echo before; f() { false; echo inf; }; f; echo after'
+same 'set -e; x=$(false; echo sub); echo "x=$x"; (false); echo after'
+same 'set -e; while false; do :; done; until true; do :; done; echo loops; false; echo no'
+same 'set -e; { false; echo in; }; echo out'
+same 'set -e; true | false; echo no'
+same 'set -e; set +e; false; echo continues'
+same 'set -u; echo ${X-def}; echo "$@"; echo $X; echo after'
+same 'set -u; echo ${#Y}'
+same 'set -o pipefail; false | true; echo $?; true | false | true; echo $?; true | true; echo $?'
+same 'set -f; echo *.txt; set +f; echo *.txt'
+same 'set -a; Y=exported; sh -c '"'"'echo $Y'"'"''
+same 'set -- a b; set -e; echo $#; set --; echo $#'
+same 'set -C; echo a > nc; echo b > nc; echo $?; echo c >| nc; cat nc'
+same 'set -x; echo traced' 
+same 'set -o errexit -o nounset; set +o errexit; false; echo still'
+same 'readonly X=1; echo $X; readonly -p | grep X='
+same 'readonly X=1; X=2; echo not reached'
+same 'readonly R=1; f() { local R=2; }; f; echo $R'
+same 'f() { echo f; }; unset -f f; f; echo $?'
+same 'echo $LINENO; echo $LINENO
+echo $LINENO'
+same 'x=$RANDOM; [ $x -ge 0 ] && [ $x -lt 32768 ] && echo random'
+same '[ $SECONDS -lt 5 ] && echo seconds'
+same 'case a in a) echo 1;& b) echo 2;& c) echo 3;; d) echo 4;; esac'
+same 'cd /nonexistent 2>/dev/null; echo $?; cd /; cd - >/dev/null; echo ok'
+
+# brace expansion (step 4)
+same 'echo {a,b} x{1,2}y {a,{b,c}}d {1..5} {5..1} {a..e} {1..10..3} {05..10} {-05..3}'
+same 'echo {a} {} {x,} "{a,b}" \{a,b\} ${HOME:+{q,r}} {1..3}{a,b} a{,}b {z..w} {1..a} {a,b}{c..d}'
+same 'x=1; echo {$x,2} {a,b,"c d"} {"x","y"}z; for i in {1..3}; do echo $i; done'
+same 'echo {1..2..-1} {1..5..0} {a..c..2}'
+same 'touch f{1,2,3}.log; echo f*.log; echo {f1,nope}.log'
+
+# printf (step 4)
+same 'printf "%s-%d|%5.2f|%-4s|%x|%o|%c|%e|%%|%b|%q\n" a 42 3.14159 ab 255 8 xyz 1234.5 "a\tb" "a b'"'"'c"'
+same 'printf "%s\n" 1 2 3; printf "%s %s\n" a b c; printf "%s %s\n" only; printf "%s\n"; printf "no newline"; echo'
+same 'printf "%d\n" abc; echo $?; printf "%d %i %u\n" 0x10 010 -1; printf "%d\n" "'"'"'A"'
+same 'printf "%3d|%-3d|%03d|%+d|% d\n" 5 5 5 5 5; printf "%.3s|%*d|%-*d|\n" abcdef 4 7 3 8'
+same 'printf "a\tb\x41\101\n"; printf "\c not an escape\n"; printf "%b\n" "x\cy"; echo'
+same 'printf -v V "%s=%s" k v; echo $V; printf "%q\n" "" "tab	x" "~home" "a*b"'
+same 'printf "%x %X %#x %#o\n" 255 255 255 8; printf "%.2e %g %G\n" 12345.678 0.0001 1e20'
+same 'printf "%5s|%-5s|%.1s\n" ab cd ef; printf "%c%c" hello | od -c | head -1'
+same 'for f in a b; do printf "[%s]" "$f"; done; echo; printf "%s\n" "$(printf "%03d" 7)"'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
-xfail 'if true; then echo a; echo b; fi'                 # 3: several commands in if bodies
-xfail 'for i in 1 2; do echo $i; echo x; done'           # 3: several commands in for bodies
-xfail 'f() { echo in f; }; f'                            # 3: functions
-xfail 'case a in a) echo yes;; esac'                     # 3: case
-xfail 'X=foo; if [ $X = foo ]; then echo yes; fi'        # 4: test with strings
-xfail 'echo {a,b}'                                       # 4: brace expansion
+same 'if true; then echo a; echo b; fi'
+same 'for i in 1 2; do echo $i; echo x; done'
+same 'f() { echo in f; }; f'
+same 'case a in a) echo yes;; esac'
+same 'X=foo; if [ $X = foo ]; then echo yes; fi'
+same 'echo {a,b}'
 same 'X=1; ((X++)); echo $X'
-xfail 'cat <<EOF
+same 'cat <<EOF
 here
-EOF'                                                     # 3: here-documents
+EOF'

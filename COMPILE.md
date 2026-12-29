@@ -114,9 +114,8 @@ make acceptance_tests_bash # or make atb, ncsh-bash only
 make test_ac # or make tac
 make test_lex # or make tlx
 make test_script # or make tsc, splitting scripts into commands for noninteractive mode
-make test_parse # or make tp
-make test_expand # or make te
-make test_vm # or make tvm
+make test_parse # or make tp, the syntax tree
+make test_exec # or make tex, running commands: control flow, functions, redirections
 make test_arith # or make tari, $(( )) arithmetic
 make test_conf # or make tc
 make test_fzf # or make tf
@@ -137,8 +136,8 @@ Each fuzzer runs until stopped or it finds a crash (saved as crash-* in the repo
 make fuzz_ac # or make fac, autocompletion trie
 make fuzz_lex # or make fp, lexer
 make fuzz_parse # or make fpa, lexer + parser
-make fuzz_expand # or make fex, variable/home/glob/alias expansion
-make fuzz_vm_math # or make fvm, $(( )) arithmetic and numeric conditions
+make fuzz_expand # or make fex, word expansion of every word in the syntax tree
+make fuzz_vm_math # or make fvm, $(( )) arithmetic and test conditions
 make fuzz_conf # or make fcf, rc file (ncshrc) processing
 make fuzz_script # or make fsc, noninteractive mode: scripts split into commands, lexed and parsed (nothing runs)
 make fuzz_history # or make fh, history file loading + autocompletion hints
