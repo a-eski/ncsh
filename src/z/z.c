@@ -284,6 +284,11 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
 
     uint32_t number_of_entries = 0;
     size_t bytes_read = fread(&number_of_entries, sizeof(uint32_t), 1, file);
+    if (!bytes_read && feof(file) && !ftell(file)) {
+        // an empty file: a new database (created above by a shell that hasn't saved any directories yet)
+        fclose(file);
+        return Z_SUCCESS;
+    }
     if (!number_of_entries) {
         tty_writeln(Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
         fclose(file);

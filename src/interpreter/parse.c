@@ -251,23 +251,38 @@ static inline bool p_is_name_char(char c)
 }
 
 /* p_is_assignment
- * NAME=value: the name has no quotes, so the = comes before any of them.
+ * NAME=value, NAME+=value, NAME[sub]=value, NAME=(...): the name has no quotes, so the = comes before any of them.
  */
 [[nodiscard]]
 static bool p_is_assignment(Str s)
 {
-    if (s.length < 3 || !p_is_name_start(s.value[0])) {
+    size_t len = s.length ? s.length - 1 : 0;
+    if (!len || !p_is_name_start(s.value[0])) {
         return false;
     }
-    for (size_t i = 1; i + 1 < s.length; ++i) {
-        if (s.value[i] == '=') {
-            return true;
+    size_t i = 1;
+    while (i < len && p_is_name_char(s.value[i])) {
+        ++i;
+    }
+    if (i < len && s.value[i] == '[') {
+        int depth = 0;
+        for (++i; i < len; ++i) {
+            if (s.value[i] == '[') {
+                ++depth;
+            }
+            else if (s.value[i] == ']' && !depth--) {
+                break;
+            }
         }
-        if (!p_is_name_char(s.value[i])) {
+        if (i >= len) {
             return false;
         }
+        ++i;
     }
-    return false;
+    if (i < len && s.value[i] == '+') {
+        ++i;
+    }
+    return i < len && s.value[i] == '=';
 }
 
 [[nodiscard]]
@@ -1089,4 +1104,242 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena)
         break;
     }
     return n;
+}
+
+/* AST text, for jobs and type */
+
+typedef struct {
+    char* buf;
+    size_t len;
+    size_t cap;
+    Arena* a;
+} Text;
+
+static void text_add(Text* restrict t, const char* restrict s, size_t n)
+{
+    if (t->len + n + 1 > t->cap) {
+        size_t capacity = t->cap ? t->cap * 2 : 128;
+        while (capacity < t->len + n + 1) {
+            capacity *= 2;
+        }
+        char* grown = arena_malloc(t->a, capacity, char);
+        if (t->len) {
+            memcpy(grown, t->buf, t->len);
+        }
+        t->buf = grown;
+        t->cap = capacity;
+    }
+    memcpy(t->buf + t->len, s, n);
+    t->len += n;
+    t->buf[t->len] = 0;
+}
+
+static void text_str(Text* restrict t, const char* restrict s)
+{
+    text_add(t, s, strlen(s));
+}
+
+static void text_node(Text* restrict t, Node* restrict n, int depth);
+
+static void text_redirs(Text* restrict t, Redir* restrict r)
+{
+    static const char* ops[] = {"<", ">", ">>", ">|", "<>", "<&", ">&", "&>", "&>>", "<<", "<<<"};
+    for (; r; r = r->next) {
+        text_str(t, " ");
+        bool input = r->type == R_IN || r->type == R_INOUT || r->type == R_DUP_IN || r->type == R_HEREDOC ||
+                     r->type == R_HERESTRING;
+        if (r->type != R_OUT_ERR && r->type != R_APPEND_ERR && r->fd != (input ? 0 : 1)) {
+            char fd[16];
+            snprintf(fd, sizeof(fd), "%d", r->fd);
+            text_str(t, fd);
+        }
+        text_str(t, ops[r->type]);
+        if (r->type != R_DUP_IN && r->type != R_DUP_OUT) { // like bash: > out, but 2>&1
+            text_str(t, " ");
+        }
+        text_str(t, r->type == R_HEREDOC ? (r->quoted ? "'EOF'" : "EOF") : r->target.value);
+    }
+}
+
+static void text_words(Text* restrict t, Str* restrict words, size_t count, bool* restrict first)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!*first) {
+            text_str(t, " ");
+        }
+        *first = false;
+        text_str(t, words[i].value);
+    }
+}
+
+/* text_body
+ * A list inside a compound command, each command followed by ; (or & for a background one).
+ */
+static void text_body(Text* restrict t, Node* restrict n, int depth)
+{
+    if (n && n->type == N_LIST) {
+        for (size_t i = 0; i < n->list.count; ++i) {
+            text_node(t, n->list.items[i], depth + 1);
+            text_str(t, n->list.items[i]->type == N_BG ? " " : "; ");
+        }
+        return;
+    }
+    text_node(t, n, depth + 1);
+    text_str(t, n && n->type == N_BG ? " " : "; ");
+}
+
+static void text_node(Text* restrict t, Node* restrict n, int depth)
+{
+    if (!n || depth > 100) {
+        return;
+    }
+    switch (n->type) {
+    case N_CMD: {
+        bool first = true;
+        text_words(t, n->cmd.assigns, n->cmd.assigns_count, &first);
+        text_words(t, n->cmd.words, n->cmd.count, &first);
+        text_redirs(t, n->redirs);
+        return;
+    }
+    case N_PIPE:
+        for (size_t i = 0; i < n->list.count; ++i) {
+            if (i) {
+                text_str(t, " | ");
+            }
+            text_node(t, n->list.items[i], depth + 1);
+        }
+        return;
+    case N_AND:
+    case N_OR:
+        text_node(t, n->bin.left, depth + 1);
+        text_str(t, n->type == N_AND ? " && " : " || ");
+        text_node(t, n->bin.right, depth + 1);
+        return;
+    case N_NOT:
+        text_str(t, "! ");
+        text_node(t, n->one.child, depth + 1);
+        return;
+    case N_LIST:
+        for (size_t i = 0; i < n->list.count; ++i) {
+            if (i) {
+                text_str(t, n->list.items[i - 1]->type == N_BG ? " " : "; ");
+            }
+            text_node(t, n->list.items[i], depth + 1);
+        }
+        return;
+    case N_BG:
+        text_node(t, n->one.child, depth + 1);
+        text_str(t, " &");
+        return;
+    case N_IF:
+        text_str(t, "if ");
+        text_body(t, n->if_.cond, depth);
+        text_str(t, "then ");
+        text_body(t, n->if_.then, depth);
+        while (n->if_.els && n->if_.els->type == N_IF && !n->if_.els->redirs) { // elif
+            n = n->if_.els;
+            text_str(t, "elif ");
+            text_body(t, n->if_.cond, depth);
+            text_str(t, "then ");
+            text_body(t, n->if_.then, depth);
+        }
+        if (n->if_.els) {
+            text_str(t, "else ");
+            text_body(t, n->if_.els, depth);
+        }
+        text_str(t, "fi");
+        break;
+    case N_WHILE:
+    case N_UNTIL:
+        text_str(t, n->type == N_WHILE ? "while " : "until ");
+        text_body(t, n->loop.cond, depth);
+        text_str(t, "do ");
+        text_body(t, n->loop.body, depth);
+        text_str(t, "done");
+        break;
+    case N_FOR: {
+        text_str(t, "for ");
+        text_str(t, n->for_.name.value);
+        if (n->for_.has_in) {
+            text_str(t, " in");
+            for (size_t i = 0; i < n->for_.count; ++i) {
+                text_str(t, " ");
+                text_str(t, n->for_.words[i].value);
+            }
+        }
+        text_str(t, "; do ");
+        text_body(t, n->for_.body, depth);
+        text_str(t, "done");
+        break;
+    }
+    case N_FOR_ARITH:
+        text_str(t, "for ((");
+        text_str(t, n->for_arith.init.value);
+        text_str(t, ";");
+        text_str(t, n->for_arith.cond.value);
+        text_str(t, ";");
+        text_str(t, n->for_arith.step.value);
+        text_str(t, ")); do ");
+        text_body(t, n->for_arith.body, depth);
+        text_str(t, "done");
+        break;
+    case N_CASE:
+        text_str(t, "case ");
+        text_str(t, n->case_.word.value);
+        text_str(t, " in ");
+        for (size_t i = 0; i < n->case_.count; ++i) {
+            Case_Item* item = &n->case_.items[i];
+            for (size_t p = 0; p < item->count; ++p) {
+                if (p) {
+                    text_str(t, " | ");
+                }
+                text_str(t, item->patterns[p].value);
+            }
+            text_str(t, ") ");
+            if (item->body) {
+                text_node(t, item->body, depth + 1);
+            }
+            text_str(t, item->end == CASE_BREAK ? ";; " : item->end == CASE_FALLTHROUGH ? ";& " : ";;& ");
+        }
+        text_str(t, "esac");
+        break;
+    case N_GROUP:
+        text_str(t, "{ ");
+        text_body(t, n->one.child, depth);
+        text_str(t, "}");
+        break;
+    case N_SUBSHELL:
+        text_str(t, "(");
+        text_node(t, n->one.child, depth + 1);
+        text_str(t, ")");
+        break;
+    case N_ARITH:
+        text_str(t, "((");
+        text_str(t, n->arith.expr.value);
+        text_str(t, "))");
+        break;
+    case N_COND: {
+        text_str(t, "[[");
+        for (size_t i = 0; i < n->cond.count; ++i) {
+            text_str(t, " ");
+            text_str(t, n->cond.words[i].value);
+        }
+        text_str(t, " ]]");
+        break;
+    }
+    case N_FUNC:
+        text_str(t, n->func.name.value);
+        text_str(t, " () ");
+        text_node(t, n->func.body, depth + 1);
+        return; // the body has its own redirections
+    }
+    text_redirs(t, n->redirs);
+}
+
+char* ast_text(Node* restrict node, Arena* restrict arena)
+{
+    Text t = {.a = arena};
+    text_add(&t, "", 0);
+    text_node(&t, node, 0);
+    return t.buf;
 }

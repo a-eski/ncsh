@@ -25,7 +25,9 @@ typedef struct {
 } Test;
 
 static const char* unary_ops[] = {"-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-L", "-n", "-N", "-O",
-                                  "-p", "-r", "-s", "-S", "-t", "-u", "-w", "-x", "-z", "-G"};
+                                  "-p", "-r", "-s", "-S", "-t", "-u", "-w", "-x", "-z", "-G", "-v"};
+
+bool (*test_var_is_set)(const char* name) = NULL;
 static const char* binary_ops[] = {"=",   "==",  "!=",  "<",   ">",   "-eq", "-ne", "-lt",
                                    "-le", "-gt", "-ge", "-nt", "-ot", "-ef"};
 
@@ -89,6 +91,9 @@ int test_unary(const char* restrict op, const char* restrict arg)
     }
     if (c == 'z') {
         return *arg ? 1 : 0;
+    }
+    if (c == 'v') { // -v NAME, -v NAME[sub]: the variable is set (the shell answers, exec.c)
+        return test_var_is_set && test_var_is_set(arg) ? 0 : 1;
     }
     if (c == 't') {
         long long fd;

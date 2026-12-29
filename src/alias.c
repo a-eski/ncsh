@@ -100,37 +100,28 @@ void alias_add_new(Str alias, Str command, Arena* restrict arena)
     ++aliases_count;
 }
 
-void alias_remove(Str alias)
+bool alias_remove(Str alias)
 {
     debugf("removing alias %s %zu\n", alias.value, alias.length);
-    size_t i;
-    bool found = false;
-    for (i = 0; i < aliases_count; ++i) {
-        if (estrcmp(alias, *aliases[i].actual_command)) {
-            found = true;
-            break;
+    for (size_t i = 0; i < aliases_count; ++i) {
+        if (estrcmp(alias, *aliases[i].alias)) { // by name, not by its command
+            memmove(aliases + i, aliases + i + 1, (aliases_count - i - 1) * sizeof(Alias));
+            --aliases_count;
+            return true;
         }
     }
+    return false;
+}
 
-    if (!found)
-        return;
-
-    // if at end of array, just remove by decrementing count
-    if (i + 1 == aliases_count) {
-        aliases[aliases_count].alias = NULL;
-        aliases[aliases_count].actual_command = NULL;
-        --aliases_count;
-        return;
+void alias_set(Str name, Str value, Arena* restrict arena)
+{
+    for (size_t i = 0; i < aliases_count; ++i) {
+        if (estrcmp(name, *aliases[i].alias)) {
+            aliases[i].actual_command = estrdup(&value, arena);
+            return;
+        }
     }
-
-    // else have to do a memmove
-    assert((ssize_t)((ssize_t)aliases_count - (ssize_t)i - 1) > 0);
-    size_t bytes = (aliases_count - i - 1) * sizeof(Alias);
-    memmove(aliases + i, aliases + i + 1, bytes);
-
-    aliases[aliases_count].alias = NULL;
-    aliases[aliases_count].actual_command = NULL;
-    --aliases_count;
+    alias_add_new(name, value, arena);
 }
 
 void alias_delete()
@@ -152,6 +143,26 @@ void alias_reset()
 void alias_print(int fd)
 {
     for (size_t i = 0; i < aliases_count; ++i) {
-        tty_dprintln(fd, "alias %s=%s", aliases[i].alias->value, aliases[i].actual_command->value);
+        alias_print_one(fd, *aliases[i].alias);
     }
+}
+
+bool alias_print_one(int fd, Str name)
+{
+    Str value = alias_check(name);
+    if (!value.value) {
+        return false;
+    }
+    // alias name='value', with ' written as '\'' like bash
+    tty_dprint(fd, "alias %s='", name.value);
+    for (const char* c = value.value; *c; ++c) {
+        if (*c == '\'') {
+            tty_dprint(fd, "'\\''");
+        }
+        else {
+            tty_dprint(fd, "%c", *c);
+        }
+    }
+    tty_dprint(fd, "'\n");
+    return true;
 }

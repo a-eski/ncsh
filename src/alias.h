@@ -27,9 +27,19 @@ void alias_add(Str alias, Arena* restrict arena);
 void alias_add_new(Str alias, Str command, Arena* restrict arena);
 
 /* alias_remove
- * Remove an alias if it exists
+ * Remove the alias named alias. Returns: false when there's no such alias.
  */
-void alias_remove(Str alias);
+bool alias_remove(Str alias);
+
+/* alias_set
+ * Define name as an alias for value, replacing an alias with the same name.
+ */
+void alias_set(Str name, Str value, Arena* restrict arena);
+
+/* alias_print_one
+ * Print alias name='value'. Returns: false when there's no such alias.
+ */
+bool alias_print_one(int fd, Str name);
 
 /* alias_delete
  * Delete all aliases.
@@ -43,6 +53,6 @@ void alias_delete();
 void alias_reset();
 
 /* alias_print
- * Print out all current aliases.
+ * Print all the aliases, alias name='value' like bash.
  */
 void alias_print(int fd);

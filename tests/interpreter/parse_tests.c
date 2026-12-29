@@ -66,6 +66,17 @@ void parse_assignments_test()
     PARSE_TEARDOWN;
 }
 
+void parse_array_assignments_test()
+{
+    PARSE_SETUP("a=(x y) b[i+1]=v c+=w d+=(z) cmd e[1]=f");
+    eassert(root->cmd.assigns_count == 4);
+    eassert(!strcmp(root->cmd.assigns[0].value, "a=(x y)"));
+    eassert(!strcmp(root->cmd.assigns[1].value, "b[i+1]=v"));
+    eassert(!strcmp(root->cmd.assigns[3].value, "d+=(z)"));
+    eassert(CMD(root, "cmd", "e[1]=f"));
+    PARSE_TEARDOWN;
+}
+
 void parse_assignment_only_test()
 {
     PARSE_SETUP("X=1");
@@ -352,6 +363,34 @@ void parse_ast_copy_test()
     PARSE_TEARDOWN;
 }
 
+// the tree printed back as text: jobs show it, type prints functions with it
+void parse_ast_text_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    const char* cases[][2] = {
+        {"ls -l | wc -l > out", "ls -l | wc -l > out"},
+        {"a && b || ! c", "a && b || ! c"},
+        {"if a; then b; elif c; then d; else e; fi", "if a; then b; elif c; then d; else e; fi"},
+        {"for i in 1 2; do echo $i; done", "for i in 1 2; do echo $i; done"},
+        {"while true\ndo\n  x\ndone 2>&1", "while true; do x; done 2>&1"},
+        {"case $x in a|b) one;; *) two;& esac", "case $x in a | b) one;; *) two;& esac"},
+        {"f() { local y=1; }", "f () { local y=1; }"},
+        {"(cd /; ls) & { a; b; }", "(cd /; ls) & { a; b; }"},
+        {"X=1 cmd <<<'s' 3>&-", "X=1 cmd <<< 's' 3>&-"},
+        {"((i++)); [[ -n $x ]]", "((i++)); [[ -n $x ]]"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Parser_Output out = parse_str(cases[i][0], &scratch_arena);
+        eassert(!out.parser_errno);
+        char* text = ast_text(out.root, &scratch_arena);
+        if (strcmp(text, cases[i][1])) {
+            printf("'%s' printed as '%s', expected '%s'\n", cases[i][0], text, cases[i][1]);
+        }
+        eassert(!strcmp(text, cases[i][1]));
+    }
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 void parser_tests()
 {
     etest_start();
@@ -359,6 +398,7 @@ void parser_tests()
     etest_run(parse_simple_test);
     etest_run(parse_assignments_test);
     etest_run(parse_assignment_only_test);
+    etest_run(parse_array_assignments_test);
     etest_run(parse_list_test);
     etest_run(parse_and_or_test);
     etest_run(parse_pipeline_test);
@@ -381,6 +421,7 @@ void parser_tests()
     etest_run(parse_incomplete_test);
     etest_run(parse_deep_nesting_test);
     etest_run(parse_ast_copy_test);
+    etest_run(parse_ast_text_test);
 
     etest_finish();
 }

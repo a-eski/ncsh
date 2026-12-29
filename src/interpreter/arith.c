@@ -30,6 +30,8 @@ typedef struct {
     size_t error_pos;  // where the error token starts
     size_t operand;    // where the right operand of the last / or % started: the error token for division by 0
     size_t last_op;    // where the last operator started: the error token when its operand is missing
+    Str keys[32];      // m[key] of associative arrays: the keys, the subscript is INT64_MIN + their position
+    size_t nkeys;
 } Arith;
 
 static int64_t arith_comma(Arith* restrict a);
@@ -105,13 +107,97 @@ static bool arith_eat(Arith* restrict a, const char* restrict op, const char* re
 /* arith_var_get
  * Value of the variable named name. A value that isn't a number is evaluated as an expression, like bash.
  */
-static int64_t arith_var_get(Arith* restrict a, const char* restrict name, size_t name_len)
+static void arith_subscript(Arith* restrict a, bool* restrict has_sub, int64_t* restrict idx);
+
+/* arith_subscript
+ * At [ after a name: the index (a[i + 1]). Negative indices are resolved by the caller.
+ */
+static void arith_subscript_name(Arith* restrict a, const char* restrict name, size_t name_len, bool* restrict has_sub,
+                                 int64_t* restrict idx)
+{
+    *has_sub = false;
+    if (a->pos >= a->len || a->s[a->pos] != '[') {
+        return;
+    }
+    if (vars_assoc_get(a->sh->vars, (Str){.value = (char*)name, .length = name_len + 1})) {
+        // an associative array: the key is the text up to ], not an expression
+        size_t start = ++a->pos;
+        int depth = 0;
+        while (a->pos < a->len && !(a->s[a->pos] == ']' && depth == 0)) {
+            depth += a->s[a->pos] == '[' ? 1 : a->s[a->pos] == ']' ? -1 : 0;
+            ++a->pos;
+        }
+        if (a->pos >= a->len || a->nkeys >= sizeof(a->keys) / sizeof(a->keys[0])) {
+            arith_error(a, "missing `]'");
+            return;
+        }
+        size_t klen = a->pos - start;
+        char* k = arena_malloc(a->scratch, klen + 1, char);
+        memcpy(k, a->s + start, klen);
+        a->keys[a->nkeys] = (Str){.value = k, .length = klen + 1};
+        *idx = INT64_MIN + (int64_t)a->nkeys++;
+        ++a->pos;
+        *has_sub = true;
+        return;
+    }
+    arith_subscript(a, has_sub, idx);
+}
+
+static void arith_subscript(Arith* restrict a, bool* restrict has_sub, int64_t* restrict idx)
+{
+    *has_sub = false;
+    if (a->pos >= a->len || a->s[a->pos] != '[') {
+        return;
+    }
+    ++a->pos;
+    *idx = arith_comma(a);
+    arith_ws(a);
+    if (a->pos >= a->len || a->s[a->pos] != ']') {
+        arith_error(a, "missing `]'");
+        return;
+    }
+    ++a->pos;
+    *has_sub = true;
+}
+
+static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, size_t name_len, bool has_sub,
+                                 int64_t idx)
 {
     Str key = {.value = (char*)name, .length = name_len + 1};
     Var* var = vars_get(a->sh->vars, key);
     const char* value = NULL;
     size_t value_len = 0;
-    if (var) {
+    if (var && var->type == V_ASSOC) { // m[key], and m alone is m[0]
+        Str k = has_sub && idx < INT64_MIN + (int64_t)a->nkeys ? a->keys[idx - INT64_MIN] : Str_Lit("0");
+        Str* element = assoc_get(var->val.m, k);
+        if (!element) {
+            return 0;
+        }
+        value = element->value;
+        value_len = element->length ? element->length - 1 : 0;
+    }
+    else if (var && (var->type == V_ARRAY || has_sub)) { // a[i], and a alone is a[0]
+        Str* element = NULL;
+        if (var->type == V_ARRAY) {
+            int64_t i = has_sub ? idx : 0;
+            if (i < 0) {
+                i += array_max(var->val.a) + 1;
+            }
+            element = i >= 0 ? array_get(var->val.a, i) : NULL;
+        }
+        else if (idx == 0) {
+            element = var->type == V_STR ? &var->val.s : NULL;
+            if (var->type == V_NUM) {
+                return var->val.n.value.i;
+            }
+        }
+        if (!element) {
+            return 0;
+        }
+        value = element->value;
+        value_len = element->length ? element->length - 1 : 0;
+    }
+    else if (var) {
         if (var->type == V_NUM) {
             return var->val.n.value.i;
         }
@@ -149,7 +235,8 @@ static int64_t arith_var_get(Arith* restrict a, const char* restrict name, size_
     return rv;
 }
 
-static void arith_var_set(Arith* restrict a, const char* restrict name, size_t name_len, int64_t value)
+static void arith_var_set_sub(Arith* restrict a, const char* restrict name, size_t name_len, bool has_sub,
+                              int64_t idx, int64_t value)
 {
     if (a->skip) {
         return;
@@ -157,10 +244,34 @@ static void arith_var_set(Arith* restrict a, const char* restrict name, size_t n
     char num[32];
     int n = snprintf(num, sizeof(num), "%lld", (long long)value);
     Str key = {.value = (char*)name, .length = name_len + 1};
-    if (!vars_set_str(a->sh, key, (Str){.value = num, .length = (size_t)n + 1})) {
-        arith_error(a, "too many variables");
+    Str v = {.value = num, .length = (size_t)n + 1};
+    Assoc* m = vars_assoc_get(a->sh->vars, key);
+    if (m) {
+        Str k = has_sub && idx < INT64_MIN + (int64_t)a->nkeys ? a->keys[idx - INT64_MIN] : Str_Lit("0");
+        assoc_set(m, k, v, &a->sh->arena);
+        return;
+    }
+    if (has_sub) {
+        Array* arr = vars_array(a->sh, key, false);
+        if (!arr) {
+            arith_error(a, "readonly variable");
+            return;
+        }
+        if (idx < 0) {
+            idx += array_max(arr) + 1;
+        }
+        if (idx < 0) {
+            arith_error(a, "bad array subscript");
+            return;
+        }
+        array_set(arr, idx, v, &a->sh->arena);
+        return;
+    }
+    if (!vars_set_str(a->sh, key, v)) {
+        arith_error(a, "assignment failed");
     }
 }
+
 
 /* arith_number
  * Decimal, 0x hex, 0 octal, or base#digits (bases 2 to 64 like bash: 0-9, a-z, A-Z, @, _).
@@ -275,12 +386,15 @@ static int64_t arith_primary(Arith* restrict a)
         }
         const char* name = a->s + start;
         size_t name_len = a->pos - start;
-        int64_t v = arith_var_get(a, name, name_len);
+        bool has_sub;
+        int64_t idx = 0;
+        arith_subscript_name(a, name, name_len, &has_sub, &idx);
+        int64_t v = arith_var_get_sub(a, name, name_len, has_sub, idx);
         if (arith_eat(a, "++", NULL)) {
-            arith_var_set(a, name, name_len, v + 1);
+            arith_var_set_sub(a, name, name_len, has_sub, idx, v + 1);
         }
         else if (arith_eat(a, "--", NULL)) {
-            arith_var_set(a, name, name_len, v - 1);
+            arith_var_set_sub(a, name, name_len, has_sub, idx, v - 1);
         }
         return v;
     }
@@ -307,8 +421,12 @@ static int64_t arith_unary(Arith* restrict a)
                 while (a->pos < a->len && arith_is_name_char(a->s[a->pos])) {
                     ++a->pos;
                 }
-                int64_t v = arith_var_get(a, a->s + start, a->pos - start) + inc;
-                arith_var_set(a, a->s + start, a->pos - start, v);
+                size_t name_len = a->pos - start;
+                bool has_sub;
+                int64_t idx = 0;
+                arith_subscript_name(a, a->s + start, name_len, &has_sub, &idx);
+                int64_t v = arith_var_get_sub(a, a->s + start, name_len, has_sub, idx) + inc;
+                arith_var_set_sub(a, a->s + start, name_len, has_sub, idx, v);
                 return v;
             }
             a->pos = save; // - -1, two unary minuses
@@ -573,11 +691,30 @@ static int64_t arith_assign(Arith* restrict a)
         }
         const char* name = a->s + start;
         size_t name_len = a->pos - start;
+        // a[i] = ...: the subscript is read without side effects first, then for real if it's an assignment
+        size_t name_end = a->pos;
+        bool has_sub = false;
+        int64_t idx = 0;
+        if (a->pos < a->len && a->s[a->pos] == '[') {
+            ++a->skip;
+            arith_subscript_name(a, name, name_len, &has_sub, &idx);
+            --a->skip;
+            if (a->error) {
+                return 0;
+            }
+            arith_ws(a);
+        }
 
         static const char* ops[] = {"<<=", ">>=", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "="};
         for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
             if (!arith_at(a, ops[i], i == sizeof(ops) / sizeof(ops[0]) - 1 ? "=" : NULL)) {
                 continue;
+            }
+            if (has_sub) {
+                size_t op_pos = a->pos;
+                a->pos = name_end;
+                arith_subscript_name(a, name, name_len, &has_sub, &idx);
+                a->pos = op_pos;
             }
             a->last_op = a->pos;
             a->pos += strlen(ops[i]);
@@ -585,7 +722,7 @@ static int64_t arith_assign(Arith* restrict a)
             size_t operand = a->operand;
             int64_t r = arith_assign(a); // right associative
             a->operand = operand;
-            int64_t l = ops[i][0] == '=' ? 0 : arith_var_get(a, name, name_len);
+            int64_t l = ops[i][0] == '=' ? 0 : arith_var_get_sub(a, name, name_len, has_sub, idx);
             int64_t v;
             switch (ops[i][0]) {
             case '=': v = r; break;
@@ -601,7 +738,7 @@ static int64_t arith_assign(Arith* restrict a)
             default: v = l >> (r & 63); break;
             }
             if (!a->error) {
-                arith_var_set(a, name, name_len, v);
+                arith_var_set_sub(a, name, name_len, has_sub, idx, v);
             }
             return v;
         }

@@ -288,6 +288,19 @@ static void pf_quote(Printf* restrict q, const char* restrict s)
     }
 }
 
+/* PF_FORMAT
+ * Format value with spec into p's output, in a buffer as big as it needs: widths like %070000d are fine.
+ */
+#define PF_FORMAT(p, spec, value)                                                                                      \
+    do {                                                                                                               \
+        int need_ = snprintf(NULL, 0, spec, value);                                                                    \
+        if (need_ > 0) {                                                                                               \
+            char* buf_ = arena_malloc((p)->scratch, (size_t)need_ + 1, char);                                          \
+            snprintf(buf_, (size_t)need_ + 1, spec, value);                                                            \
+            pf_add(p, buf_, (size_t)need_);                                                                            \
+        }                                                                                                              \
+    } while (0)
+
 /* pf_format
  * Process the format once. Returns: the number of conversions that took arguments.
  */
@@ -356,8 +369,6 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
         }
         i = k;
 
-        char out[512];
-        int written = 0;
         switch (conv) {
         case 'd':
         case 'i': {
@@ -366,7 +377,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
             long long v = pf_number(p, pf_next_arg(p), &big, &bigv);
             ++used;
             memcpy(spec + n, "lld", 4);
-            written = snprintf(out, sizeof(out), spec, v);
+            PF_FORMAT(p, spec, v);
             break;
         }
         case 'o':
@@ -381,7 +392,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
             spec[n + 1] = 'l';
             spec[n + 2] = conv;
             spec[n + 3] = 0;
-            written = snprintf(out, sizeof(out), spec, big ? bigv : (unsigned long long)v);
+            PF_FORMAT(p, spec, big ? bigv : (unsigned long long)v);
             break;
         }
         case 'e':
@@ -397,7 +408,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
             spec[n] = 'L';
             spec[n + 1] = conv;
             spec[n + 2] = 0;
-            written = snprintf(out, sizeof(out), spec, v);
+            PF_FORMAT(p, spec, v);
             break;
         }
         case 'c': {
@@ -410,7 +421,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
             char one[2] = {arg ? arg[0] : 0, 0};
             spec[n] = 's';
             spec[n + 1] = 0;
-            written = snprintf(out, sizeof(out), spec, one);
+            PF_FORMAT(p, spec, one);
             break;
         }
         case 's':
@@ -440,24 +451,14 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 if (inner.stop) { // \c: this argument's text up to it, then no more output
                     spec[n] = 's';
                     spec[n + 1] = 0;
-                    written = snprintf(out, sizeof(out), spec, arg);
-                    if (written > 0) {
-                        pf_add(p, out, (size_t)written < sizeof(out) ? (size_t)written : sizeof(out) - 1);
-                    }
+                    PF_FORMAT(p, spec, arg);
                     p->stop = true;
                     return used;
                 }
             }
             spec[n] = 's';
             spec[n + 1] = 0;
-            int len = snprintf(NULL, 0, spec, arg);
-            if (len >= 0 && (size_t)len >= sizeof(out)) { // long strings: formatted into the scratch arena
-                char* big = arena_malloc(p->scratch, (size_t)len + 1, char);
-                snprintf(big, (size_t)len + 1, spec, arg);
-                pf_add(p, big, (size_t)len);
-                continue;
-            }
-            written = snprintf(out, sizeof(out), spec, arg);
+            PF_FORMAT(p, spec, arg);
             break;
         }
         default:
@@ -465,9 +466,6 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
             p->status = 1;
             p->stop = true;
             return used;
-        }
-        if (written > 0) {
-            pf_add(p, out, (size_t)written < sizeof(out) ? (size_t)written : sizeof(out) - 1);
         }
     }
     return used;
@@ -477,7 +475,11 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
 {
     size_t i = 1;
     Str var = {0};
-    if (i + 1 < argc && !strcmp(argv[i].value, "-v")) {
+    if (i < argc && !strcmp(argv[i].value, "-v")) {
+        if (i + 2 >= argc) { // printf -v VAR without a format
+            tty_fprintln(stderr, "ncsh: printf: usage: printf [-v var] format [arguments]");
+            return 2;
+        }
         var = argv[i + 1];
         i += 2;
     }

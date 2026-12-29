@@ -15,11 +15,6 @@
 [[nodiscard]]
 int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch);
 
-/* exec_check_background
- * Collect background jobs that finished, printing them when report is set.
- */
-void exec_check_background(Processes* restrict pcs, bool report);
-
 /* exec_is_function
  * Whether name is a function defined in the shell.
  */
@@ -30,3 +25,8 @@ bool exec_is_function(Shell* restrict shell, Str name);
  * Remove the function named name (unset -f).
  */
 void exec_unset_function(Shell* restrict shell, Str name);
+
+/* exec_exit_trap
+ * Run the EXIT trap, once, when the shell exits.
+ */
+void exec_exit_trap(Shell* restrict shell, Arena scratch);

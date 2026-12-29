@@ -87,7 +87,7 @@ There are shorthands for all of the commands in the makefile.
 
 ### Dependencies
 
-There are unit tests, acceptance (end to end) tests, and fuzzers. `make check` runs all of the unit tests. `make check_local` aka `make l` runs the unit tests and the acceptance tests. The acceptance tests drive ncsh and ncsh-bash in a terminal and need ruby, tmux, and [ttytest2](https://github.com/a-eski/ttytest2). The fuzzers need clang 19.
+There are unit tests, acceptance (end to end) tests, and fuzzers. `make check` runs all of the unit tests and the end to end tests that don't need a terminal emulator (noninteractive, comparisons with bash, interactive in a pseudo-terminal). `make check_local` aka `make l` runs the unit tests and the acceptance tests. The acceptance tests drive ncsh and ncsh-bash in a terminal and need ruby, tmux, and [ttytest2](https://github.com/a-eski/ttytest2). The fuzzers need clang 19.
 
 Example for Ubuntu/Debian:
 
@@ -124,6 +124,13 @@ make test_arena # or make ta
 make test_ncsh_bash # or make tnb
 make test_noninteractive # or make tni, end to end: ncsh -c, script files, scripts on stdin (builds debug first)
 make test_compare # or make tcmp, compares ncsh -c with bash -c on the snippets in tests/compare/cases.sh
+make test_interactive # or make ti, end to end: ncsh at a prompt in a pseudo-terminal (rc file, aliases, job control,
+                      # traps, continuation lines), needs python 3
+make test_jobs # the job table and signal names
+make test_vars # variables, indexed and associative arrays
+
+# line coverage of the unit and end to end tests together, per source file (gcc and gcov)
+make coverage
 ```
 
 Test executables exit with a failure when a test fails, so `make check` stops at the first failing suite.

@@ -751,6 +751,27 @@ void lex_incomplete_test()
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
+void lex_array_assignment_test()
+{
+    // the list is part of the word, also over several lines
+    lex_expect("a=(x \"y z\" w) b[1]=q c+=(1\n2) local d=(e)", {T_ASSIGNMENT, "a=(x \"y z\" w)"},
+               {T_ASSIGNMENT, "b[1]=q"}, {T_ASSIGNMENT, "c+=(1\n2)"}, {T_CONST, "local"}, {T_WORD, "d=(e)"});
+}
+
+void lex_process_substitution_test()
+{
+    // <(cmd) and >(cmd) are part of a word, not redirections
+    lex_expect("diff <(ls a) x>(cat) < f", {T_CONST, "diff"}, {T_WORD, "<(ls a)"}, {T_WORD, "x>(cat)"}, {T_LT, "<"},
+               {T_CONST, "f"});
+}
+
+void lex_regex_word_test()
+{
+    // after =~ in [[ ]], ( ) and | belong to the regex
+    lex_expect("[[ x =~ ^(a|b)+$ ]]", {T_WORD, "[["}, {T_CONST, "x"}, {T_WORD, "=~"}, {T_WORD, "^(a|b)+$"},
+               {T_CONST, "]]"});
+}
+
 // forward declaration: implementation put at the end because it messes with clangd lsp
 void lex_word_quotes_joined_test()
 {
@@ -902,6 +923,9 @@ void lexer_tests()
     etest_run(lex_case_test);
     etest_run(lex_heredoc_test);
     etest_run(lex_incomplete_test);
+    etest_run(lex_array_assignment_test);
+    etest_run(lex_regex_word_test);
+    etest_run(lex_process_substitution_test);
     etest_run(lex_for_test);
     etest_run(lex_for_ending_semic_test);
     etest_run(lex_for_decrement_test);

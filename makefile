@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -178,15 +178,32 @@ check:
 	make test_parse
 	make test_arith
 	make test_exec
+	make test_jobs
+	make test_vars
 	make test_env
 	make test_conf
 	make test_z
 	make test_ncsh_bash
 	make test_noninteractive
 	make test_compare
+	make test_interactive
 .PHONY: c
 c:
 	make check
+
+# Line coverage of the unit and end to end tests together (gcc, gcov): tests/coverage/coverage.sh
+.PHONY: coverage
+coverage:
+	./tests/coverage/coverage.sh
+	rm -f obj/*.o obj/*.d obj/*.gcda obj/*.gcno $(target)
+
+# Interactive end to end tests: ncsh in a pseudo-terminal (rc file, aliases, continuation lines, job control, traps)
+.PHONY: test_interactive
+test_interactive:
+	make debug
+	python3 ./tests/interactive_tests.py ./bin/ncsh
+ti:
+	make test_interactive
 
 # Run User Acceptance Tests
 .PHONY: acceptance_tests
@@ -391,8 +408,22 @@ ths:
 test_exec:
 	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/exec_tests.c -o ./bin/exec_tests
 	./bin/exec_tests
+
+# Run job table tests
+.PHONY: test_jobs
+test_jobs:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/jobs_tests.c -o ./bin/jobs_tests
+	./bin/jobs_tests
+
+# Run variable, array and associative array tests
+.PHONY: test_vars
+test_vars:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/vars_tests.c -o ./bin/vars_tests
+	./bin/vars_tests
 tex:
 	make test_exec
+	make test_jobs
+	make test_vars
 
 # Run environment tests
 test_env:
@@ -436,7 +467,7 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:

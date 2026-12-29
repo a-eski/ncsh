@@ -6,16 +6,215 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../alias.h"
+#include "../coverage.h"
 #include "../defines.h" // used for macros like EXIT_FAILURE_CONTINUE
 #include "exec.h"
+#include "jobs.h"
 #include "interpreter.h"
 #include "lex.h"
 #include "parse.h"
 #include "script.h"
 #include "../ttyio/ttyio.h"
+
+/* Alias expansion
+ * Like bash, aliases are expanded in the lexemes before parsing, so an alias can be any text: alias l='ls | less'.
+ * Only a word where a command starts is replaced, never one with quotes or expansions, and an alias isn't expanded
+ * inside its own replacement (alias ls='ls --color'). A replacement ending in a blank makes the next word a
+ * candidate too (alias sudo='sudo ').
+ */
+
+typedef struct {
+    Lexemes* out;
+    size_t cap;
+    Arena* scratch;
+    bool cmd_pos;       // the next word starts a command
+    bool redir_target;  // the next word is a redirection's target
+    bool next_is_alias; // the last replacement ended in a blank
+} Alias_State;
+
+static void alias_push(Alias_State* restrict st, enum Token tok, Str s, uint32_t line)
+{
+    Lexemes* out = st->out;
+    if (out->count + 1 >= st->cap) {
+        size_t capacity = st->cap * 2;
+        uint8_t* ops = arena_malloc(st->scratch, capacity, uint8_t);
+        Str* strs = arena_malloc(st->scratch, capacity, Str);
+        uint32_t* lines = arena_malloc(st->scratch, capacity, uint32_t);
+        memcpy(ops, out->ops, out->count);
+        memcpy(strs, out->strs, out->count * sizeof(Str));
+        memcpy(lines, out->lines, out->count * sizeof(uint32_t));
+        out->ops = ops;
+        out->strs = strs;
+        out->lines = lines;
+        st->cap = capacity;
+    }
+    out->ops[out->count] = (uint8_t)tok;
+    out->strs[out->count] = s;
+    out->lines[out->count] = line;
+    ++out->count;
+}
+
+[[nodiscard]]
+static bool alias_is_reserved_start(Str s)
+{
+    static const char* words[] = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (!strcmp(s.value, words[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]]
+static bool alias_is_word(enum Token tok)
+{
+    switch (tok) {
+    case T_O_PARAN:
+    case T_C_PARAN:
+    case T_SEMIC:
+    case T_PIPE:
+    case T_AMP:
+    case T_GT:
+    case T_LT:
+    case T_NEWLINE:
+    case T_AND_IF:
+    case T_OR_IF:
+    case T_DSEMI:
+    case T_SEMI_AND:
+    case T_DGREAT:
+    case T_DLESS:
+    case T_DLESSDASH:
+    case T_TLESS:
+    case T_GREATAND:
+    case T_LESSAND:
+    case T_ANDGREAT:
+    case T_ANDDGREAT:
+    case T_LESSGREAT:
+    case T_CLOBBER:
+    case T_IO_NUMBER:
+    case T_ARITH:
+    case T_NONE:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static void alias_expand_tokens(Alias_State* restrict st, Lexemes* restrict in, Str* active, size_t nactive,
+                                uint32_t line_override, bool use_override);
+
+static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_t line, Str* active, size_t nactive)
+{
+    if (!alias_is_word(tok)) {
+        alias_push(st, tok, s, line);
+        st->next_is_alias = false;
+        switch (tok) {
+        case T_GT:
+        case T_LT:
+        case T_DGREAT:
+        case T_DLESS:
+        case T_DLESSDASH:
+        case T_TLESS:
+        case T_GREATAND:
+        case T_LESSAND:
+        case T_ANDGREAT:
+        case T_ANDDGREAT:
+        case T_LESSGREAT:
+        case T_CLOBBER:
+            st->redir_target = true;
+            break;
+        case T_IO_NUMBER:
+            break;
+        case T_ARITH:
+            st->cmd_pos = false;
+            break;
+        default:
+            st->cmd_pos = true;
+            break;
+        }
+        return;
+    }
+
+    if (st->redir_target) { // a file name: the command position is what it was
+        st->redir_target = false;
+        alias_push(st, tok, s, line);
+        return;
+    }
+
+    bool candidate = (st->cmd_pos || st->next_is_alias) && tok != T_WORD && tok != T_ASSIGNMENT;
+    st->next_is_alias = false;
+    Str value = candidate ? alias_check(s) : Str_Empty;
+    for (size_t i = 0; value.value && i < nactive; ++i) {
+        if (estrcmp(active[i], s)) {
+            value = Str_Empty; // not inside its own replacement
+        }
+    }
+    if (value.value && nactive < 16) {
+        Lexemes sub = {0};
+        Str copy = *estrdup(&value, st->scratch); // lex trims the text it's given: not the alias itself
+        lex(copy, &sub, st->scratch);
+        Str* next_active = arena_malloc(st->scratch, nactive + 1, Str);
+        if (nactive) {
+            memcpy(next_active, active, nactive * sizeof(Str));
+        }
+        next_active[nactive] = s;
+        st->next_is_alias = true; // the replacement's first word can be an alias too
+        alias_expand_tokens(st, &sub, next_active, nactive + 1, line, true);
+        size_t len = value.length ? value.length - 1 : 0;
+        if (len && (value.value[len - 1] == ' ' || value.value[len - 1] == '\t')) {
+            st->next_is_alias = true;
+        }
+        return;
+    }
+
+    alias_push(st, tok, s, line);
+    if (tok == T_ASSIGNMENT && st->cmd_pos) {
+        return; // X=1 cmd: cmd is still a command
+    }
+    st->cmd_pos = st->cmd_pos && alias_is_reserved_start(s);
+}
+
+static void alias_expand_tokens(Alias_State* restrict st, Lexemes* restrict in, Str* active, size_t nactive,
+                                uint32_t line_override, bool use_override)
+{
+    for (size_t i = 0; i < in->count; ++i) {
+        uint32_t line = use_override ? line_override : (in->lines ? in->lines[i] : 0);
+        alias_token(st, (enum Token)in->ops[i], in->strs[i], line, active, nactive);
+    }
+}
+
+/* interpreter_aliases
+ * Replace aliases in lexemes. Returns: the lexemes to parse (lexemes itself when there are no aliases).
+ */
+static void interpreter_aliases(Lexemes* restrict lexemes, Arena* restrict scratch)
+{
+    bool any = false; // most lines have no aliases: nothing to copy
+    for (size_t i = 0; i < lexemes->count && !any; ++i) {
+        any = alias_is_word((enum Token)lexemes->ops[i]) && alias_check(lexemes->strs[i]).value;
+    }
+    if (!any) {
+        return;
+    }
+    Lexemes out = *lexemes;
+    Alias_State st = {.out = &out, .cap = lexemes->count * 2 + 16, .scratch = scratch, .cmd_pos = true};
+    out.count = 0;
+    out.ops = arena_malloc(scratch, st.cap, uint8_t);
+    out.strs = arena_malloc(scratch, st.cap, Str);
+    out.lines = arena_malloc(scratch, st.cap, uint32_t);
+    alias_expand_tokens(&st, lexemes, NULL, 0, 0, false);
+    *lexemes = out;
+}
+
+void interpreter_expand_aliases(Lexemes* restrict lexemes, Arena* restrict scratch)
+{
+    interpreter_aliases(lexemes, scratch);
+}
 
 [[nodiscard]]
 int interpreter_run(Shell* restrict shell, Arena scratch)
@@ -26,6 +225,10 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
         tty_fprintln(stderr, "ncsh: input too long, the limit is %d characters", LEX_MAX_INPUT);
         shell->status = 2;
         return EXIT_SYNTAX_ERROR;
+    }
+
+    if (shell->interactive) { // like bash: aliases in interactive shells (and the rc file), not in scripts
+        interpreter_aliases(&lexemes, &scratch);
     }
 
     // the whole line is parsed before anything runs, like other shells: a syntax error anywhere runs nothing
@@ -109,15 +312,22 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         }
         // a subshell: no job control, no background jobs of the parent to report
         shell->interactive = false;
-        shell->pcs.job_number = 0;
+        jobs_clear(&shell->pcs);
+        for (size_t t = 0; t < sizeof(shell->traps) / sizeof(shell->traps[0]); ++t) {
+            if (shell->traps[t].length > 1) { // traps aren't inherited, ignored signals stay ignored
+                shell->traps[t] = (Str){0};
+            }
+        }
         shell->exit_requested = false;
         shell->opt.errexit = false; // like bash: $( ) doesn't inherit set -e
         Arena child_scratch = *scratch;
         // the source's length is its characters, without cmd's null terminator
         Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
         (void)interpreter_run_source(shell, source, child_scratch);
+        exec_exit_trap(shell, child_scratch);
         fflush(stdout);
         fflush(stderr);
+        coverage_dump();
         _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
     }
 
@@ -156,4 +366,78 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
     }
     buf[len] = 0;
     return (Str){.value = buf, .length = len + 1};
+}
+
+Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output, Arena* restrict scratch)
+{
+    if (shell->procsub_count >= sizeof(shell->procsub_fds) / sizeof(shell->procsub_fds[0])) {
+        tty_fprintln(stderr, "ncsh: too many process substitutions in one command");
+        return Str_Lit("/dev/null");
+    }
+    int fds[2];
+    if (pipe(fds) == -1) {
+        tty_perror("ncsh: process substitution: pipe");
+        return Str_Lit("/dev/null");
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        tty_perror("ncsh: process substitution: fork");
+        close(fds[0]);
+        close(fds[1]);
+        return Str_Lit("/dev/null");
+    }
+    // <(cmd): cmd writes to the pipe, the command reads /dev/fd/N. >(cmd): the other way around
+    int shell_end = output ? fds[1] : fds[0];
+    int child_end = output ? fds[0] : fds[1];
+    if (pid == 0) {
+        close(shell_end);
+        dup2(child_end, output ? STDIN_FILENO : STDOUT_FILENO);
+        close(child_end);
+        for (size_t i = 0; i < shell->procsub_count; ++i) { // the parent's other substitutions aren't its own
+            close(shell->procsub_fds[i]);
+        }
+        shell->procsub_count = 0;
+        shell->interactive = false;
+        shell->exit_requested = false;
+        jobs_clear(&shell->pcs);
+        for (size_t t = 0; t < sizeof(shell->traps) / sizeof(shell->traps[0]); ++t) {
+            if (shell->traps[t].length > 1) {
+                shell->traps[t] = (Str){0};
+            }
+        }
+        Arena child_scratch = *scratch;
+        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
+        (void)interpreter_run_source(shell, source, child_scratch);
+        exec_exit_trap(shell, child_scratch);
+        fflush(stdout);
+        fflush(stderr);
+        coverage_dump();
+        _exit(shell->status & 0xFF);
+    }
+    close(child_end);
+    shell->procsub_fds[shell->procsub_count] = shell_end;
+    shell->procsub_pids[shell->procsub_count] = pid;
+    ++shell->procsub_count;
+    shell->last_bg_pid = pid; // $! like bash
+
+    char path[32];
+    int n = snprintf(path, sizeof(path), "/dev/fd/%d", shell_end);
+    char* v = arena_malloc(scratch, (size_t)n + 1, char);
+    memcpy(v, path, (size_t)n + 1);
+    return (Str){.value = v, .length = (size_t)n + 1};
+}
+
+void interpreter_process_substitutions_end(Shell* restrict shell, size_t mark)
+{
+    for (size_t i = mark; i < shell->procsub_count; ++i) {
+        close(shell->procsub_fds[i]);
+    }
+    // reap the ones that finished (usually all of them by now): like bash, the shell doesn't wait for the others
+    for (size_t i = mark; i < shell->procsub_count; ++i) {
+        int st;
+        (void)waitpid(shell->procsub_pids[i], &st, WNOHANG);
+    }
+    shell->procsub_count = mark;
 }

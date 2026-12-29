@@ -54,7 +54,7 @@ void conf_init_creates_rc_file_test()
 }
 
 // conf_init with a temporary XDG_CONFIG_HOME: loads an existing $XDG_CONFIG_HOME/ncsh/ncshrc
-void conf_init_loads_rc_file_test()
+void conf_init_finds_rc_file_test()
 {
     ARENA_TEST_SETUP;
 
@@ -77,16 +77,23 @@ void conf_init_loads_rc_file_test()
     Shell shell = {0};
     shell_init(&shell, &arena, envp);
 
+    // conf_init finds the rc file and leaves it as it is: the shell runs it as a script once it's set up (main.c)
     enum eresult result = conf_init(&shell);
-    Str alias = alias_check(Str_Lit("ll"));
-    bool loaded = alias.value && !strcmp(alias.value, "ls -l");
+    bool found = shell.config.file.value && !strcmp(shell.config.file.value, rc_file);
+    char content[64] = {0};
+    FILE* check = fopen(rc_file, "r");
+    bool kept = check && fgets(content, sizeof(content), check) && !strcmp(content, "ALIAS ll=ls -l\n");
+    if (check) {
+        fclose(check);
+    }
 
     unlink(rc_file);
     rmdir(location);
     rmdir(tmp);
-    alias_reset(); // conf_init loads aliases from the rc file into this test's arena
+    alias_reset();
     eassert(result == E_SUCCESS);
-    eassert(loaded);
+    eassert(found);
+    eassert(kept);
 
     ARENA_TEST_TEARDOWN;
 }
@@ -233,7 +240,7 @@ void conf_tests()
     etest_run(conf_location_xdg_config_home_test);
     etest_run(conf_location_home_test);
     etest_run(conf_init_creates_rc_file_test);
-    etest_run(conf_init_loads_rc_file_test);
+    etest_run(conf_init_finds_rc_file_test);
     etest_run(conf_process_alias_test);
     etest_run(conf_process_crlf_test);
     etest_run(conf_process_invalid_lines_test);

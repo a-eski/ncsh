@@ -9,7 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../src/alias.h"
 #include "../../src/defines.h"
+#include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/interpreter.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../../src/vars.h"
@@ -304,6 +306,110 @@ void exec_eval_source_test()
     EXEC_TEST_TEARDOWN;
 }
 
+static bool element_is(Shell* shell, const char* name, int64_t idx, const char* expected)
+{
+    Array* a = vars_array_get(shell->vars, Str_Get((char*)name));
+    Str* v = a ? array_get(a, idx) : NULL;
+    if (!v || strcmp(v->value, expected)) {
+        printf("%s[%lld] is '%s', expected '%s'\n", name, (long long)idx, v ? v->value : "(unset)", expected);
+        return false;
+    }
+    return true;
+}
+
+void exec_arrays_test()
+{
+    EXEC_TEST_SETUP;
+
+    run(&shell, "a=(x \"y z\" w); a[5]=five; a+=(more); unset 'a[0]'", s);
+    eassert(element_is(&shell, "a", 1, "y z"));
+    eassert(element_is(&shell, "a", 5, "five"));
+    eassert(element_is(&shell, "a", 6, "more"));
+    eassert(array_get(vars_array_get(shell.vars, Str_Lit("a")), 0) == NULL);
+    run(&shell, "r=${#a[@]}; k=\"${!a[@]}\"", s);
+    eassert(var_is(&shell, "r", "4"));
+    eassert(var_is(&shell, "k", "1 2 5 6"));
+    run(&shell, "b=([3]=c [1]=a); i=1; b[i+1]=mid; r=\"${b[*]}\"", s);
+    eassert(var_is(&shell, "r", "a mid c"));
+    run(&shell, "n=(1 2 3); (( n[1] *= 10 )); r=$(( n[0] + n[1] + n[-1] ))", s);
+    eassert(var_is(&shell, "r", "24"));
+    run(&shell, "f() { local -a l=(p q); r=${l[1]}; }; l=(outer); f; r2=${l[0]}", s);
+    eassert(var_is(&shell, "r", "q"));
+    eassert(var_is(&shell, "r2", "outer"));
+    run(&shell, "read -a fields <<< 'one two three'", s);
+    eassert(element_is(&shell, "fields", 2, "three"));
+    run(&shell, "[[ key=value =~ ^([^=]+)=(.*)$ ]]", s);
+    eassert(element_is(&shell, "BASH_REMATCH", 1, "key"));
+    eassert(element_is(&shell, "BASH_REMATCH", 2, "value"));
+    run(&shell, "true | false | true; r=\"${PIPESTATUS[@]}\"", s);
+    eassert(var_is(&shell, "r", "0 1 0"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
+void exec_assoc_mapfile_test()
+{
+    EXEC_TEST_SETUP;
+
+    run(&shell, "declare -A m=([a]=1 [\"b c\"]=two); k='b c'; r=${m[$k]}; m[z]+=3; n=${#m[@]}", s);
+    eassert(var_is(&shell, "r", "two"));
+    eassert(var_is(&shell, "n", "3"));
+    Assoc* m = vars_assoc_get(shell.vars, Str_Lit("m"));
+    eassert(m && assoc_get(m, Str_Lit("z")) && !strcmp(assoc_get(m, Str_Lit("z"))->value, "3"));
+    run(&shell, "unset 'm[a]'; [[ -v m[a] ]] || r=gone; (( m[count] += 2 )); c=${m[count]}", s);
+    eassert(var_is(&shell, "r", "gone"));
+    eassert(var_is(&shell, "c", "2"));
+    run(&shell, "mapfile -t lines <<< $'x\\ny\\nz'; r=${lines[2]}; n=${#lines[@]}", s);
+    eassert(var_is(&shell, "r", "z"));
+    eassert(var_is(&shell, "n", "3"));
+    run(&shell, "mapfile -t from < <(printf 'p\\nq\\n'); r=${from[1]}", s);
+    eassert(var_is(&shell, "r", "q"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
+// the words of line after alias expansion, joined with spaces
+static bool aliases_give(const char* line, const char* expected, Arena scratch)
+{
+    Lexemes lexemes = {0};
+    lex(Str_Get((char*)line), &lexemes, &scratch);
+    interpreter_expand_aliases(&lexemes, &scratch);
+    char out[512] = {0};
+    size_t n = 0;
+    for (size_t i = 0; i < lexemes.count; ++i) {
+        n += (size_t)snprintf(out + n, sizeof(out) - n, "%s%s", i ? " " : "", lexemes.strs[i].value);
+    }
+    if (strcmp(out, expected)) {
+        printf("'%s' expanded to '%s', expected '%s'\n", line, out, expected);
+        return false;
+    }
+    return true;
+}
+
+void exec_aliases_test()
+{
+    EXEC_TEST_SETUP;
+
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), &shell.arena);
+    alias_set(Str_Lit("l"), Str_Lit("ls | less"), &shell.arena);
+    alias_set(Str_Lit("ls"), Str_Lit("ls --color"), &shell.arena);
+    alias_set(Str_Lit("sudo"), Str_Lit("sudo "), &shell.arena);
+    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"), &shell.arena);
+
+    eassert(aliases_give("ll /tmp", "ls --color -l /tmp", s)); // an alias in an alias, not itself again
+    eassert(aliases_give("l", "ls --color | less", s));
+    eassert(aliases_give("echo ll", "echo ll", s));            // only where a command starts
+    eassert(aliases_give("echo a; ll && ll | ll", "echo a ; ls --color -l && ls --color -l | ls --color -l", s));
+    eassert(aliases_give("\"ll\"", "\"ll\"", s));                // quoted: not an alias
+    eassert(aliases_give("sudo ll", "sudo ls --color -l", s)); // a blank at the end: the next word too
+    eassert(aliases_give("X=1 ll", "X=1 ls --color -l", s));
+    eassert(aliases_give("if ll; then g; fi", "if ls --color -l ; then git status ; echo done ; fi", s));
+    eassert(aliases_give("cat > ll", "cat > ll", s));          // a file name
+
+    alias_reset();
+    EXEC_TEST_TEARDOWN;
+}
+
 void exec_tests()
 {
     etest_start();
@@ -320,6 +426,9 @@ void exec_tests()
     etest_run(exec_subshell_group_test);
     etest_run(exec_errors_test);
     etest_run(exec_eval_source_test);
+    etest_run(exec_arrays_test);
+    etest_run(exec_aliases_test);
+    etest_run(exec_assoc_mapfile_test);
 
     etest_finish();
 }

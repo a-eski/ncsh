@@ -9,10 +9,10 @@ Full bash compatibility would take years. The target is **POSIX sh plus the bash
 scripts and at the prompt**:
 
 * `[[ ]]`, `$(( ))`, `${var:-x}` and the other `${}` forms, brace expansion, `local`
-* maybe indexed arrays
+* indexed arrays (done, see "Arrays" below), associative arrays and `mapfile` (done, step 6)
 
 Out of scope unless something changes: readline (ncsh has bestline and its own completion), `bind`/inputrc,
-programmable completion (`complete`/`compgen`), associative arrays, coprocesses, and the locale/multibyte layer.
+programmable completion (`complete`/`compgen`), coprocesses, and the locale/multibyte layer.
 
 ncsh's own features stay: autosuggestions, z, the history trie, and the prompt options. Where bash parity means
 changing ncsh syntax (like `$(1 + 1)` math becoming `$((1 + 1))`), parity wins and the change is called out in the
@@ -166,25 +166,66 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [x] the interactive prompt continues an unfinished command on the next line with `> ` (`if` without `fi`, a
   trailing `|`, `&&` or `||`, an open quote, a here-document)
 - [x] `cd -`, `PWD`/`OLDPWD`, a failing `cd` returns 1; `command not found` messages like bash
-- [ ] `$PIPESTATUS` (needs arrays)
+- [x] `$PIPESTATUS` (with arrays)
 - [ ] `type` printing a function's body
 
 ## Step 4: ported pieces
 
 - [ ] pattern matching (`strmatch`): `case`, `${x#p}`, `[[ == ]]`, extglob later
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
-- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`). Still to do: `[[ =~ ]]` treats quoted parts of the regex as
-  regex, and `BASH_REMATCH`
+- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`. Still to do: `[[ =~ ]]` treats quoted parts
+  of the regex as regex
 - [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
   escapes, the format reused for the remaining arguments
 - [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions
 
+## Arrays (bash's indexed arrays)
+
+- [x] `a=(x "y z" w)`, `a=([3]=c [1]=a)`, `a+=(more)`, `a[i+1]=v`, `a[0]+=x`, `NAME+=value` for strings
+  * the words in `( )` are expanded like arguments (split, globbed, brace expanded)
+  * subscripts are arithmetic, negative ones count back from the end
+- [x] `${a[i]}`, `$a` (element 0), `${a[@]}`, `${a[*]}`, `"${a[@]}"`, `${#a[@]}`, `${#a[i]}`, `${!a[@]}`
+- [x] `${a[@]:off:len}` (by index), `${a[@]/p/r}`, `${a[@]#p}`, `${a[@]^}` and the other forms per element
+- [x] `${!name}` indirection
+- [x] arrays in arithmetic: `$(( a[i] + 1 ))`, `(( a[i]++ ))`, `(( a[2] = 5 ))`
+- [x] `unset 'a[i]'`, `unset a`, `local -a`, `local a=(...)`, `declare` (`typeset`) with `-a -r -x -p -g`,
+  `declare -p`, `readonly a=(...)`; assignment arguments of these builtins aren't split, like bash
+- [x] `read -a`, `BASH_REMATCH`, `$PIPESTATUS`
+- associative arrays and `mapfile`/`readarray`: step 6
+
 ## Step 5: job control and interactive
 
-- [ ] `jobs`, `fg`, `bg`, `%N`, `wait`, terminal handover checked against `jobs.c`
-- [ ] `trap`, signal handling in scripts
-- [ ] aliases with spaces and arguments
-- [ ] `.ncshrc` uses builtins (`alias`, `export`, `set`) instead of its own format
+- [x] a job table (`jobs.c`): Ctrl-Z stops the foreground job (`[1]+  Stopped  cmd`), `jobs` (`-l -p`), `fg`, `bg`,
+  `disown`, `kill` with signal names, `-s`, `-l` and `%N`/`%%`/`%-`/`%string` job specs, `wait %N`
+  * background jobs print `[1] PID`, finished ones `[1]+  Done  cmd` at the next prompt, like bash
+  * the terminal's modes are saved around foreground jobs and restored for `fg`
+  * without job control (scripts), background jobs read `/dev/null`, like POSIX says
+- [x] `trap`: signals (they run between commands), `EXIT` (also in subshells and `$( )`), `ERR`, `trap - SIG`,
+  `trap '' SIG` (stays ignored in children), `trap -p`, `trap -l`
+- [x] aliases are expanded in the lexemes before parsing, like bash: an alias can have pipes, `;`, quotes; the
+  first word of a replacement can be an alias; a replacement ending in a blank makes the next word one too
+  * `alias name=value`, `alias name`, `alias` (`alias name='value'`), `unalias name`, `unalias -a`; ncsh's own
+    `alias add/rm/print` still work
+  * only in interactive shells (and the rc file), like bash
+- [x] the rc file (`ncshrc`) is a script run at startup: `alias`, `export`, `set`, functions ... The older
+  `PATH+=dir` and `ALIAS name=value` lines still work
+- [x] `type NAME` prints a function's body (the syntax tree printed back, `ast_text`)
+
+## Step 6: associative arrays and mapfile (done)
+
+- [x] associative arrays: `declare -A m`, `m=([key]=value [other]="x y")`, `m=(k1 v1 k2 v2)`, `m[key]=v`,
+  `m[key]+=v`, `m+=([k]=v)`
+  * keys are strings, expanded but not evaluated as arithmetic (`m[$k]`, `m["a b"]`)
+  * `${m[key]}`, `$m` (`${m[0]}`), `${m[@]}`, `"${m[@]}"`, `${!m[@]}` (the keys), `${#m[@]}`, the `${}` forms
+    per element, `unset 'm[key]'`, `m[key]` in arithmetic
+  * `local -A`, `declare -A`, `declare -p` for them
+  * a new variable type next to `V_ARRAY` (`Assoc` in `vars.c`): the keys in the order they were added, with a hash
+    index. `${!m[@]}` lists them in that order, bash in its hash order (neither is specified)
+- [x] `test -v NAME`, `[[ -v NAME ]]`, also `a[i]` and `m[key]`
+- [x] `mapfile`/`readarray`: `-t`, `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`; with `-n` the input is
+  read a byte at a time so the rest is left for the commands after it
+- [x] process substitution `<(cmd)` and `>(cmd)` (bash): `/dev/fd/N` for a pipe to `cmd`, closed when the command
+  that used it finishes; works in redirections (`done < <(cmd)`) and in the middle of a word, like bash
 
 ## Memory
 

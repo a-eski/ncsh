@@ -134,6 +134,11 @@ check "crlf script" $'a\nb' 0 bash -c "printf 'echo a\r\necho b\r\n' | \"$NCSH\"
 check "stdin script with read" $'got [line one]\nline two' 0 bash -c "printf 'read a\nline one\necho \"got [\$a]\"\nhead -1\nline two\n' | \"$NCSH\""
 check "stdin script here-document" $'body\nafter' 0 bash -c "printf 'cat <<EOF\nbody\nEOF\necho after\n' | \"$NCSH\""
 check "set -e stops the script" "a" 1 "$NCSH" -c 'set -e; echo a; false; echo b'
+check "EXIT trap at the end" $'a\nbye' 0 "$NCSH" -c 'trap "echo bye" EXIT; echo a'
+check "EXIT trap after exit" $'bye' 4 "$NCSH" -c 'trap "echo bye" EXIT; exit 4; echo no'
+check "EXIT trap in a script on stdin" "bye" 0 bash -c "printf 'trap \"echo bye\" EXIT\n' | \"$NCSH\""
+check "background jobs read /dev/null" "" 0 bash -c "echo input | \"$NCSH\" -c 'cat & wait'"
+check "jobs and wait" $'[1]+  Running                 sleep 0.2 &\n0' 0 "$NCSH" -c 'sleep 0.2 & jobs; wait; echo $?'
 check "set -u stops the script" "" 127 "$NCSH" -c 'set -u; echo $NOT_SET_ANYWHERE'
 
 printf '#!%s\necho from shebang\nexit 7\n' "$NCSH" > shebang.sh
@@ -174,6 +179,24 @@ check "-c without argument" "" 2 "$NCSH" -c
 check "invalid option" "" 2 "$NCSH" -x
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
+
+# unicode escapes: UTF-8 whatever the locale, so not compared with bash
+check "\$'\\u' escape" "c3 a9" 0 "$NCSH" -c "printf %s \$'\\u00e9' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"
+check "\$'\\U' escape" "f0 9f 98 80" 0 "$NCSH" -c "printf %s \$'\\U0001F600' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"
+check "\$'\\u' 3 bytes" "e2 82 ac" 0 "$NCSH" -c "printf %s \$'\\u20ac' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"
+check "printf \\u" "41 c3 a9 e2 82 ac f0 9f 98 80" 0 "$NCSH" -c 'printf "\u41\u00e9\u20ac\U0001F600" | od -An -tx1 | tr -s " " | sed "s/^ //"'
+check "printf \\u without digits" '\u' 0 "$NCSH" -c 'printf "\u"'
+
+# ncsh's own builtins
+check "version builtin" "ncsh $("$NCSH" --version | head -1 | sed "s/.*: //")" 0 "$NCSH" -c 'version | head -1'
+check "help builtin" "0" 0 "$NCSH" -c 'help > /dev/null; echo $?'
+check "pwd builtin" "$TMP" 0 "$NCSH" -c "cd $TMP; pwd"
+check "disable and enable a builtin" "disabled-echo" 0 "$NCSH" -c 'disable echo >/dev/null; echo disabled-echo; enable echo >/dev/null'
+check "enable lists builtins" "1" 0 "$NCSH" -c 'enable | grep -cx exit'
+check "z needs interactive mode" "" 1 "$NCSH" -c 'z'
+check_stderr "z message" "only available in interactive mode" "$NCSH" -c 'z'
+check "history needs interactive mode" "" 1 "$NCSH" -c 'history'
+check "prompt without options" "1" 0 "$NCSH" -c "prompt | grep -c \"please pass in at least one option\""
 
 echo "noninteractive tests: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

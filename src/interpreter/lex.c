@@ -208,6 +208,10 @@ typedef struct {
     bool cmd_pos;        // the next word is in command position: reserved words and assignments are only found there
     bool full;           // more lexemes than capacity
 
+    // [[ x =~ regex ]]: the word after =~ keeps ( ) and | (they're the regex's), up to unquoted whitespace
+    bool in_cond;
+    bool regex_next;
+
     // here-documents: the word after << is the delimiter, the body starts on the next line
     enum Token heredoc_op;   // T_DLESS or T_DLESSDASH when the next word is a delimiter
     struct {
@@ -275,20 +279,45 @@ static inline bool lex_is_name_char(char c)
  * NAME=... where NAME is a valid variable name (not quoted, so the = comes before any quote).
  */
 [[nodiscard]]
+static size_t lex_assignment_eq(const char* restrict word, size_t len);
+
 static bool lex_is_assignment(const char* restrict word, size_t len)
 {
+    return lex_assignment_eq(word, len) < len;
+}
+
+/* lex_assignment_eq
+ * NAME=, NAME+=, NAME[sub]= and NAME[sub]+=: the index of the =, len when word doesn't start like an assignment.
+ */
+[[nodiscard]]
+static size_t lex_assignment_eq(const char* restrict word, size_t len)
+{
     if (!len || !lex_is_name_start(word[0])) {
-        return false;
+        return len;
     }
-    for (size_t i = 1; i < len; ++i) {
-        if (word[i] == EQ) {
-            return true;
-        }
-        if (!lex_is_name_char(word[i])) {
-            return false;
-        }
+    size_t i = 1;
+    while (i < len && lex_is_name_char(word[i])) {
+        ++i;
     }
-    return false;
+    if (i < len && word[i] == O_BRACKET) { // a subscript, up to the matching ]
+        int depth = 0;
+        for (++i; i < len; ++i) {
+            if (word[i] == O_BRACKET) {
+                ++depth;
+            }
+            else if (word[i] == C_BRACKET && !depth--) {
+                break;
+            }
+        }
+        if (i >= len) {
+            return len;
+        }
+        ++i;
+    }
+    if (i < len && word[i] == PLUS) {
+        ++i;
+    }
+    return i < len && word[i] == EQ ? i : len;
 }
 
 [[nodiscard]]
@@ -595,6 +624,15 @@ static void word_end(Lexer* restrict lx)
     if (lx->heredoc_op) {
         lex_heredoc_delim(lx, w, len);
     }
+    if (len == 2 && w[0] == '[' && w[1] == '[' && lx->cmd_pos) {
+        lx->in_cond = true;
+    }
+    else if (len == 2 && w[0] == ']' && w[1] == ']') {
+        lx->in_cond = false;
+    }
+    else if (lx->in_cond && len == 2 && w[0] == '=' && w[1] == '~') {
+        lx->regex_next = true;
+    }
 
     if (lx->cmd_pos && lex_is_assignment(w, len)) {
         tok = T_ASSIGNMENT;
@@ -830,6 +868,47 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             continue;
         }
 
+        if (lx.regex_next && !lx.word_started) { // the regex after =~
+            lx.regex_next = false;
+            lx.word_expands = true;
+            int depth = 0;
+            while (lx.pos < end) {
+                char r = line.value[lx.pos];
+                if ((r == ' ' || r == '\t' || r == '\n') && depth <= 0) {
+                    break;
+                }
+                if (r == SINGLE_QUOTE) {
+                    scan_single_quote(&lx);
+                    continue;
+                }
+                if (r == DOUBLE_QUOTE) {
+                    scan_double_quote(&lx);
+                    continue;
+                }
+                if (r == DOLLAR) {
+                    scan_dollar(&lx, false);
+                    continue;
+                }
+                if (r == '\\') {
+                    word_add(&lx, r);
+                    ++lx.pos;
+                    if (lx.pos < end) {
+                        word_add(&lx, line.value[lx.pos++]);
+                    }
+                    continue;
+                }
+                if (r == O_PARAN) {
+                    ++depth;
+                }
+                else if (r == C_PARAN) {
+                    --depth;
+                }
+                word_add(&lx, r);
+                ++lx.pos;
+            }
+            continue;
+        }
+
         // a comment runs to the end of the line: only a # at the start of a word starts one (echo a#b prints a#b)
         if (c == COMMENT && !lx.word_started) {
             while (lx.pos < end && line.value[lx.pos] != '\n') {
@@ -842,6 +921,26 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             // (( expr )): the arithmetic command, and for ((i = 0; i < 3; i++))
             if (c == O_PARAN && !lx.word_started && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN &&
                 scan_arith(&lx)) {
+                continue;
+            }
+
+            // <(cmd) and >(cmd): process substitution, part of a word like $(cmd) (bash)
+            if ((c == LT || c == GT) && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN) {
+                lx.word_expands = true;
+                word_add(&lx, c);
+                word_add(&lx, O_PARAN);
+                lx.pos += 2;
+                scan_nested(&lx, O_PARAN, C_PARAN);
+                continue;
+            }
+
+            // NAME=( ... ): an array assignment, the list is part of the word (also after local and declare)
+            if (c == O_PARAN && lx.word_started && lx.word_len &&
+                lex_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {
+                lx.word_expands = true;
+                word_add(&lx, c);
+                ++lx.pos;
+                scan_nested(&lx, O_PARAN, C_PARAN);
                 continue;
             }
 

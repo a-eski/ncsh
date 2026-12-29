@@ -2,18 +2,45 @@
 
 #pragma once
 
+#include <termios.h>
+
 #include "arena.h"
 #include "z/z.h"
 #include "io/ac.h"
 
 #define NCSH_MAX_PROCESSES 100
 
+/* Job
+ * A background job, or a stopped one (job control).
+ */
+#define JOB_MAX_PROCS 32
+typedef enum : uint8_t {
+    JOB_RUNNING,
+    JOB_STOPPED,
+    JOB_DONE,
+} Job_State;
+
+typedef struct {
+    int number;     // %1, %2 ...; 0 when the slot is free
+    __pid_t pgid;   // the process group signals go to (the first process with job control)
+    __pid_t pids[JOB_MAX_PROCS];
+    int status[JOB_MAX_PROCS]; // the wait status of each process
+    bool done[JOB_MAX_PROCS];
+    bool stopped[JOB_MAX_PROCS];
+    size_t count;
+    Job_State state;
+    bool has_tmodes; // the terminal modes the job had when it stopped, restored by fg
+    struct termios tmodes;
+    char text[256];  // the command, for jobs and the notices
+} Job;
+
 /* struct Processes
- * Maintains details about background jobs that have been started by the user.
+ * The shell's jobs. current and previous are the job numbers %+ and %- refer to.
  */
 typedef struct {
-    size_t job_number;
-    __pid_t pids[NCSH_MAX_PROCESSES];
+    Job jobs[NCSH_MAX_PROCESSES];
+    int current;
+    int previous;
 } Processes;
 
 /* Env
@@ -27,16 +54,42 @@ typedef struct
     Str vals[env_size];
 } Env;
 
+/* Array
+ * An indexed array (bash): sparse, the indices are kept sorted.
+ */
+typedef struct {
+    int64_t* idx;
+    Str* vals;
+    size_t count;
+    size_t cap;
+} Array;
+
+/* Assoc
+ * An associative array (bash's declare -A): string keys, kept in the order they were added, with a hash index.
+ */
+typedef struct {
+    Str* keys;
+    Str* vals;
+    size_t count;
+    size_t cap;
+    uint32_t* slots; // the position + 1 of the key with that hash, 0 when empty
+    size_t nslots;
+} Assoc;
+
 typedef struct {
     enum {
         V_EMPTY = 0,
         V_STR,
-        V_NUM
+        V_NUM,
+        V_ARRAY,
+        V_ASSOC
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
     union {
         Str s;
         Num n;
+        Array* a;
+        Assoc* m;
     } val;
 } Var;
 
@@ -87,6 +140,7 @@ typedef struct Shell {
     __pid_t pgid;
 
     bool interactive;   // job control, history, z, and the rc file only in interactive mode
+    char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
 
@@ -108,6 +162,14 @@ typedef struct Shell {
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
     long start_time;     // when the shell started, for $SECONDS
+    Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. "" ignores the signal
+    bool in_trap;        // a trap is running: no other trap runs inside it
+    uint64_t trap_locked; // signals ignored when a script started: they stay ignored (bit N for signal N), like bash
+    int procsub_fds[32]; // <(cmd) and >(cmd): the shell's ends of their pipes, closed when the command finishes
+    __pid_t procsub_pids[32];
+    size_t procsub_count;
+    int pipestatus[64];  // $PIPESTATUS: the statuses of the last pipeline's commands
+    size_t pipestatus_count;
     int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments
     bool cmdsub_ran;     // a command substitution ran while expanding the current command
 

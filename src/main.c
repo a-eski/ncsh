@@ -16,6 +16,7 @@
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
+#include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
 #include "interpreter/script.h"
 #include "io/ac.h"
@@ -208,6 +209,210 @@ void ac_add_when_history_expanded(const char *in, int n) {
  * Called on startup to allocate memory related to the shells lifetime.
  * Returns: exit result, EXIT_SUCCESS or EXIT_FAILURE
  */
+/* history_join_lines
+ * A command typed over several lines as one line: a newline becomes "; ", or a space after a word or operator that
+ * takes a command next (then, do, {, |, && ...). Newlines in quotes or here-documents can't be joined: then the text
+ * is kept as typed and joinable is false.
+ */
+[[nodiscard]]
+static char* history_join_lines(const char* restrict text, bool* restrict joinable, Arena* restrict scratch)
+{
+    size_t len = strlen(text);
+    char* out = arena_malloc(scratch, len * 2 + 1, char);
+    size_t n = 0;
+    char quote = 0;
+    *joinable = !strstr(text, "<<");
+    for (size_t i = 0; i < len && *joinable; ++i) {
+        char c = text[i];
+        if (quote) {
+            if (c == '\n') {
+                *joinable = false;
+            }
+            if (c == '\\' && quote != '\'' && i + 1 < len) {
+                out[n++] = c;
+                c = text[++i];
+            }
+            else if (c == quote) {
+                quote = 0;
+            }
+            out[n++] = c;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+            quote = c;
+            out[n++] = c;
+            continue;
+        }
+        if (c == '\\' && i + 1 < len) {
+            out[n++] = c;
+            out[n++] = text[++i];
+            continue;
+        }
+        if (c != '\n') {
+            out[n++] = c;
+            continue;
+        }
+        while (n && (out[n - 1] == ' ' || out[n - 1] == '\t')) {
+            --n;
+        }
+        if (!n) {
+            continue;
+        }
+        size_t w = n;
+        while (w && out[w - 1] != ' ' && out[w - 1] != '\t' && out[w - 1] != ';') {
+            --w;
+        }
+        const char* last = out + w;
+        size_t last_len = n - w;
+        static const char* continues[] = {"then", "do", "else", "elif", "{", "(", "|", "&&", "||", ";", "&", "in"};
+        bool space = false;
+        for (size_t k = 0; k < sizeof(continues) / sizeof(continues[0]); ++k) {
+            size_t klen = strlen(continues[k]);
+            if ((last_len == klen && !memcmp(last, continues[k], klen)) ||
+                (klen <= 2 && strchr("|&;({", continues[k][0]) && n && out[n - 1] == continues[k][klen - 1] &&
+                 klen == 1)) {
+                space = true;
+            }
+        }
+        if (n >= 2 && (!memcmp(out + n - 2, "&&", 2) || !memcmp(out + n - 2, "||", 2))) {
+            space = true;
+        }
+        if (space) {
+            out[n++] = ' ';
+        }
+        else {
+            out[n++] = ';';
+            out[n++] = ' ';
+        }
+        while (i + 1 < len && (text[i + 1] == ' ' || text[i + 1] == '\t')) { // the next line's indentation
+            ++i;
+        }
+    }
+    if (!*joinable) {
+        return (char*)text;
+    }
+    while (n && (out[n - 1] == ' ' || out[n - 1] == ';')) {
+        --n;
+    }
+    out[n] = 0;
+    return out;
+}
+
+/* rc_translate_line
+ * Lines in the older ncshrc format become shell commands: PATH+=DIR adds DIR to PATH, ALIAS NAME=VALUE defines an
+ * alias. Returns: the line to run (allocated in scratch), or the line itself.
+ */
+[[nodiscard]]
+static Str rc_translate_line(const char* restrict line, size_t len, Arena* restrict scratch)
+{
+    const char* prefix = NULL;
+    const char* rest = NULL;
+    size_t rest_len = 0;
+    if (len > 6 && !memcmp(line, "PATH+=", 6)) {
+        prefix = "PATH=\"$PATH\":";
+        rest = line + 6;
+        rest_len = len - 6;
+    }
+    else if (len > 6 && !memcmp(line, "ALIAS ", 6)) {
+        prefix = "alias ";
+        rest = line + 6;
+        rest_len = len - 6;
+    }
+    if (!prefix) {
+        return (Str){.value = (char*)line, .length = len + 1};
+    }
+    // the rest in single quotes, a ' in it as '\''
+    size_t plen = strlen(prefix);
+    char* out = arena_malloc(scratch, plen + rest_len * 4 + 3, char);
+    size_t n = 0;
+    memcpy(out, prefix, plen);
+    n += plen;
+    out[n++] = '\'';
+    for (size_t i = 0; i < rest_len; ++i) {
+        if (rest[i] == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        }
+        else {
+            out[n++] = rest[i];
+        }
+    }
+    out[n++] = '\'';
+    out[n] = 0;
+    return (Str){.value = out, .length = n + 1};
+}
+
+/* rc_run
+ * Run the rc file (ncshrc) as a script in the interactive shell: alias, export, set, functions ...
+ * Lines in the older format (PATH+=, ALIAS) still work.
+ */
+static void rc_run(Shell* restrict shell)
+{
+    if (!shell->config.file.value) {
+        return;
+    }
+    FILE* file = fopen(shell->config.file.value, "r");
+    if (!file) {
+        return;
+    }
+    Arena scratch = shell->scratch;
+    size_t capacity = 4096, len = 0;
+    char* text = arena_malloc(&scratch, capacity, char);
+    char line[NCSH_MAX_INPUT];
+    while (fgets(line, sizeof(line), file)) {
+        size_t line_len = strlen(line);
+        bool newline = line_len && line[line_len - 1] == '\n';
+        if (newline) {
+            line[--line_len] = 0;
+        }
+        if (line_len && line[line_len - 1] == '\r') {
+            line[--line_len] = 0;
+        }
+        Str translated = rc_translate_line(line, line_len, &scratch);
+        size_t need = len + translated.length + 1;
+        if (need > capacity) {
+            while (capacity < need) {
+                capacity *= 2;
+            }
+            char* grown = arena_malloc(&scratch, capacity, char);
+            memcpy(grown, text, len);
+            text = grown;
+        }
+        memcpy(text + len, translated.value, translated.length - 1);
+        len += translated.length - 1;
+        text[len++] = '\n';
+    }
+    fclose(file);
+
+    Script script = script_init((Str){.value = text, .length = len});
+    while (true) {
+        Arena cmd_scratch = scratch;
+        Str cmd;
+        if (!script_next(&script, &cmd, &cmd_scratch)) {
+            break;
+        }
+        if (script.unterminated) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", shell->config.file.value,
+                         script.cmd_line);
+            break;
+        }
+        shell->input.buffer = cmd.value;
+        shell->input.pos = cmd.length;
+        shell->line_base = script.cmd_line;
+        int rv = interpreter_run(shell, cmd_scratch);
+        if (rv == EXIT_SYNTAX_ERROR) {
+            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", shell->config.file.value, script.cmd_line);
+        }
+        if (rv == EXIT_SUCCESS_END || shell->exit_requested) { // exit in the rc file: keep the shell running
+            shell->exit_requested = false;
+            break;
+        }
+    }
+    shell->input.buffer = NULL;
+    shell->input.pos = 0;
+    shell->line_base = 0;
+}
+
 [[nodiscard]]
 static char* init(Shell* restrict shell, char** restrict envp)
 {
@@ -260,6 +465,8 @@ static char* init(Shell* restrict shell, char** restrict envp)
     bestlineHistoryLoad(shell->config.history_file.value);
     bestlineSetOnHistoryCleanCallback(history_clean);
     bestlineSetOnHistoryRemoveCallback(history_remove);
+
+    rc_run(shell);
     shell->arena = *arena_;
 
     return memory;
@@ -409,6 +616,7 @@ static int noninteractive_run(Script* restrict script, const char* restrict name
         }
     }
 
+    exec_exit_trap(shell, shell->scratch);
     return shell->status;
 }
 
@@ -483,8 +691,10 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     const char* name = command ? "-c" : file ? file : "stdin";
     char* buffer = NULL;
     Script script;
+    char invocation = 0;
     if (command) {
         script = script_init((Str){.value = (char*)command, .length = strlen(command)});
+        invocation = 'c';
     }
     else if (file) {
         int fd = open(file, O_RDONLY | O_CLOEXEC);
@@ -506,6 +716,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     else {
         // stdin is read as the script runs: commands in it can read the lines after them (read, cat)
         script = script_init_fd(STDIN_FILENO);
+        invocation = 's';
     }
 
     Shell shell = {0};
@@ -517,6 +728,16 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     }
 
     shell.interactive = false;
+    shell.invocation = invocation;
+    // signals the shell was started with ignored stay ignored, and trap shows them, like bash (CI runners start
+    // processes with SIGPIPE ignored)
+    for (int sig = 1; sig < 64; ++sig) {
+        struct sigaction current;
+        if (sig != SIGKILL && sig != SIGSTOP && !sigaction(sig, NULL, &current) && current.sa_handler == SIG_IGN) {
+            shell.traps[sig] = Str_Lit("");
+            shell.trap_locked |= (uint64_t)1 << sig;
+        }
+    }
     env_new(&shell, envp, &shell.arena);
     vars_new(&shell);
     shell.pid = getpid();
@@ -632,13 +853,26 @@ int main(int argc, char** argv, char** envp)
             break;
         }
 
-        bestlineHistoryAdd(shell.input.buffer);
-        ac_add(shell.input.buffer, shell.input.pos, shell.input.autocompletions_tree, &shell.arena);
+        // a command typed over several lines goes in the history as one line, like bash: the line editor shows one
+        // line, and history entries and ghost text with newlines in them confuse it
+        char* history_text = shell.input.buffer;
+        bool joinable = true;
+        if (strchr(history_text, '\n')) {
+            history_text = history_join_lines(history_text, &joinable, &shell.scratch);
+        }
+        bestlineHistoryAdd(history_text);
+        if (joinable) {
+            ac_add(history_text, strlen(history_text) + 1, shell.input.autocompletions_tree, &shell.arena);
+        }
         shell.input.pos = 0;
         free(shell.input.buffer);
     }
 
 exit:
+    exec_exit_trap(&shell, shell.scratch);
+    if (shell.exit_requested) {
+        rv = shell.status;
+    }
     tty_puts("exit");
     cleanup(memory, &shell);
     tty_deinit_caps();
