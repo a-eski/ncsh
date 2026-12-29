@@ -1,95 +1,21 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
+/* expand.c: expand a command's words before the VM runs it */
+
+#define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
-#include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
+#include <string.h>
 
 #include "../alias.h"
 #include "../debug.h"
-#include "../env.h"
 #include "../vars.h"
 #include "../types.h"
-#include "parse.h"
 #include "expand.h"
+#include "parse.h"
 #include "vm_types.h"
-
-static Str* expand_home(Str* restrict s, Env* restrict env, Arena* restrict scratch)
-{
-    Str* home = env_home_get(env);
-    assert(home->value && home->length);
-    if (!home || home->length == 0) {
-        return NULL;
-    }
-
-    if (s->length == 2) {
-        return estrdup(home, scratch);
-    }
-
-    assert(s->value);
-    // only do home expansion when there is a value and home is in first position.
-    if (!s->value || s->value[0] != '~') {
-        return NULL;
-    }
-
-    Str tildeless = {.value = s->value + 1, .length = s->length - 1};
-    return estrcat(home, &tildeless, scratch);
-}
-
-static void expand_glob(Commands* restrict cmds, size_t pos, Arena* restrict scratch)
-{
-    assert(cmds); assert(scratch); assert(pos < cmds->count && pos < cmds->cap);
-
-    glob_t glob_buf = {0};
-    // no GLOB_DOOFFS: gl_offs is 0 so it reserved nothing, and glibc 2.39 leaks gl_pathv with it for patterns like
-    // "J\n/" (found by fuzz_expand)
-    glob(cmds->strs[pos].value, 0, NULL, &glob_buf);
-    if (!glob_buf.gl_pathc) {
-        globfree(&glob_buf);
-        return;
-    }
-
-    if (cmds->count + glob_buf.gl_pathc > cmds->cap) {
-        cmd_realloc_exact(cmds, scratch, cmds->count + glob_buf.gl_pathc);
-    }
-
-    if (cmds->count > pos + 1) {
-        // move later entries so they don't get overwritten
-        for (size_t i = pos + 1; i < cmds->count; ++i) {
-            cmds->strs[i + glob_buf.gl_pathc - 1] = cmds->strs[i];
-            cmds->ops[i + glob_buf.gl_pathc - 1] = cmds->ops[i];
-            cmds->keys[i + glob_buf.gl_pathc - 1] = cmds->keys[i];
-        }
-    }
-
-    for (size_t i = 0; i < glob_buf.gl_pathc; ++i) {
-        debugf("%s\n", glob_buf.gl_pathv[i]);
-
-        estrset(&cmds->strs[pos], &Str_Get(glob_buf.gl_pathv[i]), scratch);
-        cmds->ops[pos++] = OP_CONST;
-    }
-    cmds->count += glob_buf.gl_pathc - 1;
-
-    globfree(&glob_buf);
-}
-
-// variable values are stored in env hashmap.
-// the key is the previous value, which is tagged with OP_VARIABLE.
-// when VM comes in contact with OP_VARIABLE, it looks up value in env.
-void expand_assignment(Commands* restrict cmds, Shell* restrict shell)
-{
-    assert(cmds); assert(shell && shell->env); assert(cmds->op == OP_ASSIGNMENT);
-
-    if (cmds->ops[2] == OP_NUM) {
-        Num n = estrtonum(cmds->strs[2]);
-        *vars_add_or_get(shell->vars, *estrdup(&cmds->strs[0], &shell->arena)) = Var_n(n);
-        return;
-    }
-
-    Str s = *estrdup(&cmds->strs[2], &shell->arena);
-    *vars_add_or_get(shell->vars, *estrdup(&cmds->strs[0], &shell->arena)) = Var_s(s);
-}
+#include "word.h"
 
 Str* expand_variable(Commands* cmds, size_t i, Vars* restrict vars, Arena* restrict scratch)
 {
@@ -105,65 +31,48 @@ Str* expand_variable(Commands* cmds, size_t i, Vars* restrict vars, Arena* restr
     else
         key = (Str){.value = in->value, .length = in->length};
 
-    Var* val = vars_add_or_get(vars, key);
-    if (!val || val->type == V_EMPTY) {
+    Var* val = vars_get(vars, key);
+    if (!val) {
         return NULL;
     }
-    cmds->keys[i] = *estrdup(&key, scratch);
 
     if (val->type == V_STR)
         return estrdup(&val->val.s, scratch);
 
-    if (i < cmds->count - 1) {
-        if (cmds->op == OP_INCREMENT) {
-            ++val->val.n.value.i;
-        }
-        else if (cmds->op == OP_DECREMENT) {
-            --val->val.n.value.i;
-        }
-    }
-
     return numtostr(val->val.n, scratch);
-
-    // TODO: improve expansion to separate values when not in quotes, expand variables which contain a space
-    /*char* space = strchr(var.value, ' ');
-    if (!space) {
-        cmds->vals[cmds->pos] = arena_malloc(scratch, var.length, char);
-        memcpy(cmds->vals[cmds->pos], var.value, var.length - 1);
-        cmds->lens[cmds->pos] = var.length;
-        cmds->ops[cmds->pos] = OP_CONST;
-        ++cmds->pos;
-        return;
-    }
-
-    debug("found space");
-    Lexemes lexemes = {0};
-    lex(var.value, var.length, &lexemes, scratch);
-    if (!lexemes.count) {
-        return;
-    }
-    int res = parse(&lexemes, stmts, shell, scratch);
-    if (res != EXIT_SUCCESS) {
-        return;
-    }*/
-    // cmds->pos = stmts->statements[stmts->pos].commands->count;
 }
 
-void expand_expr_variables(Commands* restrict cmds, size_t p, Vars* restrict vars, Arena* restrict scratch)
+size_t expand_assignments_count(Commands* restrict cmds)
 {
-    for (size_t j = p; j < cmds->count; j++) {
-        if (cmds->ops[j] == OP_MATH_EXPR_END)
-            break;
-        if (cmds->ops[j] == OP_NUM || cmds->ops[j] == OP_CONST || cmds->ops[j] == OP_VARIABLE) {
-            Str* out = expand_variable(cmds, j, vars, scratch);
-            if (out == NULL)
-                continue;
-            if (estrisnum(*out))
-                cmds->ops[j] = OP_NUM;
-            else
-                cmds->ops[j] = OP_VARIABLE;
-            cmds->strs[j] = *out;
+    if (cmds->op != OP_ASSIGNMENT) {
+        return 0;
+    }
+    size_t n = 0;
+    while (n * 3 + 2 < cmds->count && cmds->ops[n * 3 + 1] == OP_ASSIGNMENT) {
+        ++n;
+    }
+    return n;
+}
+
+void expand_assign(Commands* restrict cmds, size_t count, Shell* restrict shell)
+{
+    assert(cmds); assert(shell);
+
+    for (size_t a = 0; a < count; ++a) {
+        Str name = cmds->strs[a * 3];
+        Str value = a * 3 + 2 < cmds->count && cmds->strs[a * 3 + 2].value ? cmds->strs[a * 3 + 2] : Str_Lit("");
+        if (cmds->ops[a * 3 + 2] == OP_NUM) {
+            // numbers stay numbers: C style for loops increment them
+            Var* var = vars_add_or_get(shell->vars, name, &shell->arena);
+            if (var) {
+                *var = Var_n(estrtonum(value));
+                if (getenv(name.value)) { // keep exported variables exported
+                    setenv(name.value, value.value, 1);
+                }
+            }
+            continue;
         }
+        vars_set_str(shell, name, value);
     }
 }
 
@@ -176,11 +85,9 @@ static void expand_alias(Str* restrict s, Arena* restrict scratch)
 
     char* space = strchr(alias.value, ' ');
     if (!space) {
-        if (alias.length > s->length) {
-            s->value = arena_realloc(scratch, alias.length, char, s->value, s->length);
-        }
-
-        memcpy(s->value, alias.value, alias.length);
+        char* value = arena_malloc(scratch, alias.length, char);
+        memcpy(value, alias.value, alias.length);
+        s->value = value;
         s->length = alias.length;
         return;
     }
@@ -189,70 +96,153 @@ static void expand_alias(Str* restrict s, Arena* restrict scratch)
     debug("found space in alias");
 }
 
-static void handle_init_assignment(Vm_Data* restrict vm)
+static void cmds_push(Commands* restrict cmds, Str s, enum Ops op, Str key, Arena* restrict scratch)
 {
-    Commands* cmds = vm->cmds;
-    if (vm->pos == 1) {
-        for (size_t i = 0; i < cmds->count; ++i) {
-            switch (cmds->ops[i]) {
-                case OP_GLOB_EXPANSION: {
-                    expand_glob(cmds, i, vm->s);
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
+    if (cmds->count + 2 >= cmds->cap) {
+        cmd_realloc_exact(cmds, scratch, cmds->cap * 2 + 8);
     }
-    if (cmds->ops[vm->pos] == OP_NUM) {
-        Num n = estrtonum(cmds->strs[vm->pos]);
-        *vars_add_or_get(vm->sh->vars, *estrdup(&cmds->strs[0], &vm->sh->arena)) = Var_n(n);
-        return;
-    }
-
-    Str s = *estrdup(&cmds->strs[vm->pos], &vm->sh->arena);
-    *vars_add_or_get(vm->sh->vars, *estrdup(&cmds->strs[0], &vm->sh->arena)) = Var_s(s);
+    cmds->strs[cmds->count] = s;
+    cmds->ops[cmds->count] = op;
+    cmds->keys[cmds->count] = key;
+    ++cmds->count;
+    cmds->strs[cmds->count] = (Str){0};
+    cmds->keys[cmds->count] = (Str){0};
+    cmds->ops[cmds->count] = OP_NONE;
 }
 
-void expand(Vm_Data* restrict vm, Arena* restrict scratch)
+[[nodiscard]]
+static enum Ops field_op(Str s)
+{
+    return estrisnum(s) && strpbrk(s.value, "0123456789") ? OP_NUM : OP_CONST; // estrisnum accepts a lone -
+}
+
+/* expand_each_list
+ * for NAME in words: expand the words once, when the loop starts. The parsed commands are replaced, the loop goes
+ * through them with vm->pos.
+ */
+[[nodiscard]]
+static bool expand_each_list(Vm_Data* restrict vm)
+{
+    Commands* cmds = vm->cmds;
+    Commands ex = {.cap = cmds->count * 2 + 8};
+    ex.strs = arena_malloc(vm->s, ex.cap, Str);
+    ex.keys = arena_malloc(vm->s, ex.cap, Str);
+    ex.ops = arena_malloc(vm->s, ex.cap, enum Ops);
+    cmds_push(&ex, cmds->strs[0], cmds->ops[0], (Str){0}, vm->s);
+
+    for (size_t i = 1; i < cmds->count; ++i) {
+        if (cmds->ops[i] != OP_WORD) {
+            cmds_push(&ex, cmds->strs[i], cmds->ops[i], (Str){0}, vm->s);
+            continue;
+        }
+        Fields fields = {0};
+        if (!word_expand(cmds->strs[i], WF_NONE, vm->sh, vm->s, &fields)) {
+            return false;
+        }
+        for (size_t f = 0; f < fields.count; ++f) {
+            cmds_push(&ex, fields.strs[f], field_op(fields.strs[f]), (Str){0}, vm->s);
+        }
+    }
+
+    cmds->strs = ex.strs;
+    cmds->keys = ex.keys;
+    cmds->ops = ex.ops;
+    cmds->count = ex.count;
+    cmds->cap = ex.cap;
+    return true;
+}
+
+[[nodiscard]]
+static bool expand_each_init(Vm_Data* restrict vm)
+{
+    Commands* cmds = vm->cmds;
+    if (vm->pos == 1 && !expand_each_list(vm)) {
+        return false;
+    }
+    if (vm->pos >= cmds->count) { // the words expanded to nothing: for f in $EMPTY
+        vm->end = true;
+        return true;
+    }
+
+    vars_set_str(vm->sh, cmds->strs[0], cmds->strs[vm->pos]);
+    return true;
+}
+
+bool expand(Vm_Data* restrict vm, Arena* restrict scratch)
 {
     if (vm->state == VS_IN_LOOP_EACH_INIT) {
-        handle_init_assignment(vm);
-        return;
+        return expand_each_init(vm);
     }
 
     Commands* cmds = vm->cmds;
-    if (cmds->strs[0].value && cmds->ops[0] == OP_CONST) {
-        expand_alias(&cmds->strs[0], scratch);
+    Shell* sh = vm->sh;
+    sh->cmdsub_ran = false;
+
+    Commands* ex = arena_malloc(scratch, 1, Commands);
+    *ex = *cmds;
+    ex->count = 0;
+    ex->cap = cmds->count * 2 + 8;
+    ex->strs = arena_malloc(scratch, ex->cap, Str);
+    ex->keys = arena_malloc(scratch, ex->cap, Str);
+    ex->ops = arena_malloc(scratch, ex->cap, enum Ops);
+
+    size_t i = 0;
+    size_t assignments = expand_assignments_count(cmds);
+    for (size_t a = 0; a < assignments; ++a, i += 3) {
+        cmds_push(ex, cmds->strs[i], OP_CONST, (Str){0}, scratch);
+        cmds_push(ex, cmds->strs[i + 1], OP_ASSIGNMENT, (Str){0}, scratch);
+        Str value = cmds->strs[i + 2];
+        enum Ops op = cmds->ops[i + 2];
+        if (op == OP_WORD) {
+            Str* expanded = word_expand_str(value, WF_ASSIGNMENT, sh, scratch);
+            if (!expanded) {
+                return false;
+            }
+            value = *expanded;
+            op = OP_CONST; // NAME=$((1 + 1)) is a string, like other shells
+        }
+        cmds_push(ex, value, op, (Str){0}, scratch);
+    }
+    if (!assignments) {
+        ex->op = cmds->op;
     }
 
-    for (size_t i = 0; i < cmds->count; ++i) {
+    for (; i < cmds->count; ++i) {
         switch (cmds->ops[i]) {
-            case OP_HOME_EXPANSION: {
-                Str* out = expand_home(&cmds->strs[i], vm->sh->env, scratch);
-                cmds->ops[i] = OP_CONST;
-                if (out == NULL)
-                    continue;
-                cmds->strs[i] = *out;
-                break;
+        case OP_WORD: {
+            Fields fields = {0};
+            if (!word_expand(cmds->strs[i], WF_NONE, sh, scratch, &fields)) {
+                return false;
             }
-            case OP_VARIABLE: {
-                Str* out = expand_variable(cmds, i, vm->sh->vars, scratch);
-                if (out == NULL)
-                    continue;
-                cmds->strs[i] = *out;
-                break;
+            for (size_t f = 0; f < fields.count; ++f) {
+                cmds_push(ex, fields.strs[f], field_op(fields.strs[f]), (Str){0}, scratch);
             }
-            case OP_GLOB_EXPANSION: {
-                expand_glob(cmds, i, scratch);
-                break;
+            break;
+        }
+        case OP_VARIABLE: {
+            // a for loop's variable. The parsed commands keep the name in keys (allocated once, in the statement's
+            // memory: scratch is reset after every command).
+            if (!cmds->keys[i].value) {
+                cmds->keys[i] = *estrdup(&cmds->strs[i], vm->s);
             }
-            case OP_MATH_EXPR_START: {
-                expand_expr_variables(cmds, i, vm->sh->vars, scratch);
-                break;
+            Str* out = expand_variable(cmds, i, sh->vars, scratch);
+            cmds_push(ex, out ? *out : cmds->strs[i], OP_VARIABLE, cmds->keys[i], scratch);
+            break;
+        }
+        default:
+            if (cmds->strs[i].value) {
+                cmds_push(ex, cmds->strs[i], cmds->ops[i], cmds->keys[i], scratch);
             }
-            default:
-                break;
+            break;
         }
     }
+
+    // aliases: the command name, after any assignments
+    size_t first = assignments * 3;
+    if (first < ex->count && ex->ops[first] == OP_CONST && cmds->ops[first] == OP_CONST) {
+        expand_alias(&ex->strs[first], scratch);
+    }
+
+    vm->cmds = ex;
+    return true;
 }

@@ -38,6 +38,8 @@
 #include "interpreter/lex.c"
 #include "interpreter/parse.c"
 #include "interpreter/script.c"
+#include "interpreter/word.c"
+#include "interpreter/arith.c"
 
 #include "io/bestline.c"
 #include "io/ac.c"

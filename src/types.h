@@ -39,8 +39,8 @@ typedef struct {
     } val;
 } Var;
 
-constexpr size_t var_exp = 7;
-constexpr size_t var_size = 1 << var_exp; // 128
+constexpr size_t var_exp = 9;
+constexpr size_t var_size = 1 << var_exp; // 512
 typedef struct
 {
     Str keys[var_size];
@@ -86,6 +86,15 @@ typedef struct Shell {
     bool interactive;   // job control, history, z, and the rc file only in interactive mode
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
+
+    // parameters
+    Str name;            // $0: the script, the name after ncsh -c CMD, or ncsh
+    Str* params;         // $1, $2 ...: the arguments of the script, changed by set -- and shift
+    size_t params_count; // $#
+    __pid_t pid;         // $$: the shell's pid, also in command substitutions (they're forked copies)
+    __pid_t last_bg_pid; // $!: the last background job, 0 when there hasn't been one
+    int cmdsub_status;   // status of the last command substitution, the status of a command with only assignments
+    bool cmdsub_ran;     // a command substitution ran while expanding the current command
 
     Arena arena;
     Arena scratch;

@@ -13,24 +13,14 @@
 #include "lex.h"
 #include "symbols.h"
 
-/* Lexer Internal Variables */
-static char* restrict lex_buf;
-static size_t lex_state;
-static size_t lex_buf_pos;
-static enum Token cur_tok;
 
 [[nodiscard]]
 static inline enum Token get_const_type(Str s)
 {
-    return estrisnum(s) ? T_NUM : T_CONST;
+    // estrisnum accepts a lone - or +
+    return estrisnum(s) && strpbrk(s.value, "0123456789") ? T_NUM : T_CONST;
 }
 
-// clang-format off
-enum Lexer_State: size_t {
-    IN_NONE =                    0,
-    IN_COMMENT =                 1 << 0,
-};
-// clang-format on
 
 /* ops_2char_str
  * A constant array that contains all shell operations that are 2 characters long, like ">>", "||", "&&".
@@ -69,9 +59,6 @@ static constexpr enum Token ops_3char[] = {T_EQ_A,
 [[nodiscard]]
 static inline enum Token tok_check_len_one(Str s)
 {
-    if (s.value[0] == FSLASH)
-        return T_FSLASH;
-
     return get_const_type(s);
 }
 
@@ -194,40 +181,398 @@ void lexemes_init(Lexemes* restrict lexemes, size_t capacity, Arena* restrict sc
     lexemes->too_long = false;
 }
 
-void lexeme_add(Lexemes* restrict lexemes, size_t* n, char c, enum Token tok, Arena* restrict scratch) {
-    if (lex_buf_pos > 0 && *lex_buf) {
-        lexemes->strs[*n].length = lex_buf_pos + 1;
-        lexemes->strs[*n].value = arena_malloc(scratch, lexemes->strs[*n].length, char);
-        memcpy(lexemes->strs[*n].value, lex_buf, lex_buf_pos);
-        lexemes->ops[*n] = cur_tok == T_NONE ? tok_get(lexemes->strs[*n]) : cur_tok;
-        lex_buf_pos = 0;
-        lex_buf[0] = 0;
-        cur_tok = T_NONE;
-        *n += 1;
+/* Lexer
+ * State while lexing one line.
+ */
+typedef struct {
+    Str line;
+    size_t pos;
+    Lexemes* lexemes;
+    size_t capacity;
+    Arena* scratch;
+
+    char* word;          // the word being read
+    size_t word_len;
+    bool word_expands;   // it has quotes, backslashes, $, `, unquoted * ? [, or starts with ~
+    bool word_started;   // '' and "" start a word even though they add no characters to it
+
+    bool cmd_pos;        // the next word is in command position: reserved words and assignments are only found there
+    bool full;           // more lexemes than capacity
+} Lexer;
+
+static void lexer_push(Lexer* restrict lx, const char* restrict value, size_t len, enum Token tok)
+{
+    Lexemes* lexemes = lx->lexemes;
+    if (lexemes->count >= lx->capacity) {
+        lx->full = true;
+        return;
     }
 
-    lexemes->ops[*n] = tok;
-    lexemes->strs[*n].length = 2;
-    lexemes->strs[*n].value = arena_malloc(scratch, 2, char);
-    lexemes->strs[*n].value[0] = c;
-    lexemes->strs[*n].value[1] = 0;
-    *n += 1;
+    Str* s = &lexemes->strs[lexemes->count];
+    s->length = len + 1;
+    s->value = arena_malloc(lx->scratch, len + 1, char);
+    memcpy(s->value, value, len);
+    lexemes->ops[lexemes->count] = (uint8_t)tok;
+    ++lexemes->count;
 }
 
-static inline bool is_whitespace(char c)
+[[nodiscard]]
+static inline bool lex_is_blank(char c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
+/* is_operator
+ * Characters that end a word when they're not quoted.
+ */
+[[nodiscard]]
+static inline bool lex_is_operator(char c)
+{
+    return c == PIPE || c == AMP || c == SEMICOLON || c == O_PARAN || c == C_PARAN || c == LT || c == GT;
+}
+
+[[nodiscard]]
+static inline bool lex_is_name_start(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+[[nodiscard]]
+static inline bool lex_is_name_char(char c)
+{
+    return lex_is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+/* is_assignment
+ * NAME=... where NAME is a valid variable name (not quoted, so the = comes before any quote).
+ */
+[[nodiscard]]
+static bool lex_is_assignment(const char* restrict word, size_t len)
+{
+    if (!len || !lex_is_name_start(word[0])) {
+        return false;
+    }
+    for (size_t i = 1; i < len; ++i) {
+        if (word[i] == EQ) {
+            return true;
+        }
+        if (!lex_is_name_char(word[i])) {
+            return false;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]]
+static bool lex_is_reserved(enum Token tok)
+{
+    switch (tok) {
+    case T_IF:
+    case T_FI:
+    case T_THEN:
+    case T_ELSE:
+    case T_ELIF:
+    case T_DO:
+    case T_FOR:
+    case T_WHILE:
+    case T_DONE:
+    case T_IN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline void word_add(Lexer* restrict lx, char c)
+{
+    lx->word[lx->word_len++] = c;
+    lx->word_started = true;
+}
+
+/* scan_single_quote
+ * At a ' : add everything up to and including the closing ' to the word (or to the end, an unterminated quote).
+ */
+static void scan_single_quote(Lexer* restrict lx)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos++];
+        word_add(lx, c);
+        if (c == SINGLE_QUOTE) {
+            return;
+        }
+    }
+}
+
+static void scan_dollar(Lexer* restrict lx, bool in_dq);
+
+/* scan_ansi_quote
+ * At the ' of $'...' : like a single quote, but a backslash escapes the next character (\' doesn't end it).
+ */
+static void scan_ansi_quote(Lexer* restrict lx)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos++];
+        word_add(lx, c);
+        if (c == '\\' && lx->pos < lx->line.length) {
+            word_add(lx, lx->line.value[lx->pos++]);
+        }
+        else if (c == SINGLE_QUOTE) {
+            return;
+        }
+    }
+}
+
+/* scan_backtick
+ * At a ` : add everything up to and including the closing ` to the word, backslashes escape the next character.
+ */
+static void scan_backtick(Lexer* restrict lx)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos++];
+        word_add(lx, c);
+        if (c == '\\' && lx->pos < lx->line.length) {
+            word_add(lx, lx->line.value[lx->pos++]);
+        }
+        else if (c == BACKTICK_QUOTE) {
+            return;
+        }
+    }
+}
+
+/* scan_double_quote
+ * At a " : add everything up to and including the closing " to the word.
+ * $( ), ${ } and ` ` inside can contain " of their own.
+ */
+static void scan_double_quote(Lexer* restrict lx)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos];
+        if (c == '\\') {
+            word_add(lx, c);
+            ++lx->pos;
+            if (lx->pos < lx->line.length) {
+                word_add(lx, lx->line.value[lx->pos++]);
+            }
+        }
+        else if (c == DOLLAR) {
+            scan_dollar(lx, true);
+        }
+        else if (c == BACKTICK_QUOTE) {
+            scan_backtick(lx);
+        }
+        else {
+            word_add(lx, c);
+            ++lx->pos;
+            if (c == DOUBLE_QUOTE) {
+                return;
+            }
+        }
+    }
+}
+
+/* scan_nested
+ * After $( or ${ : add everything up to and including the matching close character, skipping over quotes.
+ */
+static void scan_nested(Lexer* restrict lx, char open, char close)
+{
+    int depth = 1;
+    while (lx->pos < lx->line.length) {
+        char c = lx->line.value[lx->pos];
+        if (c == DOLLAR && lx->pos + 1 < lx->line.length && lx->line.value[lx->pos + 1] == SINGLE_QUOTE) {
+            word_add(lx, c);
+            ++lx->pos;
+            scan_ansi_quote(lx);
+            continue;
+        }
+        switch (c) {
+        case SINGLE_QUOTE:
+            scan_single_quote(lx);
+            continue;
+        case DOUBLE_QUOTE:
+            scan_double_quote(lx);
+            continue;
+        case BACKTICK_QUOTE:
+            scan_backtick(lx);
+            continue;
+        case '\\':
+            word_add(lx, c);
+            ++lx->pos;
+            if (lx->pos < lx->line.length) {
+                word_add(lx, lx->line.value[lx->pos++]);
+            }
+            continue;
+        default:
+            break;
+        }
+
+        word_add(lx, c);
+        ++lx->pos;
+        if (c == open) {
+            ++depth;
+        }
+        else if (c == close && !--depth) {
+            return;
+        }
+    }
+}
+
+/* scan_dollar
+ * At a $ : $( ... ), $(( ... )) and ${ ... } are added to the word whole, they can contain blanks and operators.
+ * So is $'...', except inside double quotes.
+ */
+static void scan_dollar(Lexer* restrict lx, bool in_dq)
+{
+    word_add(lx, lx->line.value[lx->pos++]);
+    lx->word_expands = true;
+    if (lx->pos >= lx->line.length) {
+        return;
+    }
+
+    char c = lx->line.value[lx->pos];
+    if (c == O_PARAN) {
+        word_add(lx, c);
+        ++lx->pos;
+        scan_nested(lx, O_PARAN, C_PARAN);
+    }
+    else if (c == '{') {
+        word_add(lx, c);
+        ++lx->pos;
+        scan_nested(lx, '{', '}');
+    }
+    else if (c == SINGLE_QUOTE && !in_dq) {
+        scan_ansi_quote(lx);
+    }
+}
+
+/* word_end
+ * Add the word being read as a lexeme, if there is one.
+ */
+static void word_end(Lexer* restrict lx)
+{
+    if (!lx->word_started) {
+        return;
+    }
+
+    char* w = lx->word;
+    size_t len = lx->word_len;
+    enum Token tok;
+
+    if ((len == 1 || len == 2) && w[0] == O_BRACKET && w[len - 1] == O_BRACKET) {
+        tok = T_O_BRACK; // [ or [[, a lexeme for each bracket like before
+    }
+    else if ((len == 1 || len == 2) && w[0] == C_BRACKET && w[len - 1] == C_BRACKET) {
+        tok = T_C_BRACK;
+    }
+    else if (lx->cmd_pos && lex_is_assignment(w, len)) {
+        tok = T_ASSIGNMENT;
+    }
+    else if (lx->word_expands) {
+        tok = T_WORD;
+    }
+    else {
+        w[len] = 0;
+        tok = tok_get((Str){.value = w, .length = len + 1});
+        if (lex_is_reserved(tok)) {
+            Lexemes* lexemes = lx->lexemes;
+            bool after_for_name = lexemes->count >= 2 && lexemes->ops[lexemes->count - 2] == T_FOR;
+            if (tok == T_IN ? !after_for_name : !lx->cmd_pos) {
+                tok = T_CONST;
+            }
+        }
+    }
+
+    if (tok == T_O_BRACK || tok == T_C_BRACK) {
+        for (size_t i = 0; i < len; ++i) {
+            lexer_push(lx, w + i, 1, tok);
+        }
+    }
+    else {
+        lexer_push(lx, w, len, tok);
+    }
+
+    // what can follow: reserved words that start a list, and assignments, keep command position
+    switch (tok) {
+    case T_ASSIGNMENT:
+    case T_IF:
+    case T_THEN:
+    case T_ELSE:
+    case T_ELIF:
+    case T_DO:
+    case T_WHILE:
+        lx->cmd_pos = true;
+        break;
+    default:
+        lx->cmd_pos = false;
+        break;
+    }
+
+    lx->word_len = 0;
+    lx->word_expands = false;
+    lx->word_started = false;
+}
+
+static void operator_add(Lexer* restrict lx, char c, enum Token tok)
+{
+    word_end(lx);
+    lexer_push(lx, &c, 1, tok);
+    lx->cmd_pos = tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_O_PARAN;
+}
+
+/* scan_arith
+ * At (( : the text up to the matching )) is one lexeme, the expression.
+ * Returns: false when there's no matching )), then it isn't arithmetic.
+ */
+[[nodiscard]]
+static bool scan_arith(Lexer* restrict lx)
+{
+    const char* line = lx->line.value;
+    size_t len = lx->line.length;
+    size_t start = lx->pos + 2;
+    int depth = 0;
+    for (size_t i = start; i < len; ++i) {
+        char c = line[i];
+        if (c == '\\') {
+            ++i;
+        }
+        else if (c == SINGLE_QUOTE || c == DOUBLE_QUOTE || c == BACKTICK_QUOTE) {
+            char quote = c;
+            for (++i; i < len && line[i] != quote; ++i) {
+                if (line[i] == '\\' && quote != SINGLE_QUOTE) {
+                    ++i;
+                }
+            }
+        }
+        else if (c == O_PARAN) {
+            ++depth;
+        }
+        else if (c == C_PARAN) {
+            if (depth == 0) {
+                if (i + 1 >= len || line[i + 1] != C_PARAN) {
+                    return false;
+                }
+                lexer_push(lx, line + start, i - start, T_ARITH);
+                lx->pos = i + 2;
+                lx->cmd_pos = true; // for (( ... )) do
+                return true;
+            }
+            --depth;
+        }
+    }
+    return false;
+}
+
 /* lex
- * Turns the inputted line into values, lengths, and bytecodes that the VM can work with.
+ * Splits the line into words and operators.
  */
 void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
 {
     if (!lexemes) {
         return;
     }
-    assert(lexemes);
     assert(line.value); assert(scratch);
     if (!line.value || !*line.value || line.length < 2) {
         lexemes_init(lexemes, LEXER_TOKENS_LIMIT, scratch);
@@ -243,189 +588,117 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
 
     debug_lexer_input(line);
 
-    // every character adds at most one lexeme (an operator can also flush the word before it, but that word's
-    // characters didn't add lexemes of their own), plus the last word.
+    // every character adds at most one lexeme ([[ adds two for two characters), plus the last word
     size_t capacity = line.length + 4 > LEXER_TOKENS_LIMIT ? line.length + 4 : LEXER_TOKENS_LIMIT;
     lexemes_init(lexemes, capacity, scratch);
 
-    lex_buf = arena_malloc(scratch, line.length + 1, char);
-    lex_buf_pos = 0;
-    lex_state = 0;
-    size_t n = 0;
-    cur_tok = T_NONE;
-    char quote = 0; // the quote character while inside quotes, a # there isn't a comment
+    Lexer lx = {
+        .line = line,
+        .lexemes = lexemes,
+        .capacity = capacity,
+        .scratch = scratch,
+        .word = arena_malloc(scratch, line.length + 1, char),
+        .cmd_pos = true,
+    };
+    // line.length includes the null terminator
+    size_t end = line.length - 1;
+    lx.line.length = end;
 
-    for (size_t pos = 0; pos < line.length; ++pos) {
-        // 2 to spare: lexeme_add can add 2 lexemes at once. Shouldn't happen given capacity, but never write past the end
-        // (more tokens than the arrays hold was found by fuzz_vm_math).
-        if (n >= capacity - 2) {
-            lexemes->count = 0;
-            lexemes->too_long = true;
-            return;
+    while (lx.pos < end && !lx.full) {
+        char c = line.value[lx.pos];
+        if (!c) {
+            break;
         }
 
-        // a comment runs to the end of the line, nothing in it is a token
-        if (lex_state & IN_COMMENT) {
-            if (line.value[pos] == '\n') {
-                lex_state &= ~IN_COMMENT;
+        if (lex_is_blank(c)) {
+            word_end(&lx);
+            ++lx.pos;
+            continue;
+        }
+
+        // a comment runs to the end of the line: only a # at the start of a word starts one (echo a#b prints a#b)
+        if (c == COMMENT && !lx.word_started) {
+            while (lx.pos < end && line.value[lx.pos] != '\n') {
+                ++lx.pos;
             }
             continue;
         }
 
-        switch (line.value[pos]) {
-        case QUESTION: {
-            cur_tok = T_GLOB;
-            lex_buf[lex_buf_pos++] = line.value[pos];
-            continue;
-        }
-        case STAR: {
-            if (lex_buf_pos == 0 && pos + 1 < line.length) {
-                if (is_whitespace(line.value[pos + 1]) || line.value[pos + 1] == STAR) {
-                    lexeme_add(lexemes, &n, line.value[pos], T_STAR, scratch);
-                    continue;
-                }
-            }
-            cur_tok = T_GLOB;
-            lex_buf[lex_buf_pos++] = line.value[pos];
-            continue;
-        }
-        case TILDE: {
-            if (lex_buf_pos == 0) {
-                cur_tok = T_HOME;
-            }
-            goto lex_default;
-        }
-        case DOUBLE_QUOTE: {
-            if (!quote)
-                quote = DOUBLE_QUOTE;
-            else if (quote == DOUBLE_QUOTE)
-                quote = 0;
-            lexeme_add(lexemes, &n, line.value[pos], T_D_QUOTE, scratch);
-            continue;
-        }
-        case SINGLE_QUOTE: {
-            if (!quote)
-                quote = SINGLE_QUOTE;
-            else if (quote == SINGLE_QUOTE)
-                quote = 0;
-            lexeme_add(lexemes, &n, line.value[pos], T_QUOTE, scratch);
-            continue;
-        }
-        case BACKTICK_QUOTE: {
-            lexeme_add(lexemes, &n, line.value[pos], T_BACKTICK, scratch);
-            continue;
-        }
-        case O_PARAN: {
-            lexeme_add(lexemes, &n, line.value[pos], T_O_PARAN, scratch);
-            continue;
-        }
-        case C_PARAN: {
-            lexeme_add(lexemes, &n, line.value[pos], T_C_PARAN, scratch);
-            continue;
-        }
-        case EQ: {
-            lexeme_add(lexemes, &n, line.value[pos], T_EQ, scratch);
-            continue;
-        }
-        case DOLLAR: {
-            lexeme_add(lexemes, &n, line.value[pos], T_DOLLAR, scratch);
-            continue;
-        }
-        case PIPE: {
-            lexeme_add(lexemes, &n, line.value[pos], T_PIPE, scratch);
-            continue;
-        }
-        case AMP: {
-            lexeme_add(lexemes, &n, line.value[pos], T_AMP, scratch);
-            continue;
-        }
-        case GT: {
-            lexeme_add(lexemes, &n, line.value[pos], T_GT, scratch);
-            continue;
-        }
-        case LT: {
-            lexeme_add(lexemes, &n, line.value[pos], T_LT, scratch);
-            continue;
-        }
-        case O_BRACKET: {
-            lexeme_add(lexemes, &n, line.value[pos], T_O_BRACK, scratch);
-            continue;
-        }
-        case C_BRACKET: {
-            lexeme_add(lexemes, &n, line.value[pos], T_C_BRACK, scratch);
-            continue;
-        }
-        case SEMICOLON: {
-            lexeme_add(lexemes, &n, line.value[pos], T_SEMIC, scratch);
-            continue;
-        }
-        case PLUS: {
-            lexeme_add(lexemes, &n, line.value[pos], T_PLUS, scratch);
-            continue;
-        }
-        case MINUS: {
-            if (pos + 1 < line.length) {
-                if (is_whitespace(line.value[pos + 1]) || line.value[pos + 1] == C_PARAN) {
-                    lexeme_add(lexemes, &n, line.value[pos], T_MINUS, scratch);
-                    continue;
-                }
-                if (line.value[pos + 1] == MINUS) {
-                    if (pos + 2 < line.length && !is_whitespace(line.value[pos + 2]) && line.value[pos + 2] != C_PARAN)
-                        goto lex_default;
-
-                    lexeme_add(lexemes, &n, line.value[pos], T_MINUS, scratch);
-                    continue;
-                }
-
-            }
-
-            goto lex_default;
-        }
-        case MOD: {
-            lexeme_add(lexemes, &n, line.value[pos], T_MOD, scratch);
-            continue;
-        }
-        case COMMENT: {
-            // only a # at the start of a word, outside of quotes, starts a comment (echo a#b prints a#b)
-            if (quote || lex_buf_pos > 0) {
-                goto lex_default;
-            }
-            lex_state |= IN_COMMENT;
-            continue;
-        }
-        // whitespace/delimiter case // NOTE: should \t, \a, or EOF be included?
-        case ' ':
-        case '\r':
-        case '\n':
-        case '\0': {
-            if (lex_buf_pos == 0) {
+        if (lex_is_operator(c)) {
+            // (( expr )): the arithmetic command, and for ((i = 0; i < 3; i++))
+            if (c == O_PARAN && !lx.word_started && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN &&
+                scan_arith(&lx)) {
                 continue;
             }
 
-            break;
-        }
-        default: {
-        lex_default:
-            lex_buf[lex_buf_pos++] = line.value[pos];
+            enum Token tok;
+            switch (c) {
+            case PIPE: tok = T_PIPE; break;
+            case AMP: tok = T_AMP; break;
+            case SEMICOLON: tok = T_SEMIC; break;
+            case O_PARAN: tok = T_O_PARAN; break;
+            case C_PARAN: tok = T_C_PARAN; break;
+            case LT: tok = T_LT; break;
+            default: tok = T_GT; break;
+            }
+            operator_add(&lx, c, tok);
+            ++lx.pos;
             continue;
         }
+
+        switch (c) {
+        case SINGLE_QUOTE:
+            lx.word_expands = true;
+            scan_single_quote(&lx);
+            break;
+        case DOUBLE_QUOTE:
+            lx.word_expands = true;
+            scan_double_quote(&lx);
+            break;
+        case BACKTICK_QUOTE:
+            lx.word_expands = true;
+            scan_backtick(&lx);
+            break;
+        case DOLLAR:
+            scan_dollar(&lx, false);
+            break;
+        case '\\':
+            lx.word_expands = true;
+            word_add(&lx, c);
+            ++lx.pos;
+            if (lx.pos < end) {
+                word_add(&lx, line.value[lx.pos++]);
+            }
+            break;
+        case STAR:
+        case QUESTION:
+        case O_BRACKET:
+            lx.word_expands = true; // a pattern. [ and [[ on their own are test conditions, word_end checks for them
+            word_add(&lx, c);
+            ++lx.pos;
+            break;
+        case TILDE:
+            // ~ at the start, or after = and : in a word like an assignment (a=~/x:~/y)
+            if (!lx.word_started || (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
+                lx.word_expands = true;
+            }
+            word_add(&lx, c);
+            ++lx.pos;
+            break;
+        default:
+            word_add(&lx, c);
+            ++lx.pos;
+            break;
         }
-
-        lex_buf[lex_buf_pos] = '\0';
-
-        debugf("Current lexer state: %d\n", lex_state);
-
-        lexemes->strs[n].length = lex_buf_pos + 1;
-        lexemes->strs[n].value = arena_malloc(scratch, lexemes->strs[n].length, char);
-        memcpy(lexemes->strs[n].value, lex_buf, lex_buf_pos);
-        lexemes->ops[n] = cur_tok == T_NONE ? tok_get(lexemes->strs[n]) : cur_tok;
-        ++n;
-
-        lex_buf[0] = '\0';
-        lex_buf_pos = 0;
-        cur_tok = T_NONE;
     }
 
-    lexemes->count = n;
+    word_end(&lx);
+
+    if (lx.full) {
+        lexemes->count = 0;
+        lexemes->too_long = true;
+        return;
+    }
+
     debug_lexemes(lexemes);
 }

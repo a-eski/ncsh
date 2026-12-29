@@ -21,21 +21,9 @@ enum Ops : uint8_t {
     OP_PIPE,                                  // |
     OP_AND,                                   // &&
     OP_OR,                                    // ||
-    // Math
-    OP_ADD,                                   // +
-    OP_SUB,                                   // -
-    OP_MUL,                                   // *
-    OP_DIV,                                   // /
-    OP_MOD,                                   // %
-    OP_EXP,                                   // **
-    OP_MATH_EXPR_START,                       // $( or $((
-    OP_MATH_EXPR_END,                         // ) or ))
-    // Equality comparisons
-    // OP_EQ,
-    OP_LT,                                    // <
-    OP_LE,                                    // <=
-    OP_GT,                                    // >
-    OP_GE,                                    // >=
+    // Arithmetic
+    OP_ARITH,                                 // (( expr )): the string is expr, evaluated when the command runs
+    // Test comparisons
     OP_EQ_A,                                  // -eq
     OP_LT_A,                                  // -lt
     OP_LE_A,                                  // -le
@@ -44,9 +32,7 @@ enum Ops : uint8_t {
     // Expansions
     OP_VARIABLE,                              // (starting with $, $VAR)
     OP_ASSIGNMENT,                            // (var=val)
-    OP_HOME_EXPANSION,                        // ~
-    OP_GLOB_EXPANSION,                        // * or ?
-    OP_STR_EXPANSION,                         // "file: $file"
+    OP_WORD,                                  // a word expanded when the command runs: "a $b", ~/x, *.c (word.h)
 
     OP_JUMP,
     OP_JUMP_IF_FALSE,
@@ -67,9 +53,6 @@ enum Ops : uint8_t {
     OP_DO,                                    // do
     OP_DONE,                                  // done
     OP_IN,                                    // in
-
-    OP_INCREMENT,                             // ++
-    OP_DECREMENT,                             // --
 };
 
 enum Redirect_Type : uint8_t {

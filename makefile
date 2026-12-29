@@ -15,9 +15,9 @@ test_flags =  $(debug_flags)
 release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
 # release_flags = $(main_flags) -flto -O3 -ffast-math -march=native -DNDEBUG
 
-fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3
+fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/pipe.o obj/redirection.o obj/vm_math.o obj/vm.o obj/interpreter.o obj/script.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/expand.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/pipe.o obj/redirection.o obj/vm_math.o obj/vm.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/expand.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -170,7 +170,7 @@ check:
 	make test_script
 	make test_parse
 	make test_vm_next
-	make test_vm_math
+	make test_arith
 	make test_expand
 	make test_vm
 	make test_env
@@ -178,6 +178,7 @@ check:
 	make test_z
 	make test_ncsh_bash
 	make test_noninteractive
+	make test_compare
 .PHONY: c
 c:
 	make check
@@ -265,6 +266,13 @@ test_noninteractive:
 	./tests/noninteractive_tests.sh ./bin/ncsh
 tni:
 	make test_noninteractive
+
+# Compare ncsh with bash: the same snippets through ncsh -c and bash -c (tests/compare/cases.sh, see BASH_PARITY.md)
+test_compare:
+	make debug
+	./tests/compare/compare.sh ./bin/ncsh
+tcmp:
+	make test_compare
 
 # Run lexer fuzzer
 # Fuzz noninteractive mode: split scripts into commands, then lex and parse them (nothing is run)
@@ -359,22 +367,23 @@ bench_str:
 
 # Run VM sanity tests
 test_vm:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/vars.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_tests.c -o ./bin/vm_tests
+	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/vars.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_tests.c -o ./bin/vm_tests
 	./bin/vm_tests
 tvm:
 	make test_vm
 
 test_vm_next:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/vars.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_next_tests.c -o ./bin/vm_next_tests
+	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/vars.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_next_tests.c -o ./bin/vm_next_tests
 	./bin/vm_next_tests
 tvmn:
 	make test_vm_next
 
-test_vm_math:
-	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/vm_math_tests.c -o ./bin/vm_math_tests
-	./bin/vm_math_tests
-tvmm:
-	make test_vm_math
+# Run $(( )) arithmetic tests
+test_arith:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) ./src/arena.c ./src/env.c ./src/vars.c ./src/interpreter/arith.c ./tests/interpreter/arith_tests.c -o ./bin/arith_tests
+	./bin/arith_tests
+tari:
+	make test_arith
 
 # Run hashset tests
 test_hashset:
@@ -385,7 +394,7 @@ ths:
 
 # Run expand tests
 test_expand:
-	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c ./tests/interpreter/expand_tests.c -o ./bin/expand_tests
+	$(CC) $(STD) $(test_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/builtins.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c ./tests/interpreter/expand_tests.c -o ./bin/expand_tests
 	./bin/expand_tests
 te:
 	make test_expand
@@ -432,13 +441,13 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-vm_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c
+vm_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/expand_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c -o ./bin/expand_fuzz
+	clang-19 $(STD) $(fuzz_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./tests/fuzz/expand_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/vars.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/expand.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/io/prompt.c ./src/interpreter/vm_math.c ./src/interpreter/vm.c ./src/interpreter/builtins.c ./src/interpreter/pipe.c ./src/interpreter/redirection.c -o ./bin/expand_fuzz
 	./bin/expand_fuzz tests/fuzz/corpus/expand/ INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fex:
 	make fuzz_expand
@@ -448,7 +457,7 @@ fuzz_vm_math:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
 	clang-19 $(STD) $(fuzz_flags) -DNCSH_VM_TEST $(TTYIO_IN) ./tests/fuzz/vm_math_fuzzing.c $(vm_sources) -o ./bin/vm_math_fuzz
-	./bin/vm_math_fuzz tests/fuzz/corpus/vm_math/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
+	./bin/vm_math_fuzz tests/fuzz/corpus/vm_math/ -detect_leaks=0 -rss_limit_mb=8192 -close_fd_mask=2 $(FUZZ_ARGS)
 fvm:
 	make fuzz_vm_math
 

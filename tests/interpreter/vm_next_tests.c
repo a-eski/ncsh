@@ -73,7 +73,7 @@ void vm_next_if_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; fi");
+    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -115,7 +115,7 @@ void vm_next_if_multiple_conditions_true_and_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ true && true ]; then echo 'hi'; fi");
+    auto line = Str_Lit("if [ true && true ]; then echo hi; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -167,7 +167,7 @@ void vm_next_if_multiple_conditions_false_and_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ false && true ]; then echo 'hi'; fi");
+    auto line = Str_Lit("if [ false && true ]; then echo hi; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -198,7 +198,7 @@ void vm_next_if_multiple_conditions_true_or_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ true || true ]; then echo 'hi'; fi");
+    auto line = Str_Lit("if [ true || true ]; then echo hi; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -250,7 +250,7 @@ void vm_next_if_else_true_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; else echo 'hello'; fi");
+    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; else echo hello; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -294,7 +294,7 @@ void vm_next_if_else_false_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ 1 -eq 2 ]; then echo 'hi'; else echo 'hello'; fi");
+    auto line = Str_Lit("if [ 1 -eq 2 ]; then echo hi; else echo hello; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -337,7 +337,7 @@ void vm_next_if_elif_else_if_true_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo 'hi'; elif [ 2 -eq 1 ]; then echo hey; else echo 'hello'; fi");
+    auto line = Str_Lit("if [ 1 -eq 1 ]; then echo hi; elif [ 2 -eq 1 ]; then echo hey; else echo hello; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);
@@ -373,13 +373,15 @@ void vm_next_if_elif_else_if_true_test()
 
     eassert(vm.end);
     eassert(!vm.next_cmds);
+
+    SCRATCH_ARENA_TEST_TEARDOWN;
 }
 
 void vm_next_if_elif_else_elif_true_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
 
-    auto line = Str_Lit("if [ 2 -eq 1 ]; then echo 'hi'; elif [ 1 -eq 1 ]; then echo hey; else echo 'hello'; fi");
+    auto line = Str_Lit("if [ 2 -eq 1 ]; then echo hi; elif [ 1 -eq 1 ]; then echo hey; else echo hello; fi");
 
     Lexemes lexemes = {0};
     lex(line, &lexemes, &scratch_arena);

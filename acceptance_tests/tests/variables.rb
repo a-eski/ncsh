@@ -65,15 +65,14 @@ def multiple_expanded_variables_test(row)
   row
 end
 
-# variables currently don't work when commands are separated like this
 def combined_variables_test(row)
   assert_check_new_row(row)
   @tty.send_line("wcc='wc -c'")
   row += 1
   assert_check_new_row(row)
-  @tty.send_line('ls | $wcc')
+  @tty.send_line('echo hello | $wcc')
   row += 1
-  @tty.assert_row(row, WC_C_LENGTH)
+  @tty.assert_row(row, '6')
   row += 1
   test_passed('combined variables test')
   row
@@ -126,9 +125,9 @@ def multiple_variables_quoted_test(row)
   assert_check_new_row(row)
   @tty.send_line('echo $STR3 $STR4')
   row += 1
-  @tty.assert_row(row, 'hi you   ,   1')
+  @tty.assert_row(row, 'hi you , 1') # unquoted, the value is split into words like other shells
   row += 1
-  test_passed('multiple variables test')
+  test_passed('multiple variables quoted test')
   row
 end
 
@@ -144,14 +143,13 @@ def variables_tests(row)
   row = basic_variables_test(row)
   row = quoted_variables_test(row)
   row = command_variables_test(row)
-  # TODO: add support for different space delimited expansions
-  # row = combined_variables_test(row)
-  # row = expanded_variables_test(row)
+  row = combined_variables_test(row)
+  row = expanded_variables_test(row)
+  # a | in a variable's value is an argument, not a pipe, like other shells
   # row = multiple_expanded_variables_test(row)
   # row = multiple_combined_variables_test(row)
   row = and_variables_test(row)
-  multiple_variables_test(row)
-  # TODO: whitespace is not preserved currently and discarded by the lexer...
-  # multiple_variables_quoted_test(row)
+  row = multiple_variables_test(row)
+  multiple_variables_quoted_test(row)
   # variable_execution_test(row)
 end

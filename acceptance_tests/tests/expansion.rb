@@ -22,7 +22,7 @@ end
 def star_expansion_test(row)
   @tty.send_line('echo *.md')
   row += 1
-  @tty.assert_row(row, 'COMPILE.md NOTES.md README.md')
+  @tty.assert_row(row, 'BASH_PARITY.md COMPILE.md NOTES.md README.md')
   row += 1
   test_passed('star expansion test')
   row

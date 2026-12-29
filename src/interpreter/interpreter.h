@@ -15,3 +15,15 @@
  * couldn't be parsed, EXIT_FAILURE on an unrecoverable failure.
  */
 int interpreter_run(Shell* restrict shell, Arena scratch);
+
+/* interpreter_run_source
+ * Run source (several lines, like a script or the inside of $( )) command by command.
+ * Returns: like interpreter_run, EXIT_SUCCESS after the last command.
+ */
+int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch);
+
+/* interpreter_command_substitution
+ * $(cmd): run cmd in a forked copy of the shell and capture its output.
+ * Returns: the output without trailing newlines (allocated in scratch). status is cmd's exit status.
+ */
+Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* restrict scratch, int* restrict status);

@@ -32,6 +32,7 @@
 #include "../env.h"
 #include "../ttyio/ttyio.h"
 #include "../types.h"
+#include "../vars.h"
 #include "../z/z.h"
 #include "../io/prompt.h"
 #include "../io/bestline.h"
@@ -149,7 +150,7 @@ static int builtins_prompt(Str* restrict strs);
 // static int builtins_set(Str* restrict strs, Env* restrict env);
 
 #define NCSH_UNSET "unset"
-static int builtins_unset(Str* restrict strs, Env* restrict env);
+static int builtins_unset(Str* restrict strs, Shell* restrict shell);
 
 /* Types */
 // clang-format off
@@ -455,7 +456,7 @@ static int builtins_echo(Str* restrict strs)
     assert(strs && *strs->value);
     Str* args = strs + 1;
     if (!args || !args->value) {
-        tty_send(&tcaps.newline);
+        tty_dsend(vm_output_fd, &tcaps.newline); // not stdout: echo a | cat writes to the pipe
         return EXIT_SUCCESS;
     }
 
@@ -489,7 +490,7 @@ static int builtins_echo(Str* restrict strs)
     }
 
     if (echo_add_newline) {
-        tty_send(&tcaps.newline);
+        tty_dsend(vm_output_fd, &tcaps.newline); // not stdout: echo a | cat writes to the pipe
     }
 
     return EXIT_SUCCESS;
@@ -967,9 +968,9 @@ static int builtins_prompt(Str* restrict strs)
 
 #define UNSET_NOTHING_TO_UNSET "ncsh unset: nothing to unset, please pass in a value to unset."
 [[nodiscard]]
-static int builtins_unset(Str* restrict strs, Env* restrict env)
+static int builtins_unset(Str* restrict strs, Shell* restrict shell)
 {
-    assert(strs); assert(strs->value); assert(env);
+    assert(strs); assert(strs->value); assert(shell);
 
     // skip first position since we know it is 'unset'
     Str* args = strs + 1;
@@ -983,13 +984,18 @@ static int builtins_unset(Str* restrict strs, Env* restrict env)
         return EXIT_SUCCESS;
     }
 
-    Str* val = env_add_or_get(env, *args);
-    if (!val || !val->value) {
-        return EXIT_SUCCESS;
+    for (; args->value; ++args) {
+        Var* var = vars_get(shell->vars, *args);
+        if (var) {
+            *var = (Var){0};
+        }
+        unsetenv(args->value);
+        Str* val = env_add_or_get(shell->env, *args);
+        if (val && val->value) {
+            val->value = NULL;
+            val->length = 0;
+        }
     }
-
-    val->value = NULL;
-    val->length = 0;
     return EXIT_SUCCESS;
 }
 
@@ -1036,6 +1042,70 @@ static bool builtins_is_exit(Str cmd)
     return estrcmp(cmd, Str_Lit(NCSH_EXIT)) || estrcmp(cmd, Str_Lit(NCSH_QUIT)) || estrcmp(cmd, Str_Lit(NCSH_Q));
 }
 
+/* builtins_set
+ * set -- ARGS and set ARGS: replace the positional parameters. Options (set -e ...) aren't supported yet.
+ * Without arguments, prints the shell's variables.
+ */
+[[nodiscard]]
+static int builtins_set(Commands* restrict cmds, Shell* restrict shell)
+{
+    size_t i = 1;
+    if (cmds->count < 2) {
+        for (size_t k = 0; k < var_size; ++k) {
+            Var* var = &shell->vars->vals[k];
+            if (!shell->vars->keys[k].value || var->type == V_EMPTY) {
+                continue;
+            }
+            if (var->type == V_NUM) {
+                tty_dprint(vm_output_fd, "%s=%d\n", shell->vars->keys[k].value, var->val.n.value.i);
+            }
+            else {
+                tty_dprint(vm_output_fd, "%s=%s\n", shell->vars->keys[k].value, var->val.s.value);
+            }
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (estrcmp(cmds->strs[1], Str_Lit("--"))) {
+        i = 2;
+    }
+    else if (cmds->strs[1].value[0] == '-' || cmds->strs[1].value[0] == '+') {
+        tty_fprintln(stderr, "ncsh: set: %s: options are not supported yet", cmds->strs[1].value);
+        return 2;
+    }
+
+    size_t count = cmds->count > i ? cmds->count - i : 0;
+    Str* params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
+    for (size_t k = 0; k < count; ++k) {
+        params[k] = *estrdup(&cmds->strs[i + k], &shell->arena);
+    }
+    shell->params = params;
+    shell->params_count = count;
+    return EXIT_SUCCESS;
+}
+
+/* builtins_shift
+ * shift [N]: drop the first N positional parameters (1 by default). Status 1 when there aren't N.
+ */
+[[nodiscard]]
+static int builtins_shift(Commands* restrict cmds, Shell* restrict shell)
+{
+    size_t n = 1;
+    if (cmds->count > 1) {
+        if (!estrisnum(cmds->strs[1]) || cmds->strs[1].value[0] == '-') {
+            tty_fprintln(stderr, "ncsh: shift: %s: numeric argument required", cmds->strs[1].value);
+            return 2;
+        }
+        n = (size_t)strtoul(cmds->strs[1].value, NULL, 10);
+    }
+    if (n > shell->params_count) {
+        return EXIT_FAILURE;
+    }
+    shell->params += n;
+    shell->params_count -= n;
+    return EXIT_SUCCESS;
+}
+
 #define BUILTINS_INTERACTIVE_ONLY_MESSAGE "ncsh: %s: only available in interactive mode"
 
 bool builtins_check_and_run(Vm_Data* restrict vm, Shell* restrict shell, Arena* restrict scratch)
@@ -1080,11 +1150,21 @@ bool builtins_check_and_run(Vm_Data* restrict vm, Shell* restrict shell, Arena* 
             return true;
         }
 
+        if (estrcmp(vm->cmds->strs[0], Str_Lit("set"))) {
+            vm->status = builtins_set(vm->cmds, shell);
+            return true;
+        }
+
+        if (estrcmp(vm->cmds->strs[0], Str_Lit("shift"))) {
+            vm->status = builtins_shift(vm->cmds, shell);
+            return true;
+        }
+
         if (estrcmp(vm->cmds->strs[0], Str_Lit(NCSH_UNSET))) {
             if (builtins_disabled_state & BF_UNSET) {
                 return false;
             }
-            vm->status = builtins_unset(vm->cmds->strs, shell->env);
+            vm->status = builtins_unset(vm->cmds->strs, shell);
             return true;
         }
     }

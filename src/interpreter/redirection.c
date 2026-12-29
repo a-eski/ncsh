@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "../debug.h"
@@ -10,6 +11,7 @@
 #include "../ttyio/ttyio.h"
 #include "parse.h"
 #include "vm_types.h"
+#include "word.h"
 
 // extern int vm_output_fd; // from vm.c, used as fd for writing to stdout
 // extern int vm_error_fd; // from vm.c, used as fd for writing to stderr
@@ -136,10 +138,21 @@ int redirection_start_if_needed(Vm_Data* restrict vm)
 {
     assert(vm); assert(vm->stmts);
 
+    // the target is a word too: > "$dir/out file.txt"
+    char* filename = vm->stmts->redirect_filename;
+    if (vm->stmts->redirect_type != RT_NONE && filename && vm->sh &&
+        word_needs_expansion((Str){.value = filename, .length = strlen(filename) + 1})) {
+        Str* expanded = word_expand_str((Str){.value = filename, .length = strlen(filename) + 1}, WF_NONE, vm->sh, vm->s);
+        if (!expanded) {
+            return EXIT_FAILURE_CONTINUE;
+        }
+        filename = expanded->value;
+    }
+
     switch (vm->stmts->redirect_type) {
     case RT_OUT:
     case RT_OUT_APPEND: {
-        stdout_redirection_start(vm->stmts->redirect_filename, vm->stmts->redirect_type == RT_OUT_APPEND,
+        stdout_redirection_start(filename, vm->stmts->redirect_type == RT_OUT_APPEND,
                                  &vm->output_redirect_io);
         if (vm->output_redirect_io.fd_stdout == -1) {
             return EXIT_FAILURE_CONTINUE;
@@ -150,7 +163,7 @@ int redirection_start_if_needed(Vm_Data* restrict vm)
     case RT_IN:
     case RT_IN_APPEND: {
         // TODO: support stdin append redirection
-        stdin_redirection_start(vm->stmts->redirect_filename, &vm->input_redirect_io);
+        stdin_redirection_start(filename, &vm->input_redirect_io);
         if (vm->input_redirect_io.fd == -1) {
             return EXIT_FAILURE_CONTINUE;
         }
@@ -159,7 +172,7 @@ int redirection_start_if_needed(Vm_Data* restrict vm)
     }
     case RT_ERR:
     case RT_ERR_APPEND: {
-        stderr_redirection_start(vm->stmts->redirect_filename, vm->stmts->redirect_type == RT_ERR_APPEND,
+        stderr_redirection_start(filename, vm->stmts->redirect_type == RT_ERR_APPEND,
                                  &vm->output_redirect_io);
         if (vm->output_redirect_io.fd_stderr == -1) {
             return EXIT_FAILURE_CONTINUE;
@@ -169,7 +182,7 @@ int redirection_start_if_needed(Vm_Data* restrict vm)
     }
     case RT_OUT_ERR:
     case RT_OUT_ERR_APPEND: {
-        stdout_and_stderr_redirection_start(vm->stmts->redirect_filename,
+        stdout_and_stderr_redirection_start(filename,
                                             vm->stmts->redirect_type == RT_OUT_ERR_APPEND, &vm->output_redirect_io);
         if (vm->output_redirect_io.fd_stdout == -1) {
             return EXIT_FAILURE_CONTINUE;
