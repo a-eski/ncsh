@@ -20,6 +20,8 @@ import sys
 import tempfile
 import termios
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 NCSH = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "./bin/ncsh")
 PROMPT = "❱ "
@@ -133,6 +135,68 @@ def check(name, output, *expected, absent=()):
         passed += 1
 
 
+def interrupt(line, setup=None):
+    """Run line in a new shell, press Ctrl-C. Returns what's printed after it, and what the next command prints."""
+    home = tempfile.mkdtemp(prefix="ncsh-interrupt-")
+    sh = Shell(home)
+    try:
+        if setup:
+            sh.send(setup)
+        sh.drain()
+        os.write(sh.fd, line.encode() + b"\r")
+        time.sleep(0.5)
+        sh.drain()  # the echo of the line isn't output
+        out = sh.key(3, timeout=4)
+        return out, sh.send("echo status=$? next", timeout=2)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def ctrl_c_tests():
+    """Ctrl-C stops everything on the line, not only the program that's running."""
+    stops = [
+        ("while loop", "while true; do sleep 30; done"),
+        ("until loop", "until false; do sleep 30; done"),
+        ("for loop", "for i in 1 2 3; do sleep 30; done"),
+        ("C-style for loop", "for ((;;)); do sleep 30; done"),
+        ("nested loops", "while true; do for i in 1 2; do sleep 30; done; done"),
+        ("loop in a function", "f() { while true; do sleep 30; done; }; f"),
+        ("loop of builtins", "while true; do true; done"),
+        ("loop of short programs", "while true; do /bin/true; done"),
+        ("loop of pipelines", "while true; do sleep 30 | cat; done"),
+        ("loop in eval", "eval 'while true; do sleep 30; done'"),
+        ("loop of command substitutions", "while true; do echo $(sleep 30) >/dev/null; done"),
+        ("wait", "sleep 30 & wait"),
+        ("wait for a pid", "sleep 30 & wait $!"),
+        ("read", "read x"),
+        ("mapfile", "mapfile x"),
+    ]
+    skips = [
+        ("; list", "sleep 30; echo SECOND"),
+        ("|| list", "sleep 30 || echo SECOND"),
+        ("if condition", "if sleep 30; then echo SECOND; else echo SECOND; fi"),
+        ("negation", "! sleep 30 && echo SECOND"),
+        ("command with an interrupted substitution", "echo SECOND $(sleep 30)"),
+        ("loop over an interrupted substitution", "for i in 1 $(sleep 30); do echo SECOND; done"),
+    ]
+    # each case has its own shell and spends its time waiting: run several at once
+    with ThreadPoolExecutor(8) as pool, warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
+        stopped = list(pool.map(lambda case: interrupt(case[1]), stops))
+        skipped = list(pool.map(lambda case: interrupt(case[1]), skips))
+        # like bash: with a trap for INT Ctrl-C still ends a loop, but not a list
+        trapped_loop = interrupt("while true; do sleep 30; done", setup="trap 'true' INT")
+        trapped_list = interrupt("sleep 30; echo SECOND", setup="trap 'true' INT")
+    for (name, _), (out, after) in zip(stops, stopped):
+        check(f"Ctrl-C stops: {name}", out, PROMPT)
+        check(f"status and next command after Ctrl-C: {name}", after, "status=130 next")
+    for (name, _), (out, _) in zip(skips, skipped):
+        check(f"Ctrl-C skips the rest: {name}", out, PROMPT, absent=("SECOND",))
+    check("Ctrl-C with a trap for INT ends a loop", trapped_loop[1], "status=130 next")
+    check("Ctrl-C with a trap for INT continues a list", trapped_list[0], "SECOND")
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -237,6 +301,7 @@ def main():
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
+    ctrl_c_tests()
 
     print(f"interactive tests: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

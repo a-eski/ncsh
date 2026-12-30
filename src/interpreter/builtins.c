@@ -998,7 +998,7 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
             status = EXIT_FAILURE;
             continue;
         }
-        Str* val = env_add_or_get(shell->env, *args);
+        Str* val = env_get(shell->env, *args);
         if (val && val->value) {
             val->value = NULL;
             val->length = 0;

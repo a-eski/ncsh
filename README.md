@@ -186,7 +186,8 @@ ncsh < script.sh                   # run a script from stdin
 * Associative arrays (`declare -A`), `mapfile`/`readarray`, and process substitution (`<(cmd)`, `>(cmd)`) work like
   bash.
 
-Known limitations (see [BASH_PARITY.md](BASH_PARITY.md)): extglob, and quoted parts of a `[[ =~ ]]` regex.
+Known limitations: extglob, and quoted parts of a `[[ =~ ]]` regex (see [BASH_PARITY.md](BASH_PARITY.md)), and the bugs in
+[development/KNOWN_ISSUES.md](development/KNOWN_ISSUES.md).
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
 Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.

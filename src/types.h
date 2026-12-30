@@ -44,14 +44,13 @@ typedef struct {
 } Processes;
 
 /* Env
- * Stores env variables from envp in hashtable with static size.
+ * The environment variables ncsh was started with, in a hashtable sized for them by env_new.
+ * It doesn't grow: pointers to its values stay valid. capacity is a power of 2.
  */
-constexpr size_t env_exp = 7;
-constexpr size_t env_size = 1 << env_exp; // 128
-typedef struct
-{
-    Str keys[env_size];
-    Str vals[env_size];
+typedef struct {
+    Str* keys;
+    Str* vals;
+    size_t capacity;
 } Env;
 
 /* Array

@@ -1,5 +1,7 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "etest.h"
 #include "../src/env.h"
@@ -81,6 +83,73 @@ void env_home_get_with_xdg_config_home_test()
     ARENA_TEST_TEARDOWN;
 }
 
+// the table used to have 128 slots, and adding to it when it was full never returned
+void env_new_many_variables_test()
+{
+    ARENA_TEST_SETUP;
+
+    enum { count = 1000 };
+    static char vars[count][32];
+    static char* envp[count + 1];
+    for (int i = 0; i < count; ++i) {
+        snprintf(vars[i], sizeof(vars[i]), "VAR_%d=value_%d", i, i);
+        envp[i] = vars[i];
+    }
+
+    alarm(10); // fail instead of hanging
+    Shell s = {0};
+    env_new(&s, envp, &arena);
+    for (int i = 0; i < count; ++i) {
+        char key[32];
+        char expected[32];
+        snprintf(key, sizeof(key), "VAR_%d", i);
+        snprintf(expected, sizeof(expected), "value_%d", i);
+        Str* val = env_get(s.env, Str_Get(key));
+        eassert(val && val->value);
+        eassert(!strcmp(val->value, expected));
+    }
+    // names the shell adds at startup when they aren't in the environment
+    eassert(env_add_or_get(s.env, Str_Lit(NCSH_USER_VAL)));
+    eassert(env_home_get(s.env));
+    alarm(0);
+
+    ARENA_TEST_TEARDOWN;
+}
+
+void env_get_missing_does_not_add_test()
+{
+    ARENA_TEST_SETUP;
+
+    char home_var[] = "HOME=/home/env_test";
+    char* envp[] = {home_var, NULL};
+    Shell s = {0};
+    env_new(&s, envp, &arena);
+
+    alarm(10);
+    for (int i = 0; i < 1000; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "MISSING_%d", i);
+        eassert(!env_get(s.env, Str_Get(key)));
+    }
+    alarm(0);
+    eassert(!strcmp(env_get(s.env, Str_Lit(NCSH_HOME_VAL))->value, "/home/env_test"));
+
+    ARENA_TEST_TEARDOWN;
+}
+
+void env_new_empty_environment_test()
+{
+    ARENA_TEST_SETUP;
+
+    char* envp[] = {NULL};
+    Shell s = {0};
+    env_new(&s, envp, &arena);
+    eassert(!env_get(s.env, Str_Lit(NCSH_HOME_VAL)));
+    eassert(env_home_get(s.env));
+
+    ARENA_TEST_TEARDOWN;
+}
+
 void env_tests()
 {
     etest_start();
@@ -89,6 +158,9 @@ void env_tests()
     etest_run(env_add_or_get_path_test);
     etest_run(env_add_or_get_user_test);
     etest_run(env_home_get_with_xdg_config_home_test);
+    etest_run(env_new_many_variables_test);
+    etest_run(env_get_missing_does_not_add_test);
+    etest_run(env_new_empty_environment_test);
 
     etest_finish();
 }

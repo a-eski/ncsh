@@ -11,7 +11,55 @@
 #include "env.h"
 #include "eskilib/str.h"
 
-Str* env_add_or_get(Env* env, Str key);
+#define ENV_FNV_OFFSET 14695981039346656037ULL
+#define ENV_FNV_PRIME 1099511628211ULL
+
+/* env_hash
+ * FNV-1a
+ */
+[[nodiscard]]
+static uint64_t env_hash(Str key)
+{
+    uint64_t hash = ENV_FNV_OFFSET;
+    for (size_t i = 0; i + 1 < key.length; ++i) { // length includes the null terminator
+        hash ^= (uint8_t)key.value[i];
+        hash *= ENV_FNV_PRIME;
+    }
+    return hash;
+}
+
+/* env_find
+ * Returns: the index of key's slot, or of the empty slot where it would go. env always has empty slots, see env_new.
+ */
+[[nodiscard]]
+static size_t env_find(Env* env, Str key)
+{
+    size_t mask = env->capacity - 1;
+    size_t i = (size_t)env_hash(key) & mask;
+    while (env->keys[i].value && !estrcmp(env->keys[i], key)) {
+        i = (i + 1) & mask;
+    }
+    return i;
+}
+
+Str* env_get(Env* env, Str key)
+{
+    assert(env);
+
+    size_t i = env_find(env, key);
+    return env->keys[i].value ? env->vals + i : NULL;
+}
+
+Str* env_add_or_get(Env* env, Str key)
+{
+    assert(env);
+
+    size_t i = env_find(env, key);
+    if (!env->keys[i].value) {
+        env->keys[i] = key;
+    }
+    return env->vals + i;
+}
 
 static void env_flat_to_hmap(Env* env, char** envp, Arena* restrict arena)
 {
@@ -35,42 +83,21 @@ void env_new(Shell* restrict shell, char** envp, Arena* restrict arena)
     assert(envp);
     assert(arena);
 
+    size_t count = 0;
+    while (envp[count]) {
+        ++count;
+    }
+    // at most half full, with room for the names env_add_or_get adds at startup
+    size_t capacity = 64;
+    while (capacity < count * 2) {
+        capacity *= 2;
+    }
+
     shell->env = arena_malloc(arena, 1, Env);
+    shell->env->keys = arena_malloc(arena, capacity, Str);
+    shell->env->vals = arena_malloc(arena, capacity, Str);
+    shell->env->capacity = capacity;
     env_flat_to_hmap(shell->env, envp, arena);
-}
-
-#define ENV_FNV_OFFSET 2166136261
-
-[[nodiscard]]
-static uint64_t env_hash(Str str, uint64_t seed)
-{
-    register uint64_t i = seed;
-
-    for (i = ENV_FNV_OFFSET; i < str.length; i++) {
-        i += (i << 1) + (i << 4) + (i << 7) + (i << 8) + (i << 24);
-        i ^= (uint64_t)str.value[i];
-    }
-
-    return i;
-}
-
-Str* env_add_or_get(Env* env, Str key)
-{
-    assert(env);
-
-    uint64_t hash = env_hash(key, (uintptr_t)env);
-    constexpr uint32_t mask = env_size - 1;
-    uint32_t step = (hash >> (64 - env_exp)) | 1;
-    for (uint32_t i = hash;;) {
-        i = (i + step) & mask;
-        if (!env->keys[i].value) {
-            env->keys[i] = key;
-            return env->vals + i;
-        }
-        else if (estrcmp(env->keys[i], key)) {
-            return env->vals + i;
-        }
-    }
 }
 
 Str* env_home_get(Env* env)

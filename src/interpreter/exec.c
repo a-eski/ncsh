@@ -52,6 +52,9 @@ extern sig_atomic_t vm_child_pid;
 static volatile sig_atomic_t trap_pending[65];
 static volatile sig_atomic_t trap_any;
 
+volatile sig_atomic_t shell_interrupted;
+#define EXIT_INTERRUPTED (128 + SIGINT)
+
 static void exec_trap_handler(int sig)
 {
     if (sig > 0 && sig < 65) {
@@ -104,7 +107,21 @@ typedef struct {
 [[nodiscard]]
 static inline bool exec_stopping(Exec* restrict ex)
 {
-    return ex->breaks || ex->continues || ex->returning || ex->aborted || ex->sh->exit_requested;
+    return shell_interrupted || ex->breaks || ex->continues || ex->returning || ex->aborted || ex->sh->exit_requested;
+}
+
+/* sigint_restart
+ * Whether SIGINT restarts a blocking read or waitpid (the default). It's off while a builtin that blocks runs, so that
+ * Ctrl-C ends it. Only for the shell's own handler (signals.h), a trap for INT keeps its settings.
+ */
+static void sigint_restart(bool restart)
+{
+    struct sigaction sa;
+    if (sigaction(SIGINT, NULL, &sa) || !(sa.sa_flags & SA_SIGINFO)) {
+        return;
+    }
+    sa.sa_flags = restart ? sa.sa_flags | SA_RESTART : sa.sa_flags & ~SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
 }
 
 static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch);
@@ -873,7 +890,8 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
 
 /* Foreground jobs
  * With job control (the interactive shell, not in a child), a foreground job gets its own process group and the
- * terminal. SIGINT and SIGQUIT are blocked while forking and waiting: they're meant for the job.
+ * terminal. SIGINT and SIGQUIT are blocked while forking and waiting. Ctrl-C then goes to the job, when it dies from it
+ * the rest of the line doesn't run (exec_wait_job).
  */
 typedef struct {
     bool active;
@@ -915,19 +933,7 @@ static void fg_end(Exec* restrict ex, Fg* restrict fg)
         tcsetattr(STDIN_FILENO, TCSADRAIN, &fg->modes);
     }
 
-    // the signals were meant for the job, not the shell
-    sigset_t block;
-    sigemptyset(&block);
-    sigaddset(&block, SIGINT);
-    sigaddset(&block, SIGQUIT);
-    sigset_t pending;
-    sigpending(&pending);
-    if (sigismember(&pending, SIGINT) || sigismember(&pending, SIGQUIT)) {
-        struct timespec timeout = {0, 0};
-        siginfo_t info;
-        while (sigtimedwait(&block, &info, &timeout) > 0) {
-        }
-    }
+    // the job has its own process group: a SIGINT that arrived here was for the shell, it's delivered now
     sigprocmask(SIG_SETMASK, &fg->old_mask, NULL);
 }
 
@@ -1074,6 +1080,11 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
         int s = WIFEXITED(raw[i]) ? WEXITSTATUS(raw[i]) : WIFSIGNALED(raw[i]) ? 128 + WTERMSIG(raw[i]) : EXIT_FAILURE;
         if (pids[i] <= 0) {
             s = EXIT_FAILURE;
+        }
+        // Ctrl-C: like bash, it ends the line. With a trap for INT it only ends loops.
+        if (fg->active && WIFSIGNALED(raw[i]) && WTERMSIG(raw[i]) == SIGINT &&
+            (!ex->sh->traps[SIGINT].value || ex->loop_depth)) {
+            shell_interrupted = 1;
         }
         if (i < max) {
             ex->sh->pipestatus[i] = s; // $PIPESTATUS
@@ -1384,6 +1395,9 @@ static int exec_wait_background(Processes* restrict pcs, Job* restrict job)
 {
     for (size_t i = 0; i < job->count; ++i) {
         while (!job->done[i]) {
+            if (shell_interrupted) { // Ctrl-C ends the wait, the job goes on
+                return EXIT_INTERRUPTED;
+            }
             int st;
             pid_t r = waitpid(job->pids[i], &st, 0);
             if (r == -1) {
@@ -1414,7 +1428,7 @@ static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
                 (void)exec_wait_background(pcs, &pcs->jobs[i]);
             }
         }
-        return EXIT_SUCCESS;
+        return shell_interrupted ? EXIT_INTERRUPTED : EXIT_SUCCESS;
     }
     int status = EXIT_SUCCESS;
     for (size_t i = 1; i < argc; ++i) {
@@ -2239,6 +2253,9 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
     ssize_t have = 0, at = 0;
     bool eof = false;
     while (!eof && (!max || stored < max)) {
+        if (shell_interrupted) {
+            return EXIT_INTERRUPTED;
+        }
         char c;
         if (max) {
             ssize_t r = read(fd, &c, 1);
@@ -2333,6 +2350,9 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     bool* escaped = arena_malloc(scratch, capacity, bool); // escaped characters aren't split on
     bool got_newline = false;
     while (true) {
+        if (shell_interrupted) {
+            return EXIT_INTERRUPTED;
+        }
         char c;
         ssize_t r = read(STDIN_FILENO, &c, 1);
         if (r < 0 && errno == EINTR) {
@@ -2697,7 +2717,16 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
         status = exec_call(ex, func, argv, argc, scratch);
     }
     else if (own) {
+        const char* name = argv[0].value;
+        bool blocks = !strcmp(name, "read") || !strcmp(name, "wait") || !strcmp(name, "mapfile") ||
+                      !strcmp(name, "readarray");
+        if (blocks) {
+            sigint_restart(false);
+        }
         (void)exec_own_builtin(ex, argv, argc, &scratch, &status);
+        if (blocks) {
+            sigint_restart(true);
+        }
     }
     else {
         (void)builtins_run(argv, argc, sh, &scratch, &status);
@@ -2848,6 +2877,9 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
             values[i] = *value;
         }
     }
+    if (shell_interrupted) { // Ctrl-C in a $( ) of this command: its arguments aren't complete
+        return EXIT_INTERRUPTED;
+    }
     if (sh->opt.xtrace) {
         xtrace(ex, NULL, names, values, assigns, f.strs, f.count, NULL, scratch);
     }
@@ -2990,6 +3022,9 @@ static int exec_subshell(Exec* restrict ex, Node* restrict n, Arena scratch)
 [[nodiscard]]
 static bool exec_loop_stop(Exec* restrict ex)
 {
+    if (shell_interrupted) {
+        return true;
+    }
     if (ex->breaks) {
         --ex->breaks;
         return true;
@@ -3418,6 +3453,9 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     if (!n) {
         return EXIT_SUCCESS;
     }
+    if (shell_interrupted) {
+        return EXIT_INTERRUPTED;
+    }
     // redirections on compound commands apply to everything inside them (a subshell applies its own)
     bool redirected = n->redirs && n->type != N_CMD && n->type != N_SUBSHELL && n->type != N_FUNC;
     Redir_Save save = {0};
@@ -3575,7 +3613,16 @@ int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch)
     }
 
     Exec ex = {.sh = shell};
+    shell_interrupted = 0;
     (void)exec_node(&ex, root, scratch);
+    if (shell_interrupted) {
+        shell_interrupted = 0;
+        shell->status = EXIT_INTERRUPTED;
+        if (shell->interactive) {
+            fputc('\n', stdout); // the next prompt goes on the line after ^C
+            fflush(stdout);
+        }
+    }
     if (shell->exit_requested) {
         return EXIT_SUCCESS_END;
     }

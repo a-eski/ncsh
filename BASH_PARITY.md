@@ -240,6 +240,8 @@ its old value in the shell arena.
 
 ## Known differences, not scheduled yet
 
+Bugs found by comparing with bash are in [development/KNOWN_ISSUES.md](development/KNOWN_ISSUES.md).
+
 * `$LINENO` in a command whose quoted word spans lines is the first line, bash uses the line where the word ends.
 * Multi-line commands are added to the history with their newlines.
 

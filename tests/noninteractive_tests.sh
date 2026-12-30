@@ -180,6 +180,12 @@ check "invalid option" "" 2 "$NCSH" -x
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
 
+# environment: any number of variables (the table was fixed at 128 and a full one hung the shell)
+many_vars=()
+for ((i = 0; i < 1000; i++)); do many_vars+=("MANY_$i=v$i"); done
+check "1000 environment variables" "v0 v999" 0 env "${many_vars[@]}" timeout 10 "$NCSH" -c 'echo $MANY_0 $MANY_999'
+check "unset of many names" "done" 0 timeout 10 "$NCSH" -c 'unset $(seq -f "NAME_%g" 300); echo done'
+
 # unicode escapes: UTF-8 whatever the locale, so not compared with bash
 check "\$'\\u' escape" "c3 a9" 0 "$NCSH" -c "printf %s \$'\\u00e9' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"
 check "\$'\\U' escape" "f0 9f 98 80" 0 "$NCSH" -c "printf %s \$'\\U0001F600' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"
