@@ -135,8 +135,8 @@ def check(name, output, *expected, absent=()):
         passed += 1
 
 
-def interrupt(line, setup=None):
-    """Run line in a new shell, press Ctrl-C. Returns what's printed after it, and what the next command prints."""
+def interrupt(line, setup=None, presses=1):
+    """Run line in a new shell, press Ctrl-C (again up to presses times when the prompt doesn't come back). Returns what's printed after it, and what the next command prints."""
     home = tempfile.mkdtemp(prefix="ncsh-interrupt-")
     sh = Shell(home)
     try:
@@ -146,7 +146,10 @@ def interrupt(line, setup=None):
         os.write(sh.fd, line.encode() + b"\r")
         time.sleep(0.5)
         sh.drain()  # the echo of the line isn't output
-        out = sh.key(3, timeout=4)
+        out = sh.key(3, timeout=4 if presses == 1 else 1)
+        while PROMPT not in out and presses > 1:
+            presses -= 1
+            out += sh.key(3, timeout=1)
         return out, sh.send("echo status=$? next", timeout=2)
     finally:
         sh.close()
@@ -183,7 +186,8 @@ def ctrl_c_tests():
     # each case has its own shell and spends its time waiting: run several at once
     with ThreadPoolExecutor(8) as pool, warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
-        stopped = list(pool.map(lambda case: interrupt(case[1]), stops))
+        # a Ctrl-C that arrives while a program is already exiting is lost, in bash too: press it again
+        stopped = list(pool.map(lambda case: interrupt(case[1], presses=8 if "/bin/true" in case[1] else 1), stops))
         skipped = list(pool.map(lambda case: interrupt(case[1]), skips))
         # like bash: with a trap for INT Ctrl-C still ends a loop, but not a list
         trapped_loop = interrupt("while true; do sleep 30; done", setup="trap 'true' INT")

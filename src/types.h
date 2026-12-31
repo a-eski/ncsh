@@ -157,6 +157,7 @@ typedef struct Shell {
     Str name;            // $0: the script, the name after ncsh -c CMD, or ncsh
     Str* params;         // $1, $2 ...: the arguments of the script, changed by set -- and shift
     size_t params_count; // $#
+    void* params_owned;  // the heap block params points into when set -- made them, NULL when they're from elsewhere
     __pid_t pid;         // $$: the shell's pid, also in command substitutions (they're forked copies)
     __pid_t last_bg_pid; // $!: the last background job, 0 when there hasn't been one
     struct {

@@ -1,6 +1,25 @@
 # Design: memory for shell variables
 
-Status: proposed, for review. Nothing here is implemented yet.
+Status: phases 1 to 4 are implemented. Phase 5 (functions, traps and aliases) isn't. "As built" lists where the code
+differs from this design.
+
+## As built
+
+- **Lists in `${a[@]...}`** aren't looked up element by element. A pattern, replacement or offset is expanded once, before the
+  first element is used, so looking up the whole list again after that is enough (`ref_list_load`).
+- **Single values** are copied before a pattern or offset is expanded, for every operator (`ref_get_copy`).
+- **Word splitting** needs no copy of `IFS`: it starts after all expansion is done. `read` does, `IFS` can be one of its
+  names.
+- **`unset 'a[i]'` and `test -v 'a[i]'`** also held an array while evaluating the subscript.
+- **`NAME=(...)`**: negative subscripts count from the new array, not the old one, like bash.
+- **A new local ignores the type of the outer variable**: `local m=(...)` is an indexed array even when `m` is
+  associative outside.
+- **Array elements** have no spare capacity, only strings do: `a[0]+=x` copies the element.
+- **The table is freed at exit in every build**, not only in debug builds.
+
+Time for 1,000,000 iterations of `((i++))`: 0.69 s, the same as before. Peak memory for 3,000,000: 2 MB.
+
+The rest of this document is the design as it was reviewed, in the present tense of that time.
 
 ## Problem
 
@@ -207,8 +226,8 @@ Phases 2 and 3 are separate so that a bug in the borrowing rules shows up in a s
   that means building the environment when a program starts, which fits the `exported` flag. Not part of this design.
 - **Forked children** copy the heap and never free it before they exit. That's fine, they're short.
 
-## Questions for review
+## Decided in the review
 
-1. Is 256 MB / 4 GB a good reservation? Tools that show virtual memory (`VIRT` in `top`) will show about 4 GB for ncsh.
-2. Should phase 1 be merged by itself first? I'd say yes: it's small and helps right away.
-3. `V_NUM` isn't created anywhere any more, only read. Remove it in phase 3?
+1. 256 MB / 4 GB is the reservation. Tools that show virtual memory (`VIRT` in `top`) show about 4 GB for ncsh.
+2. The phases are commits on one branch instead of a pull request each.
+3. `V_NUM` is removed, nothing created it any more.

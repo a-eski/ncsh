@@ -12,11 +12,16 @@ Fix these before using ncsh as a login shell.
 - [x] More than about 128 environment variables hang `ncsh` and `ncsh-bash` at startup, and `unset` of many names hangs a
   running shell. The table in `env.c` had 128 slots, and looking for a slot in a full table never ended.
 - [x] Ctrl-C doesn't stop loops, the rest of a `;`, `&&` or `||` list, `wait`, `read` or `mapfile`.
-- [ ] Long loops end with "ran out of memory" and kill the shell: `i=0; while ((i<3000000)); do ((i++)); done`. Each
-  assignment copies its value into the 16 MB shell arena (`vars_set_str`, `array_set`), old values are never freed.
-  `set --` in a loop does the same. Design: [VARIABLE_MEMORY_DESIGN.md](VARIABLE_MEMORY_DESIGN.md).
-- [ ] A single large value does the same: `x=$(head -c 20000000 /dev/zero | tr '\0' a)`.
-- [ ] More than 512 variables: the script stops with status 1 and no message (`vars_find`). Belongs to the same design.
+- [ ] Ctrl-C sometimes needs a second press in a loop of very short programs (`while true; do /bin/true; done`). It goes to
+  the program's process group, and is lost when that program is already exiting. Measured: 25% of the first presses, 18%
+  in bash, which has the same race.
+- [x] Long loops ended with "ran out of memory" and killed the shell: `i=0; while ((i<3000000)); do ((i++)); done`. Each
+  assignment copied its value into the 16 MB shell arena, old values were never freed. `set --` in a loop did the same.
+  See [VARIABLE_MEMORY_DESIGN.md](VARIABLE_MEMORY_DESIGN.md).
+- [x] A single large value did the same: `x=$(head -c 20000000 /dev/zero | tr '\0' a)`.
+- [x] More than 512 variables: the script stopped with status 1 and no message.
+- [ ] Defining a function, trap or alias again still leaves the old one in the shell arena (256 MB). Only a loop that
+  does nothing else would notice.
 - [ ] A builtin in ncshrc that can't write its output crashes ncsh before the first prompt: `help > /dev/full`. `rc_run`
   runs before `setjmp(env_jmp_buf)`. (from the code review, not rerun)
 - [ ] `-l`, `-i`, `-s`, `-lc`, `-ic`, `-ec` and `-x` are rejected as invalid options.
@@ -30,9 +35,13 @@ Fix these before using ncsh as a login shell.
 - [ ] `export X; X=1` doesn't export `X`. `export -n X` leaves it exported. `Var` needs an exported flag.
 - [ ] `declare` accepts `-i -l -u -n -f -F` and ignores them. `declare -F nope` succeeds, `local -n` doesn't write to its
   target.
-- [ ] `x="1 2"; a=($x [5]=foo)` loses `[5]=foo` (`exec_assign` stops when the arrays are full).
-- [ ] `local a+=(9)` in a function changes the caller's array, and `a=9 cmd` changes element 0 of `a` for good:
-  `var_save` shares the array (see the design). `local x+=b` appends to the caller's value, bash starts from nothing.
+- [x] `x="1 2"; a=($x [5]=foo)` lost `[5]=foo`.
+- [x] `local a+=(9)` in a function changed the caller's array, and `a=9 cmd` changed element 0 of `a` for good.
+  `local x+=b` appended to the caller's value, bash starts from nothing.
+- [x] `${x/a/$((x=1))}`, `${x:$((x=1))}` and the other operators used the value `x` got during the expansion.
+- [ ] `x+=2 cmd` runs `cmd` with `x=2`: the `+=` of a prefix assignment is ignored (`exec_simple`).
+- [ ] `export X=a; f() { local X; echo "$X"; }` prints `a`, bash nothing: an unset local falls back to the environment.
+- [ ] `set --` in a file sourced with arguments (`. file x`) doesn't change the caller's parameters, in bash it does.
 - [ ] `z DIR` doesn't update `$PWD` and `$OLDPWD`, so `rm "$PWD"/*.o` uses the old directory.
 - [ ] `echo -e`, `-E` and `-ne` print the option.
 - [ ] `${#x}` and `${x:1:1}` count bytes, not characters: `é` has length 2.

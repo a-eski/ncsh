@@ -17,7 +17,7 @@
 void vars_new(Shell* restrict shell);
 
 /* vars_free
- * Free every variable, when the shell exits.
+ * Free every variable and the positional parameters, when the shell exits.
  */
 void vars_free(Shell* restrict shell);
 

@@ -96,6 +96,8 @@ static void var_entry_free(Var_Entry* entry)
 void vars_free(Shell* restrict shell)
 {
     assert(shell);
+    free(shell->params_owned);
+    shell->params_owned = NULL;
     Vars* vars = shell->vars;
     if (!vars) {
         return;

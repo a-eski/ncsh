@@ -195,6 +195,33 @@ static int exec_status_normalize(int status)
     return status & 0xFF;
 }
 
+/* Params_Save
+ * The positional parameters while a function or a sourced file has its own.
+ */
+typedef struct {
+    Str* params;
+    size_t count;
+    void* owned;
+} Params_Save;
+
+[[nodiscard]]
+static Params_Save params_replace(Shell* restrict sh, Str* restrict params, size_t count)
+{
+    Params_Save save = {.params = sh->params, .count = sh->params_count, .owned = sh->params_owned};
+    sh->params = params;
+    sh->params_count = count;
+    sh->params_owned = NULL;
+    return save;
+}
+
+static void params_restore(Shell* restrict sh, Params_Save save)
+{
+    free(sh->params_owned); // from a set -- in the function
+    sh->params = save.params;
+    sh->params_count = save.count;
+    sh->params_owned = save.owned;
+}
+
 /* exec_expand_words
  * Brace expansion, then word expansion, of each word into out. Returns: false when expansion failed.
  */
@@ -1310,11 +1337,9 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
     buf[len] = 0;
 
     // arguments after the file are its positional parameters while it runs
-    Str* saved_params = ex->sh->params;
-    size_t saved_count = ex->sh->params_count;
+    Params_Save saved = {0};
     if (argc > 2) {
-        ex->sh->params = argv + 2;
-        ex->sh->params_count = argc - 2;
+        saved = params_replace(ex->sh, argv + 2, argc - 2);
     }
     ++ex->func_depth; // return works in a sourced file
     int status = exec_source_text(ex, (Str){.value = buf, .length = len + 1}, 1, *scratch);
@@ -1324,8 +1349,7 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
         status = ex->return_status;
     }
     if (argc > 2) {
-        ex->sh->params = saved_params;
-        ex->sh->params_count = saved_count;
+        params_restore(ex->sh, saved);
     }
     return status;
 }
@@ -2658,10 +2682,7 @@ static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv,
         return EXIT_FAILURE;
     }
     Shell* sh = ex->sh;
-    Str* saved_params = sh->params;
-    size_t saved_count = sh->params_count;
-    sh->params = argv + 1;
-    sh->params_count = argc - 1;
+    Params_Save saved = params_replace(sh, argv + 1, argc - 1);
 
     // a marker for this call's locals: local stops looking for an existing one at it
     Saved_Var* marker = arena_malloc(&scratch, 1, Saved_Var);
@@ -2684,8 +2705,7 @@ static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv,
 
     vars_restore_to(ex, &ex->locals, marker);
     ex->locals = outer;
-    sh->params = saved_params;
-    sh->params_count = saved_count;
+    params_restore(sh, saved);
     return status;
 }
 
@@ -3117,8 +3137,9 @@ static int exec_for(Exec* restrict ex, Node* restrict n, Arena scratch)
         }
     }
     else { // for NAME; do: the positional parameters
-        words.strs = sh->params;
-        words.count = sh->params_count;
+        for (size_t i = 0; i < sh->params_count; ++i) { // copied: set -- in the loop frees them
+            exec_fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
+        }
     }
 
     int status = EXIT_SUCCESS;

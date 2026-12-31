@@ -237,6 +237,27 @@ void var_take_put_test()
     VARS_TEST_TEARDOWN;
 }
 
+void vars_replaced_values_are_freed_test()
+{
+    VARS_TEST_SETUP;
+
+    constexpr size_t len = 1 << 20;
+    char* big = malloc(len);
+    memset(big, 'x', len - 1);
+    big[len - 1] = 0;
+    Str value = {.value = big, .length = len};
+    Array* arr = vars_array(&shell, Str_Lit("a"), true);
+    for (int i = 0; i < 100; ++i) { // 300 MB in total, the arena is 64 MB
+        eassert(vars_set_str(&shell, Str_Lit("s"), value));
+        array_set(arr, 0, value);
+        assoc_set(vars_assoc(&shell, Str_Lit("m"), true), Str_Lit("k"), value);
+    }
+    free(big);
+    eassert(vars_get(shell.vars, Str_Lit("s"))->val.s.length == len);
+
+    VARS_TEST_TEARDOWN;
+}
+
 void vars_append_str_test()
 {
     VARS_TEST_SETUP;
@@ -270,6 +291,7 @@ void vars_tests()
     etest_run(vars_unset_names_are_reused_test);
     etest_run(var_take_put_test);
     etest_run(vars_append_str_test);
+    etest_run(vars_replaced_values_are_freed_test);
     etest_run(vars_readonly_unset_fails_test);
     etest_run(array_sparse_sorted_test);
     etest_run(array_grows_test);

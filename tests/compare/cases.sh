@@ -487,6 +487,13 @@ same 'x=5; x=(1 $x); x=7; echo ${x[@]}; unset x; x=2; echo ${x[@]}; declare -A x
 same 'for i in {1..1500}; do eval "v$i=$i"; done; echo $v1 $v700 $v1500; for i in {1..1500}; do unset v$i; done; echo "[$v1$v700$v1500]"; v3=again; echo $v3'
 same 'for i in {1..700}; do export "e$i=$i"; done; env | grep -c "^e[0-9]"; f(){ for i in {1..600}; do local l$i=$i; done; echo $l600; }; l600=out; f; echo $l600'
 
+# positional parameters replaced while they're used
+same 'set -- a b c; for x; do set -- z$x; echo $x $# $1; done; set -- a b c; for x; do shift; echo $x $#; done'
+same 'f(){ set -- x y; shift; echo $1; set -- "$@" "$1$1"; echo $@; for p; do set --; echo $p; done; }; set -- q r; f 1; echo $@'
+same 'set -- a b; shift; set -- "$@" c; echo $@; set -- "$1" "$1$2"; echo $@; set --; echo $#; shift; echo $?'
+same 'echo "set -- in file; echo \$@" > s.sh; set -- a b; . ./s.sh x; . ./s.sh; echo $@; f(){ . ./s.sh; echo $@; }; f z; echo $@'
+same 'f(){ eval "set -- $1 e$1"; echo $@; (set -- sub; echo $@); echo $@; [ $1 -lt 5 ] && f $(($1 + 1)); echo $@; }; f 1; echo $#'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'

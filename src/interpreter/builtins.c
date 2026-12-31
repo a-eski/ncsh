@@ -1177,10 +1177,23 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
     }
 
     size_t count = argc > i ? argc - i : 0;
-    Str* new_params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
-    for (size_t k = 0; k < count; ++k) {
-        new_params[k] = *estrdup(&argv[i + k], &shell->arena);
+    // one block for the list and the text it points to. Freed by the next set --, or when the function it ran in returns
+    Str* new_params = NULL;
+    if (count) {
+        size_t text_len = 0;
+        for (size_t k = 0; k < count; ++k) {
+            text_len += argv[i + k].length;
+        }
+        new_params = heap_malloc__(1, count * sizeof(Str) + text_len);
+        char* text = (char*)(new_params + count);
+        for (size_t k = 0; k < count; ++k) {
+            memcpy(text, argv[i + k].value, argv[i + k].length - 1);
+            new_params[k] = (Str){.value = text, .length = argv[i + k].length};
+            text += argv[i + k].length;
+        }
     }
+    free(shell->params_owned);
+    shell->params_owned = new_params;
     shell->params = new_params;
     shell->params_count = count;
     return EXIT_SUCCESS;
