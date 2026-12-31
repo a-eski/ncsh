@@ -450,13 +450,25 @@ static void complete_line_add(bestlineCompletions* lc, const char* buf, size_t t
     else {
         n = complete_escape(line, sizeof(line), n, candidate->value);
     }
-    whole = whole && !candidate->is_dir;
-    char close[] = {whole ? quote : '\0', '\0'};
-    int written = snprintf(line + n, sizeof(line) - n, "%s%s%s", close, whole ? " " : "", buf + pos);
+    bool end = whole && !candidate->is_dir;
+    char close[] = {end ? quote : '\0', '\0'};
+    int written = snprintf(line + n, sizeof(line) - n, "%s%s%s", close, end ? " " : "", buf + pos);
     if (written < 0 || (size_t)written >= sizeof(line) - n) {
         return;
     }
-    bestlineAddCompletion(lc, line);
+    if (!whole) {
+        bestlineSetCompletionCommon(lc, line);
+        return;
+    }
+
+    // the list has the names without the directory they're all in
+    const char* label = candidate->value;
+    for (const char* s = label; !candidate->as_is && *s; ++s) {
+        if (*s == '/' && s[1]) {
+            label = s + 1;
+        }
+    }
+    bestlineAddCompletionLabel(lc, line, label);
 }
 
 /* whether the command only takes directories, like cd */
@@ -534,6 +546,14 @@ void complete_line(const char* buf, size_t pos, const Completion_Source* restric
         }
     }
 
+    // names with a newline: escaped, the shell would remove it
+    size_t usable = 0;
+    for (size_t i = 0; i < c->count; ++i) {
+        if (!strchr(c->items[i].value, '\n')) {
+            c->items[usable++] = c->items[i];
+        }
+    }
+    c->count = usable;
     if (!c->count) {
         return;
     }
@@ -552,7 +572,7 @@ void complete_line(const char* buf, size_t pos, const Completion_Source* restric
         return;
     }
 
-    // insert the longest common prefix first, if it adds anything
+    // what they all start with, if it adds anything
     size_t common = strlen(c->items[0].value);
     for (size_t i = 1; i < c->count; ++i) {
         size_t j = 0;
@@ -561,14 +581,15 @@ void complete_line(const char* buf, size_t pos, const Completion_Source* restric
         }
         common = j;
     }
+    while (common && ((unsigned char)c->items[0].value[common] & 0xC0) == 0x80) { // not a part of a character
+        --common;
+    }
     if (common > word_len) {
         Candidate prefix = c->items[0];
         prefix.value = complete_strndup(prefix.value, common, &scratch);
         complete_line_add(lc, buf, text_start, cursor, command.quote, &prefix, false);
-        return;
     }
 
-    // otherwise cycle through the candidates with tab
     for (size_t i = 0; i < c->count; ++i) {
         complete_line_add(lc, buf, text_start, cursor, command.quote, &c->items[i], true);
     }

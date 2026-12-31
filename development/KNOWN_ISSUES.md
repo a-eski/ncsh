@@ -92,7 +92,8 @@ Fix these before using ncsh as a login shell.
   answers the line editor (`__ncsh_bash_complete_server`), `nb_split_command` splits the line like bash does.
 - [x] Tab accepted ghost text first, so it hid completions. Right, End and Ctrl-Right accept it now, also in ncsh, where
   Tab completes commands, paths and variables (`src/io/complete.c`, shared with ncsh-bash).
-- [ ] Several completions are only shown one by one.
+- [x] Several completions were only shown one by one. They're in a list below the line now (`bestlineCompleteLine`).
+- [ ] The list has one column when one of the names is very long.
 - [ ] `$_` is the last argument of the loop's own commands. A job that ends before the next prompt has no `Done` line.
 
 ## 7. Missing for a login shell

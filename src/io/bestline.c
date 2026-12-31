@@ -191,6 +191,9 @@ Copyright 2010-2013 Pieter Noordhuis <pcnoordhuis@gmail.com>\"");
 #endif
 
 #define TAB_WIDTH 4 /* a tab in the line is shown as this many spaces */
+#define LIST_ROWS 8 /* rows of completions, more scroll */
+#define LIST_GAP 2 /* columns between completions */
+#define LIST_ESCAPE_MS 50 /* the rest of a key that starts with escape arrives sooner */
 
 #define BESTLINE_HISTORY_PREV +1
 #define BESTLINE_HISTORY_NEXT -1
@@ -226,6 +229,14 @@ struct bestlineRing {
 /* The bestlineState structure represents the state during line editing.
  * We pass this state to functions implementing specific editing
  * functionalities. */
+/* what tab can complete the line to, shown below it */
+struct bestlineList {
+    bestlineCompletions lc;
+    long chosen; /* -1 for none */
+    size_t top; /* the first row that's shown */
+    unsigned width; /* of the widest label */
+};
+
 struct bestlineState {
     int ifd; /* terminal stdin file descriptor */
     int ofd; /* terminal stdout file descriptor */
@@ -245,6 +256,7 @@ struct bestlineState {
     char final; /* set to true on last update */
     char dirty; /* if an update was squashed */
     char hinted; /* if a hint is shown after the line */
+    struct bestlineList *list; /* 0 when it isn't open */
     struct abuf full; /* used for multiline mode */
 };
 
@@ -253,6 +265,7 @@ static const char *const kUnsupported[] = {"dumb", "cons25", "emacs"};
 static int gotint;
 static int gotcont;
 static int gotwinch;
+static int escapewait; /* ms to wait for the rest of a key that starts with escape, 0 for as long as it takes */
 static signed char rawmode;
 static char maskmode;
 static char emacsmode;
@@ -277,6 +290,7 @@ static bestlineHistoryAddCallback *historyAddCallback;
 
 static void bestlineAtExit(void);
 static void bestlineRefreshLine(struct bestlineState *);
+static void bestlineRefreshLineForce(struct bestlineState *);
 
 static void bestlineOnInt(int sig) {
     gotint = sig;
@@ -1641,6 +1655,10 @@ long bestlineReadCharacter(int fd, char *p, unsigned long n) {
     if (n)
         p[0] = 0;
     do {
+        if (escapewait && i == 1 && t == kEsc && !_MyPoll(fd, POLLIN, escapewait)) {
+            errno = e;
+            return 1; /* only escape */
+        }
         for (;;) {
             if (gotint) {
                 errno = EINTR;
@@ -2270,66 +2288,206 @@ static char bestlineGrow(struct bestlineState *ls, size_t n) {
     return 1;
 }
 
-/* This is an helper function for bestlineEdit() and is called when the
- * user types the <tab> key in order to complete the string currently in the
- * input.
- *
- * The state of the editing is encapsulated into the pointed bestlineState
- * structure as described in the structure definition. */
-static ssize_t bestlineCompleteLine(struct bestlineState *ls, char *seq, int size) {
-    ssize_t nread;
-    size_t i, n, stop;
-    bestlineCompletions lc;
-    struct bestlineState original, saved;
-    nread = 0;
-    memset(&lc, 0, sizeof(lc));
-    completionCallback(ls->buf, ls->pos, &lc);
-    if (lc.len) {
-        i = 0;
-        stop = 0;
-        original = *ls;
-        while (!stop) {
-            /* Show completion or original buffer */
-            if (i < lc.len) {
-                saved = *ls;
-                ls->len = strlen(lc.cvec[i]);
-                ls->pos = original.pos + ls->len - original.len;
-                ls->buf = lc.cvec[i];
-                bestlineRefreshLine(ls);
-                ls->len = saved.len;
-                ls->pos = saved.pos;
-                ls->buf = saved.buf;
-                if (lc.len == 1) {
-                    nread = 0;
-                    goto FinishQuickly;
-                }
-            } else {
-                bestlineRefreshLine(ls);
-            }
-            if ((nread = bestlineRead(ls->ifd, seq, size, ls)) <= 0) {
-                bestlineFreeCompletions(&lc);
-                return -1;
-            }
-            switch (seq[0]) {
-            case '\t':
-                i = (i + 1) % (lc.len + 1);
-                break;
-            default:
-                if (i < lc.len) {
-                FinishQuickly:
-                    n = strlen(lc.cvec[i]);
-                    if (bestlineGrow(ls, n + 1)) {
-                        memcpy(ls->buf, lc.cvec[i], n + 1);
-                        ls->len = n;
-                        ls->pos = original.pos + n - original.len;
-                    }
-                }
-                stop = 1;
-                break;
-            }
+/* The list of completions below the line. */
+
+static unsigned LabelWidth(const char *s) {
+    int w;
+    size_t i, n;
+    unsigned width;
+    struct rune r;
+    for (width = i = 0, n = strlen(s); i < n; i += r.n) {
+        r = GetUtf8(s + i, n - i);
+        w = IsControl(r.c) ? 1 : bestlineCharacterWidth(r.c);
+        width += Max(0, w);
+    }
+    return width;
+}
+
+/* Appends the start of s that fits in max columns, returns how many it takes. */
+static unsigned abAppendLabel(struct abuf *a, const char *s, unsigned max) {
+    int w;
+    size_t i, n;
+    unsigned width;
+    struct rune r;
+    for (width = i = 0, n = strlen(s); i < n; i += r.n) {
+        r = GetUtf8(s + i, n - i);
+        if (IsControl(r.c))
+            r.c = '?'; /* like a newline in the name of a file */
+        w = bestlineCharacterWidth(r.c);
+        w = Max(0, w);
+        if (width + w > max)
+            break;
+        abAppendw(a, EncodeUtf8(r.c));
+        width += w;
+    }
+    return width;
+}
+
+static const char *ListLabel(const struct bestlineList *t, size_t i) {
+    return t->lc.labels[i] ? t->lc.labels[i] : t->lc.cvec[i];
+}
+
+/* How many completions are next to each other, for the current width of the terminal. */
+static size_t ListColumns(const struct bestlineState *l, const struct bestlineList *t) {
+    return Max(1, l->ws.ws_col / (t->width + LIST_GAP));
+}
+
+/* Draws the list below the last row of the line, returns how many rows it takes. used: rows of the line. */
+static unsigned abAppendList(struct abuf *a, struct bestlineState *l, unsigned used) {
+    size_t i, col, row, cols, rows, shown;
+    unsigned room, width, w;
+    struct bestlineList *t = l->list;
+    if (l->ws.ws_row <= used || l->ws.ws_col <= LIST_GAP)
+        return 0;
+    room = l->ws.ws_row - used;
+    cols = ListColumns(l, t);
+    rows = (t->lc.len + cols - 1) / cols;
+    shown = Min(rows, LIST_ROWS);
+    if (rows > Min(room, LIST_ROWS))
+        shown = Min(room - 1, LIST_ROWS); /* the last row tells where it is */
+    if (!shown)
+        return 0;
+    row = t->chosen < 0 ? 0 : t->chosen / cols;
+    if (row < t->top)
+        t->top = row;
+    if (row >= t->top + shown)
+        t->top = row - shown + 1;
+    if (t->top + shown > rows)
+        t->top = rows - shown;
+    width = Min(t->width, (unsigned)l->ws.ws_col - LIST_GAP);
+    for (row = t->top; row < t->top + shown; ++row) {
+        abAppends(a, "\r\n");
+        for (col = 0; col < cols && (i = row * cols + col) < t->lc.len; ++col) {
+            if (t->chosen >= 0 && i == (size_t)t->chosen)
+                abAppends(a, "\033[7m");
+            w = abAppendLabel(a, ListLabel(t, i), width);
+            if (t->chosen >= 0 && i == (size_t)t->chosen)
+                abAppends(a, "\033[27m");
+            if (col + 1 < cols && i + 1 < t->lc.len)
+                for (; w < width + LIST_GAP; ++w)
+                    abAppendw(a, ' ');
         }
     }
-    bestlineFreeCompletions(&lc);
+    if (shown < rows) {
+        char s[96];
+        snprintf(s, sizeof(s), "rows %zu-%zu of %zu", t->top + 1, t->top + shown, rows);
+        abAppends(a, "\r\n\033[90m");
+        abAppendLabel(a, s, l->ws.ws_col - 1);
+        abAppends(a, "\033[39m");
+        ++shown;
+    }
+    return shown;
+}
+
+/* The completion that key moves to from the chosen one, -1 when it's another key. */
+static long ListMove(struct bestlineState *l, const struct bestlineList *t, const char *key, ssize_t keylen) {
+    char c = 0;
+    long i = t->chosen, n = t->lc.len, cols = ListColumns(l, t);
+    if (keylen == 1)
+        c = key[0] == '\t' ? 'C' : key[0] == Ctrl('N') ? 'B' : key[0] == Ctrl('P') ? 'A' : 0;
+    else if (keylen == 3 && key[0] == 033 && (key[1] == '[' || key[1] == 'O'))
+        c = key[2];
+    switch (c) {
+    case 'C': /* tab, right */
+        return i + 1 < n ? i + 1 : 0;
+    case 'D': /* left */
+    case 'Z': /* shift-tab */
+        return i > 0 ? i - 1 : n - 1;
+    case 'B': /* down */
+        if (i < 0)
+            return 0;
+        if (i + cols < n)
+            return i + cols;
+        return i / cols < (n - 1) / cols ? n - 1 : i % cols;
+    case 'A': /* up */
+        if (i < 0)
+            return n - 1;
+        if (i >= cols)
+            return i - cols;
+        i += (n - 1) / cols * cols;
+        return i < n ? i : i - cols;
+    default:
+        return -1;
+    }
+}
+
+static void bestlineSetLine(struct bestlineState *l, const char *s, size_t pos) {
+    size_t n = strlen(s);
+    if (bestlineGrow(l, n + 1)) {
+        memcpy(l->buf, s, n + 1);
+        l->len = n;
+        l->pos = Min(pos, n);
+    }
+}
+
+/* This is an helper function for bestlineEdit() and is called when the
+ * user types the <tab> key in order to complete the string currently in the
+ * input. A single completion is inserted. Several are shown in a list below
+ * the line: tab and the arrows choose one, enter keeps it, escape goes back
+ * to what was typed. Any other key keeps the choice too.
+ *
+ * Returns the length of the key in seq that's still to be handled, 0 when
+ * there isn't one, or -1 on error. */
+static ssize_t bestlineCompleteLine(struct bestlineState *l, char *seq, int size) {
+    size_t i, len, after;
+    ssize_t nread;
+    long chosen;
+    char *typed;
+    struct bestlineList list;
+    memset(&list, 0, sizeof(list));
+    list.chosen = -1;
+    completionCallback(l->buf, l->pos, &list.lc);
+    if (!list.lc.len) {
+        bestlineFreeCompletions(&list.lc);
+        return 0;
+    }
+    after = l->len - l->pos; /* what's after the cursor stays there */
+    if (list.lc.len == 1) {
+        len = strlen(list.lc.cvec[0]);
+        bestlineSetLine(l, list.lc.cvec[0], len - Min(len, after));
+        bestlineFreeCompletions(&list.lc);
+        bestlineRefreshLine(l);
+        return 0;
+    }
+    if (list.lc.common) {
+        len = strlen(list.lc.common);
+        bestlineSetLine(l, list.lc.common, len - Min(len, after));
+    }
+    if (!(typed = strdup(l->buf))) {
+        bestlineFreeCompletions(&list.lc);
+        return 0;
+    }
+    for (i = 0; i < list.lc.len; ++i)
+        list.width = Max(list.width, LabelWidth(ListLabel(&list, i)));
+    l->list = &list;
+    escapewait = LIST_ESCAPE_MS;
+    for (;;) {
+        bestlineRefreshLine(l);
+        if ((nread = bestlineRead(l->ifd, seq, size, l)) <= 0) {
+            nread = -1;
+            break;
+        }
+        if ((chosen = ListMove(l, &list, seq, nread)) >= 0) {
+            list.chosen = chosen;
+            len = strlen(list.lc.cvec[chosen]);
+            bestlineSetLine(l, list.lc.cvec[chosen], len - Min(len, after));
+            continue;
+        }
+        if (nread == 1 && (seq[0] == 033 || seq[0] == Ctrl('G'))) {
+            len = strlen(typed);
+            bestlineSetLine(l, typed, len - Min(len, after));
+            nread = 0;
+        } else if (list.chosen >= 0 && (seq[0] == '\r' || seq[0] == '\n')) {
+            nread = 0;
+        }
+        break;
+    }
+    escapewait = 0;
+    l->list = 0;
+    free(typed);
+    bestlineFreeCompletions(&list.lc);
+    if (nread >= 0)
+        bestlineRefreshLineForce(l); /* without the list */
     return nread;
 }
 
@@ -2585,7 +2743,7 @@ static void bestlineRefreshLineImpl(struct bestlineState *l, int force) {
     struct winsize oldsize;
     int fd, plen, rows, len, pos;
     unsigned x, xn, yn, width, pwidth;
-    int i, t, cx, cy, tn, resized, flip[2];
+    int i, t, cx, cy, tn, resized, flip[2], listrows = 0;
 
     /*
      * synchonize the i/o state
@@ -2714,7 +2872,7 @@ StartOver:
         x += t;
     }
     l->hinted = 0;
-    if (!l->final && (hint = bestlineRefreshHints(l))) {
+    if (!l->final && !l->list && (hint = bestlineRefreshHints(l))) {
         if (GetMonospaceWidth(hint, strlen(hint), 0) < xn - x) {
             l->hinted = 1;
             if (cx < 0) {
@@ -2733,6 +2891,16 @@ StartOver:
     if (pos && pos == len && x >= xn) {
         abAppendw(&ab, Read32le("\n\r\0"));
         ++rows;
+        x = 0;
+    }
+
+    /*
+     * the list is below the line, it doesn't count as rows of it
+     */
+    if (l->list && (listrows = abAppendList(&ab, l, rows))) {
+        cy = Max(0, cy) + listrows;
+        if (cx < 0)
+            cx = x;
     }
 
     /*
@@ -2762,7 +2930,7 @@ StartOver:
         goto StartOver;
     }
     l->dirty = 0;
-    l->oldpos = Max(0, cy);
+    l->oldpos = Max(0, cy - listrows);
 
     /*
      * send codes to terminal
@@ -4177,17 +4345,35 @@ void bestlineSetOnHistoryAddCallback(bestlineHistoryAddCallback *fn) {
  * understand example.
  */
 void bestlineAddCompletion(bestlineCompletions *lc, const char *str) {
-    size_t len;
-    char *copy, **cvec;
-    if ((copy = (char *)malloc((len = strlen(str)) + 1))) {
-        memcpy(copy, str, len + 1);
-        if ((cvec = (char **)realloc(lc->cvec, (lc->len + 1) * sizeof(*lc->cvec)))) {
-            lc->cvec = cvec;
-            lc->cvec[lc->len++] = copy;
-        } else {
-            free(copy);
-        }
-    }
+    bestlineAddCompletionLabel(lc, str, 0);
+}
+
+/**
+ * Adds a completion that the list shows as label. str is the whole line.
+ */
+void bestlineAddCompletionLabel(bestlineCompletions *lc, const char *str, const char *label) {
+    char *copy, *labelcopy, **grown;
+    if ((grown = (char **)realloc(lc->cvec, (lc->len + 1) * sizeof(*grown))))
+        lc->cvec = grown;
+    else
+        return;
+    if ((grown = (char **)realloc(lc->labels, (lc->len + 1) * sizeof(*grown))))
+        lc->labels = grown;
+    else
+        return;
+    if (!(copy = strdup(str)))
+        return;
+    labelcopy = label ? strdup(label) : 0; /* the line is shown without it */
+    lc->cvec[lc->len] = copy;
+    lc->labels[lc->len++] = labelcopy;
+}
+
+/**
+ * Sets the line to start from when there are several completions.
+ */
+void bestlineSetCompletionCommon(bestlineCompletions *lc, const char *str) {
+    free(lc->common);
+    lc->common = strdup(str);
 }
 
 /**
@@ -4195,10 +4381,13 @@ void bestlineAddCompletion(bestlineCompletions *lc, const char *str) {
  */
 void bestlineFreeCompletions(bestlineCompletions *lc) {
     size_t i;
-    for (i = 0; i < lc->len; i++)
+    for (i = 0; i < lc->len; i++) {
         free(lc->cvec[i]);
-    if (lc->cvec)
-        free(lc->cvec);
+        free(lc->labels[i]);
+    }
+    free(lc->cvec);
+    free(lc->labels);
+    free(lc->common);
 }
 
 /**

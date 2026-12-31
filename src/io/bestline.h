@@ -5,7 +5,9 @@ extern "C" {
 
 typedef struct bestlineCompletions {
     unsigned long len;
-    char **cvec;
+    char **cvec;   /* the whole line with each completion */
+    char **labels; /* what the list shows for each, 0 for the line */
+    char *common;  /* the line with what several completions start with, 0 when that's no more than what was typed */
 } bestlineCompletions;
 
 typedef void(bestlineCompletionCallback)(const char *, int,
@@ -22,6 +24,8 @@ void bestlineSetCompletionCallback(bestlineCompletionCallback *);
 void bestlineSetHintsCallback(bestlineHintsCallback *);
 void bestlineSetFreeHintsCallback(bestlineFreeHintsCallback *);
 void bestlineAddCompletion(bestlineCompletions *, const char *);
+void bestlineAddCompletionLabel(bestlineCompletions *, const char *, const char *);
+void bestlineSetCompletionCommon(bestlineCompletions *, const char *);
 void bestlineSetXlatCallback(bestlineXlatCallback *);
 void bestlineSetOnHistoryLoadedCallback(bestlineOnHistoryLoadedCallback *);
 void bestlineSetOnHistoryCleanCallback(bestlineHistoryCleanCallback *);

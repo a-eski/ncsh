@@ -334,6 +334,16 @@ static int nb_tty_read(int fd, void* buf, int n)
     return (int)read(fd, buf, (size_t)n);
 }
 
+/* those keys are pending input too */
+static int nb_tty_poll(int fd, int events, int timeout)
+{
+    if ((events & POLLIN) && typed.start < typed.end) {
+        return 1;
+    }
+    struct pollfd p = {.fd = fd, .events = (short)events};
+    return poll(&p, 1, timeout);
+}
+
 static void nb_server_stop(void)
 {
     if (server.pid <= 0) {
@@ -802,7 +812,7 @@ static int nb_readline(int argc, char** argv, char** envp)
     }
 
     nb_server_init(server_pid, 3, 4, in_fd);
-    bestlineUserIO(nb_tty_read, NULL, NULL);
+    bestlineUserIO(nb_tty_read, NULL, nb_tty_poll);
     const char* typed_before = getenv("NCSH_BASH_TYPED");
     if (typed_before) {
         typed.end = strlen(typed_before) < sizeof(typed.keys) ? strlen(typed_before) : sizeof(typed.keys);

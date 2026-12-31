@@ -7,7 +7,7 @@ The goal is to build a shell with modern features and experience and as close to
 ## Features
 
 * Autocompletions as you type: autocompletions based on history and weight.
-* Tab completes commands, paths and variables.
+* Tab completes commands, paths and variables, with a list to choose from.
 * History: command history tracked and can be cycled through using up/down keys.
 * Manipulate input: home, end, CTRL+W to delete word, CTRL+U to delete line, etc.
 * z: a native autojump/z-oxide/z command builtin.
@@ -23,7 +23,7 @@ A lot of controls will feel familar to GNU readline applications like Bash.
 * Ctrl+W deletes a word, Ctrl+U deletes the entire line
 * If an autocompletion is visible and you are at the end of the line, right arrow or end (Ctrl+F, Ctrl+E) accepts it, and Ctrl+right (Alt+F) accepts its next word.
 * Backspace and delete work as expected.
-* Tab completes the command, path or variable at the cursor, press it again for the next one.
+* Tab completes the command, path or variable at the cursor. When there are several, a list opens below the line: tab, shift+tab and the arrow keys choose, enter keeps the choice (press it again to run the line), escape closes the list. Typing goes on from the choice.
 
 ### History
 
@@ -238,7 +238,7 @@ eval "$(ncsh-bash init bash)"
 
 What you get:
 * Ghost text autocompletions while typing, from ncsh history. Right arrow or end accepts the suggestion, Ctrl+right only its next word.
-* Tab completion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long.
+* Tab completion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long. Several are shown in a list below the line, like in ncsh.
 * Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
 * z, using the same z database as ncsh.
 * Pasted text is inserted as it is, and runs when you press Enter.
@@ -274,7 +274,6 @@ Please see COMPILE.md.
 
 ### Long-term
 
-* Adjust current implementation of tab 'show all' autocompletions
 * More rc file configurations
 * More compile-time configurations
 * Frecency-based autocomplete

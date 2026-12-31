@@ -217,19 +217,38 @@ void completion_in_subdirectory_test(void)
 
 void completion_common_prefix_test(void)
 {
-    // prefix_alpha and prefix_beta: insert the common part first
+    // prefix_alpha and prefix_beta: the common part is completed
     bestlineCompletions lc = complete("cat pre");
-    eassert(lc.len == 1);
-    eassert(!strcmp(lc.cvec[0], "cat prefix_"));
+    eassert(lc.len == 2);
+    eassert(!strcmp(lc.common, "cat prefix_"));
     bestlineFreeCompletions(&lc);
 }
 
-void completion_cycles_candidates_test(void)
+void completion_several_candidates_test(void)
 {
     bestlineCompletions lc = complete("cat prefix_");
     eassert(lc.len == 2);
     eassert(!strcmp(lc.cvec[0], "cat prefix_alpha "));
     eassert(!strcmp(lc.cvec[1], "cat prefix_beta "));
+    eassert(!strcmp(lc.labels[0], "prefix_alpha"));
+    eassert(!lc.common);
+    bestlineFreeCompletions(&lc);
+
+    lc = complete("cat ./prefix_"); // the list only has the names
+    eassert(lc.len == 2);
+    eassert(!strcmp(lc.cvec[1], "cat ./prefix_beta "));
+    eassert(!strcmp(lc.labels[1], "prefix_beta"));
+    bestlineFreeCompletions(&lc);
+}
+
+void completion_skips_names_with_newlines_test(void)
+{
+    // the shell removes a backslash and newline: it would be another name
+    touch("newline_a\nb");
+    touch("newline_ab");
+    bestlineCompletions lc = complete("cat newl");
+    eassert(lc.len == 1);
+    eassert(!strcmp(lc.cvec[0], "cat newline_ab "));
     bestlineFreeCompletions(&lc);
 }
 
@@ -732,7 +751,8 @@ int main(void)
     etest_run(completion_directory_gets_slash_test);
     etest_run(completion_in_subdirectory_test);
     etest_run(completion_common_prefix_test);
-    etest_run(completion_cycles_candidates_test);
+    etest_run(completion_several_candidates_test);
+    etest_run(completion_skips_names_with_newlines_test);
     etest_run(completion_escapes_special_characters_test);
     etest_run(completion_escaped_word_test);
     etest_run(completion_hidden_files_test);

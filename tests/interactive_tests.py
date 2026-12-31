@@ -358,6 +358,78 @@ def editor_checks(name, sh, prompt):
 
 
 
+TAB, SHIFT_TAB, UP, DOWN, ESC, ENTER = b"\t", b"\x1b[Z", b"\x1b[A", b"\x1b[B", b"\x1b", b"\r"
+
+
+def list_files(home):
+    for name in ["p_alpha", "p_beta", "p_gamma", "lo_ng_one", "lo_ng_two", "é_à1", "é_á2"] + [f"m_{i:02}" for i in range(40)]:
+        open(os.path.join(home, name), "w").close()
+
+
+def list_checks(name, sh, prompt):
+    """The list of completions, in ncsh and in ncsh-bash. The directory has the files of list_files."""
+    def typed(*keys):  # each at once: like typing fast
+        sh.drain()
+        for k in keys:
+            os.write(sh.fd, k)
+            time.sleep(0.15)
+        return sh.send("", wait_for=prompt, timeout=2)
+
+    def output(*keys):
+        out = typed(*keys)
+        return out[out.find("\n"):]
+
+    line = b"echo p_" + TAB
+    check(f"{name}: list, nothing is chosen", output(line), "\np_\n")
+    sh.drain()
+    os.write(sh.fd, line)
+    check(f"{name}: list is shown", sh.read_until(lambda t: "gamma" in t, 2), "\np_alpha  p_beta   p_gamma")
+    sh.send("", wait_for=prompt)
+    check(f"{name}: list, tab chooses", output(line + TAB + ENTER), "\np_alpha\n")
+    check(f"{name}: list, enter keeps the choice only", output(line + TAB + ENTER, b"x"), "\np_alpha x\n")
+    check(f"{name}: list, tab again", output(line + TAB * 2 + ENTER), "\np_beta\n")
+    check(f"{name}: list, tab slowly", output(line, TAB, TAB, ENTER), "\np_beta\n")
+    check(f"{name}: list, tab after the last", output(line + TAB * 4 + ENTER), "\np_alpha\n")
+    check(f"{name}: list, shift-tab", output(line + TAB * 2 + SHIFT_TAB + ENTER), "\np_alpha\n")
+    check(f"{name}: list, shift-tab first", output(line + SHIFT_TAB + ENTER), "\np_gamma\n")
+    check(f"{name}: list, right and left", output(line + RIGHT * 3 + LEFT + ENTER), "\np_beta\n")
+    check(f"{name}: list, down", output(b"echo m_" + TAB + DOWN * 2 + ENTER), "\nm_33\n")
+    check(f"{name}: list, down in a short row", output(b"echo m_" + TAB + SHIFT_TAB + UP + RIGHT * 5 + DOWN + ENTER),
+          "\nm_39\n")
+    check(f"{name}: list, down after the last row", output(b"echo m_" + TAB + DOWN * 3 + ENTER), "\nm_00\n")
+    check(f"{name}: list, up", output(b"echo m_" + TAB + DOWN * 2 + UP + ENTER), "\nm_00\n")
+    check(f"{name}: list, up from the first row", output(b"echo m_" + TAB + DOWN + UP + ENTER), "\nm_33\n")
+    check(f"{name}: list, up from the first row, short last row",
+          output(b"echo m_" + TAB + DOWN + RIGHT * 9 + UP + ENTER), "\nm_09\n")
+    check(f"{name}: list, escape", output(line + TAB, ESC, b"x"), "\np_x\n")
+    check(f"{name}: list, Ctrl-G", output(line + TAB + b"\x07x"), "\np_x\n")
+    check(f"{name}: list, another key keeps the choice", output(line + TAB + b"x"), "\np_alpha x\n")
+    check(f"{name}: list, typing closes it", output(line + b"al" + TAB), "\np_alpha\n")
+    check(f"{name}: list, the common start is completed", output(b"echo lo" + TAB), "\nlo_ng_\n")
+    check(f"{name}: list, escape keeps the common start", output(b"echo lo" + TAB * 2, ESC), "\nlo_ng_\n")
+    check(f"{name}: list, the common start has whole characters", output("echo é".encode() + TAB), "\né_\n")
+    check(f"{name}: list, in the middle of a line", output(b"echo p_ end" + LEFT * 4 + TAB * 3 + ENTER, b"X"),
+          "\np_beta X end\n")
+    sh.send("echo p_ghost and more", wait_for=prompt)
+    check(f"{name}: list hides ghost text", output(line + RIGHT + ENTER), "\np_alpha\n")
+    sh.drain()
+    os.write(sh.fd, line + TAB)
+    time.sleep(0.15)
+    sh.key(3, wait_for=prompt)
+    check(f"{name}: Ctrl-C in the list", output(b"echo after"), "\nafter\n")
+
+
+def list_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-list-")
+    list_files(home)
+    sh = Shell(home)
+    try:
+        list_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def editor_tests():
     home = tempfile.mkdtemp(prefix="ncsh-editor-")
     os.mkdir(os.path.join(home, "a_directory"))  # what a tab would complete
@@ -525,8 +597,8 @@ def main():
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
-    with ThreadPoolExecutor(3) as pool:  # they spend their time waiting
-        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests)]:
+    with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests)]:
             result.result()
     ctrl_c_tests()
 
