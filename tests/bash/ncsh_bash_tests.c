@@ -160,6 +160,12 @@ void needs_more_input_syntax_error_is_not_incomplete_test(void)
     eassert(!nb_needs_more_input("fi"));
     eassert(!nb_needs_more_input("done"));
     eassert(!nb_needs_more_input("echo )"));
+    // bash prints the line with the error in it: what it says doesn't matter
+    eassert(!nb_needs_more_input("echo ) here-document"));
+    eassert(!nb_needs_more_input("echo ) unexpected end of file"));
+    eassert(!nb_needs_more_input("echo ) line 1: unexpected EOF"));
+    // more input can't fix it
+    eassert(!nb_needs_more_input("cat <<EOF )"));
 }
 
 void needs_more_input_extglob_test(void)

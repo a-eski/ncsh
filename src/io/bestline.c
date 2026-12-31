@@ -64,11 +64,14 @@
 │   CTRL-P         PREVIOUS HISTORY                                            │
 │   CTRL-R         SEARCH HISTORY                                              │
 │   CTRL-G         CANCEL SEARCH                                               │
-│   CTRL-J         INSERT NEWLINE                                              │
+│   CTRL-J         ENTER                                                       │
 │   ALT-<          BEGINNING OF HISTORY                                        │
 │   ALT->          END OF HISTORY                                              │
 │   ALT-F          FORWARD WORD                                                │
 │   ALT-B          BACKWARD WORD                                               │
+│   CTRL-RIGHT     FORWARD WORD                                                │
+│   CTRL-LEFT      BACKWARD WORD                                               │
+│   ALT-.          INSERT LAST ARGUMENT OF PREVIOUS COMMAND, AGAIN FOR OLDER   │
 │   CTRL-ALT-F     FORWARD EXPR                                                │
 │   CTRL-ALT-B     BACKWARD EXPR                                               │
 │   ALT-RIGHT      FORWARD EXPR                                                │
@@ -82,6 +85,7 @@
 │   CTRL-W         KILL WORD BACKWARDS                                         │
 │   CTRL-ALT-H     KILL WORD BACKWARDS                                         │
 │   ALT-D          KILL WORD FORWARDS                                          │
+│   CTRL-DELETE    KILL WORD FORWARDS                                          │
 │   ALT-Y          ROTATE KILL RING AND YANK AGAIN                             │
 │   ALT-\          SQUEEZE ADJACENT WHITESPACE                                 │
 │   CTRL-T         TRANSPOSE                                                   │
@@ -186,6 +190,8 @@ Copyright 2010-2013 Pieter Noordhuis <pcnoordhuis@gmail.com>\"");
 #define BESTLINE_MAX_HISTORY 1024
 #endif
 
+#define TAB_WIDTH 4 /* a tab in the line is shown as this many spaces */
+
 #define BESTLINE_HISTORY_PREV +1
 #define BESTLINE_HISTORY_NEXT -1
 
@@ -234,6 +240,7 @@ struct bestlineState {
     unsigned len; /* current edited line length */
     unsigned mark; /* saved cursor position */
     unsigned yi, yj; /* boundaries of last yank */
+    unsigned ai, aj, ah; /* boundaries of last alt-. and its history index */
     char seq[2][16]; /* keystroke history for yanking code */
     char final; /* set to true on last update */
     char dirty; /* if an update was squashed */
@@ -2002,7 +2009,7 @@ static size_t GetMonospaceWidth(const char *p, size_t n, char *out_haswides) {
                 if (c == 033) {
                     t = kEsc;
                 } else {
-                    ++w;
+                    w += c == '\t' ? TAB_WIDTH : 1;
                 }
             } else if (c >= 0300) {
                 t = kUtf8;
@@ -2674,7 +2681,7 @@ StartOver:
     x = pwidth;
     for (i = 0; i < len; i += rune.n) {
         rune = GetUtf8(buf + i, len - i);
-        if (x && x + rune.n > xn) {
+        if (x && x + (rune.c == '\t' ? TAB_WIDTH : rune.n) > xn) {
             if (cy >= 0)
                 ++cy;
             if (x < xn) {
@@ -2691,6 +2698,8 @@ StartOver:
         }
         if (maskmode) {
             abAppendw(&ab, '*');
+        } else if (rune.c == '\t') {
+            abAppendw(&ab, Read32le("    ")); /* the cursor would be off after a real one */
         } else {
             flipit = hasflip && (i == flip[0] || i == flip[1]);
             if (flipit)
@@ -2699,7 +2708,7 @@ StartOver:
             if (flipit)
                 abAppends(&ab, "\033[22m");
         }
-        t = bestlineCharacterWidth(rune.c);
+        t = rune.c == '\t' ? TAB_WIDTH : bestlineCharacterWidth(rune.c);
         t = Max(0, t);
         x += t;
     }
@@ -3055,6 +3064,56 @@ static void bestlineEditRotate(struct bestlineState *l) {
     }
 }
 
+/* the last word of a command, with its quotes. returns its length, 0 if there's none */
+static size_t bestlineLastArg(const char *s, const char **arg) {
+    char quote = 0;
+    char inword = 0;
+    size_t n = 0;
+    *arg = s;
+    for (; *s; ++s) {
+        if (!quote && (*s == ' ' || *s == '\t' || *s == '\n')) {
+            inword = 0;
+            continue;
+        }
+        if (!inword) {
+            inword = 1;
+            *arg = s;
+        }
+        if (*s == '\\' && quote != '\'' && s[1]) {
+            ++s;
+        } else if (quote) {
+            if (*s == quote)
+                quote = 0;
+        } else if (*s == '\'' || *s == '"') {
+            quote = *s;
+        }
+        n = s + 1 - *arg;
+    }
+    return n;
+}
+
+/* insert the last argument of the previous command. pressed again, replace it with the one of the command before */
+static void bestlineEditLastArg(struct bestlineState *l) {
+    size_t n;
+    unsigned h;
+    const char *arg;
+    if (!(l->seq[1][0] == 033 && (l->seq[1][1] == '.' || l->seq[1][1] == '_'))) {
+        l->ai = l->aj = l->pos;
+        l->ah = 0; /* the line being edited */
+    }
+    for (h = l->ah + 1; h < historylen; ++h) {
+        if (!(n = bestlineLastArg(bl_history[historylen - 1 - h], &arg)) || memchr(arg, '\n', n))
+            continue;
+        memmove(l->buf + l->ai, l->buf + l->aj, l->len - l->aj + 1);
+        l->len -= l->aj - l->ai;
+        l->pos = l->ai;
+        bestlineEditInsert(l, arg, n);
+        l->aj = l->pos;
+        l->ah = h;
+        break;
+    }
+}
+
 static void bestlineEditTranspose(struct bestlineState *l) {
     char *q, *p;
     size_t a, b, c;
@@ -3354,6 +3413,22 @@ static void bestlineEditRaise(struct bestlineState *l) {
     (void)l;
 }
 
+/* go on with the text on a new line */
+static void bestlineEditNewline(struct bestlineState *l) {
+    l->final = 1;
+    bestlineEditEnd(l);
+    bestlineRefreshLineForce(l);
+    l->final = 0;
+    abAppend(&l->full, l->buf, l->len);
+    l->prompt = "... ";
+    abAppends(&l->full, "\n");
+    l->len = 0;
+    l->pos = 0;
+    l->buf[0] = 0;
+    bestlineWriteChars(l->ofd, "\r\n");
+    bestlineRefreshLineForce(l);
+}
+
 static char IsBalanced(struct abuf *buf) {
     unsigned i, d;
     for (d = i = 0; i < buf->len; ++i) {
@@ -3407,6 +3482,18 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
         if (l.dirty)
             bestlineRefreshLineForce(&l);
         rc = bestlineRead(l.ifd, seq, sizeof(seq), &l);
+        if (rc > 0 && pastemode && seq[0] != Ctrl('C')) {
+            /* pasted text is only text: a tab doesn't complete, a newline doesn't run it, other keys do nothing */
+            if (rc == 6 && !memcmp(seq, "\033[201~", 6)) {
+                pastemode = 0;
+            } else if (seq[0] == '\r' || seq[0] == '\n') {
+                if (!(seq[0] == '\n' && l.seq[1][0] == '\r'))
+                    bestlineEditNewline(&l);
+            } else if (seq[0] == '\t' || !IsControl(seq[0])) {
+                bestlineEditInsert(&l, seq, rc);
+            }
+            continue;
+        }
         if (rc > 0) {
             if (seq[0] == Ctrl('R')) {
                 rc = bestlineSearch(&l, seq, sizeof(seq));
@@ -3487,20 +3574,7 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                 return -1;
             }
             break;
-        case '\n': {
-            l.final = 1;
-            bestlineEditEnd(&l);
-            bestlineRefreshLineForce(&l);
-            l.final = 0;
-            abAppend(&l.full, l.buf, l.len);
-            l.prompt = "... ";
-            abAppends(&l.full, "\n");
-            l.len = 0;
-            l.pos = 0;
-            bestlineWriteChars(stdout_fd, "\r\n");
-            bestlineRefreshLineForce(&l);
-            break;
-        }
+        case '\n': /* enter typed before raw mode was on: the terminal made it a newline */
         case '\r': {
             char is_finished = 1;
             char needs_strip = 0;
@@ -3513,8 +3587,6 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
             bestlineRefreshLineForce(&l);
             l.final = 0;
             abAppend(&l.full, l.buf, l.len);
-            if (pastemode)
-                is_finished = 0;
             if (balancemode)
                 if (!IsBalanced(&l.full))
                     is_finished = 0;
@@ -3553,6 +3625,8 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                 Case('S', bestlineEditSlurp(&l));
                 Case('R', bestlineEditRaise(&l));
                 Case('y', bestlineEditRotate(&l));
+                Case('.', bestlineEditLastArg(&l));
+                Case('_', bestlineEditLastArg(&l));
                 Case('\\', bestlineEditSqueeze(&l));
                 Case('b', bestlineEditLeftWord(&l));
                 Case('f', bestlineEditRightWord(&l));
@@ -3570,9 +3644,21 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                     pastemode = 1;
                     break;
                 }
-                if (nread == 6 && !memcmp(seq, "\033[201~", 6)) {
-                    pastemode = 0;
+                if (nread == 6 && !memcmp(seq, "\033[3;5~", 6)) { /* ctrl-delete */
+                    bestlineEditDeleteWord(&l);
                     break;
+                }
+                if (nread == 6 && !memcmp(seq, "\033[1;", 4)) { /* arrows, home and end with shift, alt, ctrl */
+                    if (seq[4] >= '3' && seq[5] == 'C') {
+                        bestlineEditRightWord(&l);
+                        break;
+                    }
+                    if (seq[4] >= '3' && seq[5] == 'D') {
+                        bestlineEditLeftWord(&l);
+                        break;
+                    }
+                    seq[2] = seq[5]; /* like without them */
+                    nread = 3;
                 }
                 if (nread < 3)
                     break;

@@ -43,15 +43,55 @@ __ncsh_bash_enter() {
         [[ -n ${pc//[[:space:];]/} ]] && __ncsh_bash_other_pc+=$pc$'\n'
     done
 
-    # Ctrl-C while a command runs: make sure bash keeps running the loop instead of aborting PROMPT_COMMAND
-    __ncsh_bash_saved_int=$(trap -p INT)
-    trap ':' INT
+    # Ctrl-C while a command runs: make sure bash keeps running the loop instead of aborting PROMPT_COMMAND.
+    # a trap of yours does that too
+    [[ -n $(trap -p INT) ]] || trap "$__ncsh_bash_int_trap" INT
 }
 
-
+__ncsh_bash_int_trap=': ncsh-bash'
 
 __ncsh_bash_leave() {
-    eval "${__ncsh_bash_saved_int:-trap - INT}"
+    [[ $(trap -p INT) == "trap -- '$__ncsh_bash_int_trap' SIGINT" ]] && trap - INT
+}
+
+# bash prints the number and process id of a background job, like [1] 1234, only when its own prompt read the command.
+# $1: status of the last command
+__ncsh_bash_bg=${!-}
+__ncsh_bash_known_jobs=' '
+__ncsh_bash_new_jobs() {
+    # 148: a job was stopped with Ctrl-Z, it isn't new when bg starts it
+    [[ ${!-} == "$__ncsh_bash_bg" && ${1-} != 148 ]] && return
+    local list
+    list=$(builtin jobs -l)
+    list=$(__ncsh_bash_list_jobs "$list" "${!-}") # its own process: BASH_REMATCH stays yours
+    __ncsh_bash_known_jobs=${list%%$'\n'*}
+    [[ ${!-} != "$__ncsh_bash_bg" && $list == *$'\n'* ]] && printf '%s\n' "${list#*$'\n'}" >&2
+    __ncsh_bash_bg=${!-}
+}
+
+# prints the process ids of all jobs on the first line, then a line for each new one.
+# $1: output of jobs -l, a job is "[1]+ 1234 Running   COMMAND" and "     1235   | COMMAND" for the rest of a pipeline
+# (with its own state after the process id when that's another one)
+__ncsh_bash_list_jobs() {
+    local line pids=' ' new= i
+    local -a numbers=() last=() states=()
+    while IFS= read -r line; do
+        if [[ $line =~ ^\[([0-9]+)\][-+\ ]\ *([0-9]+)\ ([A-Za-z]+) ]]; then
+            numbers+=("${BASH_REMATCH[1]}")
+            last+=("${BASH_REMATCH[2]}")
+            states+=("${BASH_REMATCH[3]}")
+        elif [[ ${#last[@]} -gt 0 && $line =~ ^\ +([0-9]+)\ +([A-Za-z]*).*\| ]]; then
+            last[${#last[@]}-1]=${BASH_REMATCH[1]}
+            [[ -n ${BASH_REMATCH[2]} ]] && states[${#states[@]}-1]=${BASH_REMATCH[2]}
+        fi
+    done <<<"$1"
+    for i in "${!last[@]}"; do
+        pids+="${last[i]} "
+        if [[ $__ncsh_bash_known_jobs != *" ${last[i]} "* && ( ${states[i]} == Running || ${last[i]} == "$2" ) ]]; then
+            new+=$'\n'"[${numbers[i]}] ${last[i]}"
+        fi
+    done
+    printf '%s%s' "$pids" "$new"
 }
 
 # read a command into __ncsh_bash_line. returns 1 to stop the loop.
@@ -61,6 +101,8 @@ __ncsh_bash_read() {
         __ncsh_bash_stop=1
         return 1
     fi
+
+    __ncsh_bash_new_jobs "$__ncsh_bash_status"
 
     # bash only reports job status changes at its own prompt, which doesn't run while the loop does.
     # foreground jobs are marked as reported after each command, so this shows background and stopped jobs.
@@ -72,11 +114,13 @@ __ncsh_bash_read() {
     fi
 
     local rc
+    __ncsh_bash_ret "$__ncsh_bash_status" # $? in the prompt
+    __ncsh_bash_ps1=${PS1@P}
     __ncsh_bash_line=$(
         NCSH_BASH_CMDS=$(compgen -A function -A alias -A builtin -A keyword) \
         NCSH_BASH_PATH=$BASH \
         NCSH_BASH_HISTEXPAND=${-//[^H]/} \
-        command "$__ncsh_bash_bin" readline --ps2 "${PS2@P}" -- "${PS1@P}"
+        command "$__ncsh_bash_bin" readline --ps2 "${PS2@P}" -- "$__ncsh_bash_ps1"
     )
     rc=$?
     case $rc in
@@ -122,6 +166,8 @@ __ncsh_bash_read() {
 
     if ! [[ $__ncsh_bash_line == [[:space:]]* && ( ${HISTCONTROL-} == *ignorespace* || ${HISTCONTROL-} == *ignoreboth* ) ]]; then
         builtin history -s -- "$__ncsh_bash_line"
+        # bash doesn't save it when the terminal is closed while the loop runs
+        [[ -n ${HISTFILE-} ]] && builtin history -a 2>/dev/null
     fi
 
     [[ -n ${PS0-} ]] && printf '%s' "${PS0@P}"
@@ -150,6 +196,7 @@ if [[ -z ${NCSH_BASH_DISABLE-} && -t 0 && -t 1 ]]; then
         __ncsh_bash_status=${__ncsh_bash_ran_status:-$__ncsh_bash_status}
         __ncsh_bash_ran=
         if [[ -n $__ncsh_bash_ran_status ]]; then
+            __ncsh_bash_new_jobs "$__ncsh_bash_ran_status"
             # bash would not report finished foreground jobs, mark them as reported
             builtin jobs -n >/dev/null 2>&1
             if [[ -n $__ncsh_bash_other_pc ]]; then
@@ -157,6 +204,7 @@ if [[ -z ${NCSH_BASH_DISABLE-} && -t 0 && -t 1 ]]; then
                 eval -- "$__ncsh_bash_other_pc"
                 # programs they ran, like zoxide after cd
                 builtin jobs -n >/dev/null 2>&1
+                __ncsh_bash_new_jobs 2>/dev/null
             fi
         fi
         __ncsh_bash_read

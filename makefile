@@ -116,6 +116,13 @@ test_ncsh_bash: $(bash_init_header)
 tnb:
 	make test_ncsh_bash
 
+# Interactive end to end tests of ncsh-bash: bash in a pseudo-terminal (pasted text, keys typed ahead, traps, jobs)
+.PHONY: test_ncsh_bash_interactive
+test_ncsh_bash_interactive: $(bash_target)
+	python3 ./tests/bash/interactive_bash_tests.py $(bash_target)
+tnbi:
+	make test_ncsh_bash_interactive
+
 # Install ncsh-bash locally to DESTDIR
 .PHONY: install_bash
 install_bash: $(bash_target)
@@ -185,6 +192,7 @@ check:
 	make test_conf
 	make test_z
 	make test_ncsh_bash
+	make test_ncsh_bash_interactive
 	make test_noninteractive
 	make test_compare
 	make test_interactive

@@ -717,8 +717,24 @@ static bool nb_needs_more_input(const char* cmd)
     while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
     }
 
-    return strstr(output, "unexpected end of file") || strstr(output, "unexpected EOF") ||
-           strstr(output, "here-document");
+    // each message is "bash: line 1: ...". After a syntax error bash prints the line it's in, that isn't searched.
+    bool incomplete = false;
+    for (char* line = strtok(output, "\n"); line; line = strtok(NULL, "\n")) {
+        char* message = strstr(line, ": line ");
+        if (!message) {
+            continue;
+        }
+        message += sizeof(": line ") - 1;
+        message += strspn(message, "0123456789");
+        if (!strncmp(message, ": syntax error near ", 20)) {
+            return false; // more input can't fix it
+        }
+        if (!strncmp(message, ": syntax error: unexpected end of file", 38) ||
+            !strncmp(message, ": unexpected EOF ", 17) || !strncmp(message, ": warning: here-document ", 25)) {
+            incomplete = true;
+        }
+    }
+    return incomplete;
 }
 
 /* nb_history_append
@@ -845,6 +861,11 @@ static int nb_readline(int argc, char** argv, char** envp)
         memcpy(cmd + cmd_len + 1, next, next_len + 1);
         cmd_len += 1 + next_len;
         free(next);
+    }
+
+    // pasted text can end with a newline: without it, it's a single line for the history
+    while (cmd_len > 1 && cmd[cmd_len - 1] == '\n' && cmd[cmd_len - 2] != '\\') {
+        cmd[--cmd_len] = '\0';
     }
 
     int rv = nb_write_all(STDOUT_FILENO, cmd, cmd_len) ? NB_EXIT_OK : NB_EXIT_ERROR;

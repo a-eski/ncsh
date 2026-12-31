@@ -241,6 +241,9 @@ What you get:
 * Tab completion for commands (PATH, functions, aliases, builtins) and paths when there is no suggestion.
 * Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
 * z, using the same z database as ncsh.
+* Pasted text is inserted as it is, and runs when you press Enter.
+* Ctrl-Left and Ctrl-Right move by word, Alt-. inserts the last argument of the previous command (again for older ones).
+* Commands are added to bash's history file as they're run, so they're kept when the terminal is closed.
 
 Options:
 * `NCSH_BASH_NO_READLINE=1` (set before the eval line): only add z, keep bash's own line editor.

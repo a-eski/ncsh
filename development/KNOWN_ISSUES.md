@@ -81,10 +81,15 @@ Fix these before using ncsh as a login shell.
 
 ## 6. ncsh-bash
 
-- [ ] `$?` in `PS1` is always 0: it's replaced before `${PS1@P}` is expanded in `__ncsh_bash_read`.
-- [ ] A trap for `INT` is replaced by `:` after a Ctrl-C.
-- [ ] `echo ) here-document` asks for more lines forever: `nb_needs_more_input` searches bash's error output, which has
+- [x] `$?` in `PS1` was always 0: it's replaced before `${PS1@P}` is expanded in `__ncsh_bash_read`.
+- [x] A trap for `INT` was replaced by `:` after a Ctrl-C.
+- [x] `echo ) here-document` asked for more lines forever: `nb_needs_more_input` searched bash's error output, which has
   the command in it.
+- [x] Pasted tabs completed and ran other commands, pasted newlines removed history entries (ncsh too). Commands typed
+  while another one runs waited for another Enter (ncsh too). `~/.bash_history` wasn't saved when the terminal was
+  closed. `&` didn't print the job.
+- [ ] No programmable completion (git branches, options) and no completion of variables.
+- [ ] `$_` is the last argument of the loop's own commands. A job that ends before the next prompt has no `Done` line.
 
 ## 7. Missing for a login shell
 

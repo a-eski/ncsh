@@ -283,6 +283,71 @@ def history_tests():
         shutil.rmtree(home, ignore_errors=True)
 
 
+PASTE = b"\x1b[200~%s\x1b[201~"
+CTRL_LEFT, CTRL_RIGHT, ALT_DOT = b"\x1b[1;5D", b"\x1b[1;5C", b"\x1b."
+
+
+def editor_checks(name, sh, prompt):
+    """The line editor, in ncsh and in ncsh-bash (tests/bash/interactive_bash_tests.py)."""
+    def typed(keys):
+        sh.drain()
+        os.write(sh.fd, keys)
+        time.sleep(0.2)
+        return sh.send("", wait_for=prompt)
+
+    def output(keys):  # without the line itself: what's after its last redraw
+        out = typed(keys)
+        return out[out.find("\n"):]
+
+    # pasted text is only text: a tab doesn't complete, a newline doesn't run anything
+    out = output(PASTE % b"if true; then\r\techo indented\r\tprintf '<%s>\\n' 'a\tb'\rfi")
+    check(f"{name}: paste with tabs", out, "\nindented\n<a\tb>\n", absent=("command not found",))
+    check(f"{name}: paste one line with a tab", output(PASTE % b"echo 'c\td'"), "\nc\td\n")
+    check(f"{name}: paste Windows line ends", output(PASTE % b"echo 'l1\r\nl2'"), "\nl1\nl2\n")
+    check(f"{name}: paste control characters", output(PASTE % b"echo x\x01\x15\x17y\x1b[Dz"), "\nxyz\n")
+    sh.drain()
+    os.write(sh.fd, PASTE % b"echo not run\r")
+    time.sleep(0.3)
+    sh.drain()
+    check(f"{name}: a pasted newline waits for enter", ANSI.sub("", sh.out[-60:]), absent=("\nnot run",))
+    sh.key(3, wait_for=prompt)
+    sh.send("echo before1", wait_for=prompt)
+    sh.send("echo before2", wait_for=prompt)
+    typed(PASTE % b"true\rtrue\rtrue\r")
+    check(f"{name}: paste keeps the history", output(b"\x12before1"), "\nbefore1\n")
+
+    # typed while a command runs: the terminal makes a newline of enter
+    sh.drain()
+    os.write(sh.fd, b"sleep 0.6\r")
+    time.sleep(0.2)
+    os.write(sh.fd, b"echo ahead$((1+1))\recho again$((1+2))\r")
+    out = sh.read_until(lambda t: "\nagain3\n" in t and t.rstrip(" ").endswith(prompt.strip()), 4)
+    check(f"{name}: commands typed ahead run", out, "\nahead2\n", "\nagain3\n")
+
+    check(f"{name}: Ctrl-Left", output(b"echo aa bb" + CTRL_LEFT + b"X"), "\naa Xbb\n")
+    check(f"{name}: Ctrl-Right", output(b"echo aa bb\x01" + CTRL_RIGHT * 2 + b"X"), "\naaX bb\n")
+    check(f"{name}: Ctrl-Delete", output(b"echo aa bb" + CTRL_LEFT * 2 + b"\x1b[3;5~"), "\nbb\n")
+    check(f"{name}: shift and arrows", output(b"echo ab\x1b[1;2DX"), "\naXb\n")
+
+    sh.send("echo first 'last word'", wait_for=prompt)
+    check(f"{name}: Alt-. inserts the last argument", output(b"echo A " + ALT_DOT), "\nA last word\n")
+    sh.send("echo older", wait_for=prompt)
+    sh.send("echo newer", wait_for=prompt)
+    check(f"{name}: Alt-. again: the command before", output(b"echo B " + ALT_DOT * 2 + b" C"), "\nB older C\n")
+    check(f"{name}: Alt-. in the middle", output(b"echo D  E" + b"\x1b[D" * 2 + ALT_DOT), "\nD C E\n")
+
+
+def editor_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-editor-")
+    os.mkdir(os.path.join(home, "a_directory"))  # what a tab would complete
+    sh = Shell(home)
+    try:
+        editor_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -388,6 +453,7 @@ def main():
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
     history_tests()
+    editor_tests()
     ctrl_c_tests()
 
     print(f"interactive tests: {passed} passed, {failed} failed")
