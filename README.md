@@ -228,6 +228,8 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
 
 ncsh-bash brings ncsh's line editor (ghost text autocompletions from your history), ncsh history, and z to bash, so you can keep bash as your shell.
 
+[ncsh-bash.md](ncsh-bash.md) is the setup guide. In short:
+
 ``` sh
 make ncsh_bash
 sudo make install_bash
@@ -257,7 +259,8 @@ Limitations:
 * Requires bash 4.4+.
 * Multiline commands are kept in bash history but not in ncsh history (it stores one command per line).
 * Tools that hook bash's DEBUG trap to detect when a command starts (bash-preexec, atuin) also see the loop's own commands.
-* Background jobs that finish while a foreground command runs aren't reported.
+* A job that `wait` ended on the same line that started it, like `sleep 1 & wait`, has no `Done` line.
+* `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
 
 ## Running tests
 

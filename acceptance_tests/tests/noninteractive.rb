@@ -231,9 +231,9 @@ def home_expansion_tests(row)
 end
 
 def ls_star_expansion_test(row)
-  @tty.send_line('./bin/ncsh -c "ls *.md"')
+  @tty.send_line('./bin/ncsh -c "ls *E*.md"')
   row += 1
-  @tty.assert_row_regexp(row, '^BASH_PARITY.md\s+COMPILE.md\s+NOTES.md\s+README.md$') # ls separates columns with spaces or tabs
+  @tty.assert_row_regexp(row, '^COMPILE.md\s+NOTES.md\s+README.md$') # ls separates columns with spaces or tabs
   row += 1
   test_passed('ls star expansion test')
   row
