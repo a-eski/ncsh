@@ -10,6 +10,7 @@ Usage: tests/bash/interactive_bash_tests.py [path to ncsh-bash] [names of tests,
 import fcntl
 import os
 import pty
+import re
 import shutil
 import struct
 import sys
@@ -148,7 +149,99 @@ def background_jobs(sh, _):
     sh.output("kill $!")
 
 
+def finished_jobs(sh, _):
+    def lines(line, *expected):
+        """The lines about jobs, without the process ids. Waits for another prompt when some are missing."""
+        out = sh.output(line)
+        if out.count("\n") < len(expected):
+            out += sh.output("")
+        out = "".join(re.sub(r"^(\[\d+\]) \d+$", r"\1 PID", row).rstrip() + "\n" for row in out.splitlines())
+        check(f"jobs of: {line}", repr(re.sub("  +", "  ", out)), repr("".join(e + "\n" for e in expected)))
+
+    lines("true & sleep 0.2", "[1] PID", "[1]+  Done  true")
+    lines("(sleep 0.1; exit 1) & sleep 0.2 & sleep 0.5", "[1] PID", "[2] PID",
+          "[1]-  Exit 1  ( sleep 0.1; exit 1 )", "[2]+  Done  sleep 0.2")
+    lines("echo x | (exit 4) & sleep 0.2", "[1] PID", "[1]+  Exit 4  echo x | ( exit 4 )")
+    lines("nosuchcommand 2>/dev/null & sleep 0.2", "[1] PID", "[1]+  Exit 127  nosuchcommand 2> /dev/null")
+    lines("sleep 0.2 & sleep 0.5", "[1] PID", "[1]+  Done  sleep 0.2")
+    lines("sleep 0.4 &", "[1] PID")
+    lines("sleep 0.6", "[1]+  Done  sleep 0.4")  # finished while another command ran
+    lines("sleep 0.3 | true & sleep 0.1", "[1] PID")  # its last process ended, the job didn't
+    lines("sleep 0.4", "[1]+  Done  sleep 0.3 | true")
+    lines("/bin/true; ls /dev/null | cat; (exit 3)", "/dev/null")
+    lines("sleep 5 & /bin/true", "[1] PID")
+    lines("/bin/false; /bin/true")  # with a job in the background
+    lines("kill $!; sleep 0.2", "[1]+  Terminated  sleep 5")
+    lines("sleep 0.7 &", "[1] PID")
+    lines("fg", "sleep 0.7")
+    lines("true")
+    lines("sleep 0.3 & fg", "sleep 0.3", "[1] PID")
+    lines("IFS=:0; sleep 0.1 & sleep 0.3", "[1] PID", "[1]+  Done  sleep 0.1")
+    lines("unset IFS; set -u; sleep 0.1 & sleep 0.3", "[1] PID", "[1]+  Done  sleep 0.1")
+    lines("set +u")
+
+    def stop(line):
+        sh.drain()
+        os.write(sh.fd, line + b"\r")
+        time.sleep(0.3)
+        out = sh.key(26, wait_for="Stopped")
+        check(f"stopped: {line}", str(out.count("Stopped")), "1")
+        sh.drain()
+
+    stop(b"sleep 2.5")
+    lines("/bin/true")
+    stop(b"fg")
+    lines("bg", "[1]+ sleep 2.5 &")
+    lines("sleep 2.2", "[1]+  Done  sleep 2.5")
+    stop(b"sleep 9")
+    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 9")
+    stop(b"sleep 9")
+    sh.drain()
+    os.write(sh.fd, b"fg\r")
+    time.sleep(0.3)
+    out = sh.key(3, wait_for="^C")
+    out += sh.output("")
+    check("Ctrl-C after fg", out, "^C", absent=("Interrupt", "[1]"))
+    lines("cat & sleep 0.2", "[1] PID", "[1]+  Stopped  cat")
+    lines("/bin/true")
+    lines("kill -9 $!; sleep 0.2", "[1]+  Killed  cat")
+    lines("{ sleep 0.4; read -r x; } &", "[1] PID")
+    lines("sleep 0.6", "[1]+  Stopped  { sleep 0.4; read -r x; }")
+    lines("kill -9 $!; sleep 0.2", "[1]+  Killed  { sleep 0.4; read -r x; }")
+    lines("[[ abc =~ b ]]; true & sleep 0.2; echo $? ${BASH_REMATCH[0]}", "0 b", "[1] PID", "[1]+  Done  true")
+    lines("(exit 6) & sleep 0.2; wait $!; echo $?", "6")  # bash forgets it in wait
+
+
+def last_argument(sh, _):
+    def last(line, expected):
+        sh.output(line)
+        check(f"$_ after {line}", sh.output('echo "<$_>"'), f"<{expected}>\n")
+
+    last("echo a b", "b")
+    last("f() { echo x; }; f 1 2", "2")
+    last("x=1", "")
+    last("for i in 1 2; do :; done", ":")
+    last("true 'two words' # comment", "two words")
+    last("cat <<EOF\necho\nEOF", "cat")
+    sh.output("echo kept")
+    sh.output("")
+    check("$_ after an empty line", sh.output("echo $_"), "kept\n")
+    sh.output("echo kept")
+    sh.output("echo )")
+    check("$_ after a syntax error", sh.output("echo $_"), "kept\n")
+    check("$? after a syntax error", sh.output("echo )\necho $?"), "\n2\n")
+    sh.output("PS1='<$_>$ '")
+    check("$_ in the prompt", sh.send("echo in prompt", wait_for=PROMPT), "\n<prompt>$ ")
+    check("$? stays", sh.output("(exit 5)\necho $? $?"), "5 5\n")
+
+
 def syntax_errors(sh, _):
+    sh.drain()
+    os.write(sh.fd, b"cat <<EOF\rtext\r")
+    time.sleep(0.2)
+    out = sh.key(4, wait_for=PROMPT)  # Ctrl-D
+    check("an unfinished here-document", out[out.find("bash:"):], "\ntext\n", absent=("ncsh_bash",))
+    check("the command after it", sh.output("echo $?"), "0\n")
     check("a syntax error with here-document in it", sh.output("echo ) here-document"), "syntax error")
     check("the next command", sh.output("echo fine"), "fine\n")
 
@@ -267,7 +360,8 @@ def completion(sh, home):
 def main():
     warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
     tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
-             (background_jobs, ""), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""),
+             (background_jobs, ""), (finished_jobs, ""), (last_argument, ""),
+             (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""),
              (prompt_status, "PROMPT_COMMAND='true'")]
     only = sys.argv[2:]
     with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting

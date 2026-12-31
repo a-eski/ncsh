@@ -193,6 +193,7 @@ Copyright 2010-2013 Pieter Noordhuis <pcnoordhuis@gmail.com>\"");
 #define TAB_WIDTH 4 /* a tab in the line is shown as this many spaces */
 #define LIST_ROWS 8 /* rows of completions, more scroll */
 #define LIST_GAP 2 /* columns between completions */
+#define LIST_CUT 20 /* columns that a completion has at least when long ones are cut */
 #define LIST_ESCAPE_MS 50 /* the rest of a key that starts with escape arrives sooner */
 
 #define BESTLINE_HISTORY_PREV +1
@@ -235,6 +236,7 @@ struct bestlineList {
     long chosen; /* -1 for none */
     size_t top; /* the first row that's shown */
     unsigned width; /* of the widest label */
+    unsigned usual; /* 9 of 10 labels aren't wider */
 };
 
 struct bestlineState {
@@ -2309,6 +2311,9 @@ static unsigned abAppendLabel(struct abuf *a, const char *s, unsigned max) {
     size_t i, n;
     unsigned width;
     struct rune r;
+    char cut = max > 1 && LabelWidth(s) > max;
+    if (cut)
+        --max;
     for (width = i = 0, n = strlen(s); i < n; i += r.n) {
         r = GetUtf8(s + i, n - i);
         if (IsControl(r.c))
@@ -2320,6 +2325,10 @@ static unsigned abAppendLabel(struct abuf *a, const char *s, unsigned max) {
         abAppendw(a, EncodeUtf8(r.c));
         width += w;
     }
+    if (cut) {
+        abAppendw(a, EncodeUtf8(0x2026)); /* … */
+        ++width;
+    }
     return width;
 }
 
@@ -2327,9 +2336,35 @@ static const char *ListLabel(const struct bestlineList *t, size_t i) {
     return t->lc.labels[i] ? t->lc.labels[i] : t->lc.cvec[i];
 }
 
-/* How many completions are next to each other, for the current width of the terminal. */
+static int CompareWidths(const void *a, const void *b) {
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return (x > y) - (x < y);
+}
+
+static void ListMeasure(struct bestlineList *t) {
+    size_t i, n = t->lc.len;
+    unsigned *widths = malloc(n * sizeof(*widths));
+    for (i = 0; i < n; ++i) {
+        unsigned w = LabelWidth(ListLabel(t, i));
+        t->width = Max(t->width, w);
+        if (widths)
+            widths[i] = w;
+    }
+    t->usual = t->width;
+    if (widths) {
+        qsort(widths, n, sizeof(*widths), CompareWidths);
+        t->usual = widths[(n - 1) * 9 / 10];
+        free(widths);
+    }
+}
+
+/* How many completions are next to each other, for the current width of the terminal. When the list doesn't fit
+ * because of a few long ones, those are cut. */
 static size_t ListColumns(const struct bestlineState *l, const struct bestlineList *t) {
-    return Max(1, l->ws.ws_col / (t->width + LIST_GAP));
+    size_t cols = Max(1, l->ws.ws_col / (t->width + LIST_GAP));
+    if (t->lc.len > cols * LIST_ROWS)
+        cols = Max(cols, l->ws.ws_col / (Max(t->usual, LIST_CUT) + LIST_GAP));
+    return cols;
 }
 
 /* Draws the list below the last row of the line, returns how many rows it takes. used: rows of the line. */
@@ -2354,7 +2389,7 @@ static unsigned abAppendList(struct abuf *a, struct bestlineState *l, unsigned u
         t->top = row - shown + 1;
     if (t->top + shown > rows)
         t->top = rows - shown;
-    width = Min(t->width, (unsigned)l->ws.ws_col - LIST_GAP);
+    width = Min(t->width, (unsigned)(l->ws.ws_col / cols) - LIST_GAP);
     for (row = t->top; row < t->top + shown; ++row) {
         abAppends(a, "\r\n");
         for (col = 0; col < cols && (i = row * cols + col) < t->lc.len; ++col) {
@@ -2429,7 +2464,7 @@ static void bestlineSetLine(struct bestlineState *l, const char *s, size_t pos) 
  * Returns the length of the key in seq that's still to be handled, 0 when
  * there isn't one, or -1 on error. */
 static ssize_t bestlineCompleteLine(struct bestlineState *l, char *seq, int size) {
-    size_t i, len, after;
+    size_t len, after;
     ssize_t nread;
     long chosen;
     char *typed;
@@ -2457,8 +2492,7 @@ static ssize_t bestlineCompleteLine(struct bestlineState *l, char *seq, int size
         bestlineFreeCompletions(&list.lc);
         return 0;
     }
-    for (i = 0; i < list.lc.len; ++i)
-        list.width = Max(list.width, LabelWidth(ListLabel(&list, i)));
+    ListMeasure(&list);
     l->list = &list;
     escapewait = LIST_ESCAPE_MS;
     for (;;) {

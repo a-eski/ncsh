@@ -32,6 +32,7 @@ if [[ $- == *i* && -z ${NCSH_BASH_NO_READLINE-} && -z ${__ncsh_bash_loaded-} ]] 
 
 __ncsh_bash_loaded=1
 
+# sets $? to $1, and $_ to the last argument
 __ncsh_bash_ret() { return "${1:-0}"; }
 
 __ncsh_bash_enter() {
@@ -54,44 +55,107 @@ __ncsh_bash_leave() {
     [[ $(trap -p INT) == "trap -- '$__ncsh_bash_int_trap' SIGINT" ]] && trap - INT
 }
 
-# bash prints the number and process id of a background job, like [1] 1234, only when its own prompt read the command.
-# $1: status of the last command
+# Prints what bash's own prompt does about jobs: the number and process id of new background jobs, like [1] 1234, and
+# the ones that ended, like [1]+  Done. Here bash keeps all of them, also programs that ran in the foreground.
+# $1: status of the last command, or quiet to not print new jobs
 __ncsh_bash_bg=${!-}
 __ncsh_bash_known_jobs=' '
-__ncsh_bash_new_jobs() {
+__ncsh_bash_resumed=' ' # process ids of jobs that bg started
+__ncsh_bash_report_jobs() {
+    # no jobs before and no new ones, only programs that ran in the foreground.
     # 148: a job was stopped with Ctrl-Z, it isn't new when bg starts it
-    [[ ${!-} == "$__ncsh_bash_bg" && ${1-} != 148 ]] && return
-    local list
-    list=$(builtin jobs -l)
-    list=$(__ncsh_bash_list_jobs "$list" "${!-}") # its own process: BASH_REMATCH stays yours
+    if [[ $__ncsh_bash_known_jobs == ' ' && ${!-} == "$__ncsh_bash_bg" && ${1-} != 148 ]]; then
+        builtin jobs -n >/dev/null 2>&1
+        return
+    fi
+
+    local list i number pid state known texts= IFS=$' \t\n'
+    local -a rows=() text=()
+    list=$(LC_ALL=C; builtin jobs -l)
+    list=$(__ncsh_bash_list_jobs "$list" "${1-}") # its own process: BASH_REMATCH stays yours
+    mapfile -t -s 1 rows <<<"$list"
+    # all of them first: the + and - of jobs change when bash forgets one
+    for i in "${!rows[@]}"; do
+        read -r number pid state known <<<"${rows[i]}"
+        case $state in
+            Running) ;;
+            Stopped) text[i]=$(builtin jobs "%$number") ;;
+            *) [[ -n $known || ${!-} != "$__ncsh_bash_bg" ]] && text[i]=$(builtin jobs "%$number") ;;
+        esac
+    done
+    for i in "${!rows[@]}"; do
+        read -r number pid state known <<<"${rows[i]}"
+        case $state in
+            Running) ;;
+            Stopped) [[ $pid == "${!-}" ]] || known=known ;; # it ran in the foreground
+            *)
+                builtin jobs "%$number" >/dev/null 2>&1 # bash forgets it after this
+                [[ -n ${text[i]-} ]] || continue
+                if ! __ncsh_bash_is_background "$pid" "$known" "$state" "${text[i]}"; then
+                    [[ -z $known && $pid == "${!-}" ]] || continue
+                    text[i]= # fg on the same line
+                fi
+                ;;
+        esac
+        [[ -z $known && ${1-} != quiet ]] && printf '[%s] %s\n' "$number" "$pid" >&2
+        [[ -n ${text[i]-} ]] && texts+=${text[i]}$'\n'
+    done
+    printf '%s' "$texts" >&2
+    if [[ ${!-} != "$__ncsh_bash_bg" && $__ncsh_bash_known_jobs == *" ${!-} "* ]]; then
+        __ncsh_bash_resumed=" ${!-} $__ncsh_bash_resumed"
+    fi
     __ncsh_bash_known_jobs=${list%%$'\n'*}
-    [[ ${!-} != "$__ncsh_bash_bg" && $list == *$'\n'* ]] && printf '%s\n' "${list#*$'\n'}" >&2
     __ncsh_bash_bg=${!-}
 }
 
-# prints the process ids of all jobs on the first line, then a line for each new one.
+# if the job with the last process $1, that ended and that bash forgot, ran in the background: bash only keeps the
+# status of those. $2: set if it's a job from before the last command, $3: its state, $4: what bash prints about it
+__ncsh_bash_is_background() {
+    # stopped with Ctrl-Z, and then started by bg or killed. fg can have ended it when it wasn't
+    [[ $__ncsh_bash_resumed == *" $1 "* ]] && return
+    [[ $__ncsh_bash_known_jobs == *" $1:stopped "* && $3 != @(Done|Exit|Interrupt) ]] && return
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 502 )) || [[ $4 == *'Exit 127 '* ]]; then
+        [[ -n $2 || $1 == "${!-}" ]]
+        return
+    fi
+    builtin wait "$1" 2>/dev/null
+    [[ $? != 127 ]]
+}
+
+# prints the process ids of all jobs that haven't ended on the first line (stopped ones also as 1234:stopped), then a
+# line for each job: number, process id, state, and known if it's in __ncsh_bash_known_jobs. Without jobs that were
+# stopped before, unless Ctrl-Z just stopped the current one again ($2 is 148).
 # $1: output of jobs -l, a job is "[1]+ 1234 Running   COMMAND" and "     1235   | COMMAND" for the rest of a pipeline
 # (with its own state after the process id when that's another one)
 __ncsh_bash_list_jobs() {
-    local line pids=' ' new= i
+    local line pids=' ' rows= known current= i
     local -a numbers=() last=() states=()
     while IFS= read -r line; do
         if [[ $line =~ ^\[([0-9]+)\][-+\ ]\ *([0-9]+)\ ([A-Za-z]+) ]]; then
             numbers+=("${BASH_REMATCH[1]}")
             last+=("${BASH_REMATCH[2]}")
             states+=("${BASH_REMATCH[3]}")
+            [[ $line == "[${BASH_REMATCH[1]}]+"* ]] && current=$(( ${#last[@]} - 1 ))
         elif [[ ${#last[@]} -gt 0 && $line =~ ^\ +([0-9]+)\ +([A-Za-z]*).*\| ]]; then
-            last[${#last[@]}-1]=${BASH_REMATCH[1]}
-            [[ -n ${BASH_REMATCH[2]} ]] && states[${#states[@]}-1]=${BASH_REMATCH[2]}
+            i=$(( ${#last[@]} - 1 ))
+            last[i]=${BASH_REMATCH[1]}
+            # it runs until all of its processes ended
+            [[ -n ${BASH_REMATCH[2]} && ${states[i]} != Running ]] && states[i]=${BASH_REMATCH[2]}
         fi
     done <<<"$1"
     for i in "${!last[@]}"; do
-        pids+="${last[i]} "
-        if [[ $__ncsh_bash_known_jobs != *" ${last[i]} "* && ( ${states[i]} == Running || ${last[i]} == "$2" ) ]]; then
-            new+=$'\n'"[${numbers[i]}] ${last[i]}"
+        known=
+        [[ $__ncsh_bash_known_jobs == *" ${last[i]} "* ]] && known=known
+        [[ ${states[i]} == Running || ${states[i]} == Stopped ]] && pids+="${last[i]} "
+        if [[ ${states[i]} == Stopped ]]; then
+            pids+="${last[i]}:stopped "
+            if [[ $__ncsh_bash_known_jobs == *" ${last[i]}:stopped "* ]]; then
+                [[ $2 == 148 && $current == "$i" ]] || continue
+            fi
         fi
+        rows+=$'\n'"${numbers[i]} ${last[i]} ${states[i]} $known"
     done
-    printf '%s%s' "$pids" "$new"
+    printf '%s%s' "$pids" "$rows"
 }
 
 # load the completions of command $1, like bash does on the first tab. returns 1 if there was nothing to load.
@@ -231,16 +295,8 @@ __ncsh_bash_read() {
         return 1
     fi
 
-    __ncsh_bash_new_jobs "$__ncsh_bash_status"
-
-    # bash only reports job status changes at its own prompt, which doesn't run while the loop does.
-    # foreground jobs are marked as reported after each command, so this shows background and stopped jobs.
-    # after Ctrl-C, marking them may have been skipped, don't show the interrupted foreground job.
-    if (( __ncsh_bash_status == 130 )); then
-        builtin jobs -n >/dev/null 2>&1
-    else
-        builtin jobs -n
-    fi
+    # bash only reports job status changes at its own prompt, which doesn't run while the loop does
+    __ncsh_bash_report_jobs "$__ncsh_bash_status"
 
     # completions that a tab loaded in the copy of this shell, so that they aren't loaded again for each prompt
     if [[ -n ${__ncsh_bash_to_load-} ]]; then
@@ -249,11 +305,11 @@ __ncsh_bash_read() {
             __ncsh_bash_to_load=${__ncsh_bash_to_load%$'\x1e'*}
         done
         __ncsh_bash_to_load=
-        builtin jobs -n >/dev/null 2>&1
+        __ncsh_bash_report_jobs quiet
     fi
 
     local rc
-    __ncsh_bash_ret "$__ncsh_bash_status" # $? in the prompt
+    __ncsh_bash_ret "$__ncsh_bash_status" "$__ncsh_bash_arg" # $? and $_ in the prompt
     __ncsh_bash_ps1=${PS1@P}
     __ncsh_bash_line=$(
         # the server has to be a child of ncsh-bash, which ends it: exec makes this process ncsh-bash
@@ -269,7 +325,9 @@ __ncsh_bash_read() {
         builtin exec "$__ncsh_bash_bin" readline --ps2 "${PS2@P}" -- "$__ncsh_bash_ps1"
     )
     rc=$?
-    # after the line: keys typed after it while a completion was running, and commands with completions to load
+    __ncsh_bash_save=$'\n__ncsh_bash_last=$? __ncsh_bash_arg=$_'
+    # after the line: keys typed after it while a completion was running, commands with completions to load,
+    # and if it's unfinished, like a here-document without its end: a line after it would be a part of it
     __ncsh_bash_typed=
     if [[ $rc == 0 && $__ncsh_bash_line == *$'\n\x1f'* ]]; then
         __ncsh_bash_typed=${__ncsh_bash_line##*$'\n\x1f'}
@@ -278,6 +336,10 @@ __ncsh_bash_read() {
     if [[ $rc == 0 && $__ncsh_bash_line == *$'\n\x1e'* ]]; then
         __ncsh_bash_to_load=$'\x1e'${__ncsh_bash_line##*$'\n\x1e'}
         __ncsh_bash_line=${__ncsh_bash_line%$'\n\x1e'*}
+    fi
+    if [[ $rc == 0 && $__ncsh_bash_line == *$'\n\x1d' ]]; then
+        __ncsh_bash_save=
+        __ncsh_bash_line=${__ncsh_bash_line%$'\n\x1d'}
     fi
     case $rc in
         0) ;;
@@ -338,8 +400,12 @@ __ncsh_bash_read() {
 # the first commands after the loop, so the status of the last command is worked out with assignments only:
 # __ncsh_bash_ran is set while a command runs and __ncsh_bash_last is cleared before it, if the loop is entered again
 # with __ncsh_bash_ran set and __ncsh_bash_last still empty, the command was interrupted.
+#
+# $_ is only right in the same eval as the command, so __ncsh_bash_save is evaluated with it and sets __ncsh_bash_last
+# and __ncsh_bash_arg. It isn't reached when the command is interrupted or has a syntax error.
 __ncsh_bash_loop='
-__ncsh_bash_entry_status=$?
+__ncsh_bash_entry_status=$? __ncsh_bash_entry_arg=$_
+[[ -n ${__ncsh_bash_ran-} ]] || __ncsh_bash_arg=$__ncsh_bash_entry_arg
 __ncsh_bash_interrupted=${__ncsh_bash_ran:+${__ncsh_bash_last:-130}}
 __ncsh_bash_status=${__ncsh_bash_interrupted:-$__ncsh_bash_entry_status}
 __ncsh_bash_ran=
@@ -347,30 +413,26 @@ __ncsh_bash_stop=
 if [[ -z ${NCSH_BASH_DISABLE-} && -t 0 && -t 1 ]]; then
     __ncsh_bash_enter
     while
-        __ncsh_bash_last=$?
+        __ncsh_bash_last=${__ncsh_bash_last:-$?}
         __ncsh_bash_ran_status=${__ncsh_bash_ran:+$__ncsh_bash_last}
         __ncsh_bash_status=${__ncsh_bash_ran_status:-$__ncsh_bash_status}
         __ncsh_bash_ran=
         if [[ -n $__ncsh_bash_ran_status ]]; then
-            __ncsh_bash_new_jobs "$__ncsh_bash_ran_status"
-            # bash would not report finished foreground jobs, mark them as reported
-            builtin jobs -n >/dev/null 2>&1
+            __ncsh_bash_report_jobs "$__ncsh_bash_ran_status"
             if [[ -n $__ncsh_bash_other_pc ]]; then
-                __ncsh_bash_ret "$__ncsh_bash_status"
+                __ncsh_bash_ret "$__ncsh_bash_status" "$__ncsh_bash_arg"
                 eval -- "$__ncsh_bash_other_pc"
-                # programs they ran, like zoxide after cd
-                builtin jobs -n >/dev/null 2>&1
-                __ncsh_bash_new_jobs 2>/dev/null
+                __ncsh_bash_report_jobs quiet # programs they ran, like zoxide after cd
             fi
         fi
         __ncsh_bash_read
     do
         [[ -z $__ncsh_bash_line ]] && continue
-        builtin jobs -n # background jobs that finished while the prompt was shown
+        __ncsh_bash_report_jobs # background jobs that finished while the prompt was shown
         __ncsh_bash_ran=1
         __ncsh_bash_last=
-        __ncsh_bash_ret "$__ncsh_bash_status"
-        eval -- "$__ncsh_bash_line"
+        __ncsh_bash_ret "$__ncsh_bash_status" "$__ncsh_bash_arg"
+        eval -- "$__ncsh_bash_line$__ncsh_bash_save"
     done
     __ncsh_bash_last=$?
     __ncsh_bash_leave

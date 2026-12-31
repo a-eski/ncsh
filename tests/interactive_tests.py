@@ -362,7 +362,8 @@ TAB, SHIFT_TAB, UP, DOWN, ESC, ENTER = b"\t", b"\x1b[Z", b"\x1b[A", b"\x1b[B", b
 
 
 def list_files(home):
-    for name in ["p_alpha", "p_beta", "p_gamma", "lo_ng_one", "lo_ng_two", "é_à1", "é_á2"] + [f"m_{i:02}" for i in range(40)]:
+    for name in ["p_alpha", "p_beta", "p_gamma", "lo_ng_one", "lo_ng_two", "é_à1", "é_á2"] + [f"m_{i:02}" for i in range(40)] + \
+            [f"w_{i:02}" for i in range(40)] + ["w_" + "long" * 40, "v_short", "v_" + "long" * 40]:
         open(os.path.join(home, name), "w").close()
 
 
@@ -384,6 +385,15 @@ def list_checks(name, sh, prompt):
     sh.drain()
     os.write(sh.fd, line)
     check(f"{name}: list is shown", sh.read_until(lambda t: "gamma" in t, 2), "\np_alpha  p_beta   p_gamma")
+    sh.send("", wait_for=prompt)
+    os.write(sh.fd, b"echo w_" + TAB)
+    out = sh.read_until(lambda t: "w_longlong" in t, 2)
+    check(f"{name}: list, a very long name doesn't take the other columns", out, "\nw_00" + " " * 18 + "w_01 ")
+    check(f"{name}: list, a very long name is cut", out, "  w_longlonglonglongl\u2026")
+    check(f"{name}: list, a very long name is chosen", output(SHIFT_TAB + ENTER), "\nw_" + "long" * 40 + "\n")
+    os.write(sh.fd, b"echo v_" + TAB)
+    check(f"{name}: list, a long name is whole when all of them fit", sh.read_until(lambda t: "v_short" in t, 2),
+          "\nv_" + "long" * 40 + "\nv_short")
     sh.send("", wait_for=prompt)
     check(f"{name}: list, tab chooses", output(line + TAB + ENTER), "\np_alpha\n")
     check(f"{name}: list, enter keeps the choice only", output(line + TAB + ENTER, b"x"), "\np_alpha x\n")

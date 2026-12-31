@@ -848,6 +848,7 @@ static int nb_readline(int argc, char** argv, char** envp)
     size_t cmd_len = strlen(line);
     char* cmd = line;
     char* continuation_prompt = NULL;
+    bool unfinished = false;
     while (nb_needs_more_input(cmd)) {
         if (!continuation_prompt) {
             continuation_prompt = nb_prompt_prepare(ps2, out_fd, &shell.arena);
@@ -858,6 +859,7 @@ static int nb_readline(int argc, char** argv, char** envp)
                 free(cmd);
                 return NB_EXIT_INTERRUPT;
             }
+            unfinished = true;
             break; // EOF: give bash what we have, it reports the syntax error
         }
         size_t next_len = strlen(next);
@@ -879,6 +881,9 @@ static int nb_readline(int argc, char** argv, char** envp)
     }
 
     int rv = nb_write_all(STDOUT_FILENO, cmd, cmd_len) ? NB_EXIT_OK : NB_EXIT_ERROR;
+    if (unfinished) { // see __ncsh_bash_read
+        (void)nb_write_all(STDOUT_FILENO, "\n\x1d", 2);
+    }
     if (loaded_commands[0]) { // see __ncsh_bash_read
         (void)nb_write_all(STDOUT_FILENO, "\n", 1);
         (void)nb_write_all(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));

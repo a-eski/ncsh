@@ -93,8 +93,15 @@ Fix these before using ncsh as a login shell.
 - [x] Tab accepted ghost text first, so it hid completions. Right, End and Ctrl-Right accept it now, also in ncsh, where
   Tab completes commands, paths and variables (`src/io/complete.c`, shared with ncsh-bash).
 - [x] Several completions were only shown one by one. They're in a list below the line now (`bestlineCompleteLine`).
-- [ ] The list has one column when one of the names is very long.
-- [ ] `$_` is the last argument of the loop's own commands. A job that ends before the next prompt has no `Done` line.
+- [x] The list had one column when one of the names is very long: when the list has to scroll because of a few long
+  names, those are cut (`ListColumns`).
+- [x] `$_` was the last argument of the loop's own commands. It's saved in the same `eval` as the command
+  (`__ncsh_bash_save`).
+- [x] A job that ended before the next prompt had no `Done` line (`__ncsh_bash_report_jobs`). Bash 5.2 and newer only keep
+  the status of jobs that ran in the background, `wait` tells which ones did. Before 5.2 it's a guess: jobs that were
+  there before the command, and the last one it started.
+- [ ] `sleep 1 & wait` has no lines about the job: bash forgets it in `wait`, before the loop can look.
+- [ ] `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
 
 ## 7. Missing for a login shell
 
