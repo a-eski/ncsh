@@ -272,14 +272,97 @@ void completion_keeps_text_after_cursor_test(void)
     bestlineFreeCompletions(&lc);
 }
 
-void completion_quoted_word_ignored_test(void)
+void completion_quoted_word_test(void)
 {
     bestlineCompletions lc = complete("cat 'uniq");
-    eassert(lc.len == 0);
+    eassert(lc.len == 1);
+    eassert(!strcmp(lc.cvec[0], "cat 'unique_file.txt' "));
     bestlineFreeCompletions(&lc);
+    lc = complete("cat \"with s");
+    eassert(lc.len == 1);
+    eassert(!strcmp(lc.cvec[0], "cat \"with space&amp\" "));
+    bestlineFreeCompletions(&lc);
+    // only bash knows its variables
     lc = complete("echo $HO");
     eassert(lc.len == 0);
     bestlineFreeCompletions(&lc);
+    lc = complete("cat $HOME/uniq");
+    eassert(lc.len == 0);
+    bestlineFreeCompletions(&lc);
+}
+
+void completion_after_redirection_test(void)
+{
+    const char* lines[] = {"make >uniq", "make 2> uniq", "make --file=uniq"};
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        bestlineCompletions lc = complete(lines[i]);
+        eassert(lc.len == 1);
+        eassert(strstr(lc.cvec[0], "unique_file.txt "));
+        bestlineFreeCompletions(&lc);
+    }
+}
+
+/* the words, and the text to complete, are the ones bash gives completion functions: recorded from bash 5.2 */
+void split_command_test(void)
+{
+    static const struct {
+        const char* line;
+        const char* words; // each in < >
+        const char* text;
+    } cases[] = {
+        {"foo a b", "<foo><a><b>", "b"},
+        {"foo ", "<foo><>", ""},
+        {"foo --x=y", "<foo><--x><=><y>", "y"},
+        {"foo --x=", "<foo><--x><=>", ""},
+        {"foo h:p", "<foo><h><:><p>", "p"},
+        {"foo a::b", "<foo><a><::><b>", "b"},
+        {"foo \"q r", "<foo><\"q r>", "q r"},
+        {"foo 'q", "<foo><'q>", "q"},
+        {"foo pre\"q r", "<foo><pre\"q r>", "q r"},
+        {"foo sub\\ d", "<foo><sub\\ d>", "sub\\ d"},
+        {"foo u@h", "<foo><u><@><h>", "@h"},
+        {"foo $HO", "<foo><$HO>", "$HO"},
+        {"foo a>b", "<foo><a><>><b>", "b"},
+        {"x=1 foo a", "<foo><a>", "a"},
+        {"x='1 2' y[3]+=4 foo a", "<foo><a>", "a"},
+        {"cd /; foo a", "<foo><a>", "a"},
+        {"foo x | foo y", "<foo><y>", "y"},
+        {"foo 2>&1 | foo y", "<foo><y>", "y"},
+        {"true && foo y", "<foo><y>", "y"},
+        {"if foo a", "<foo><a>", "a"},
+        {"while ! time foo a", "<foo><a>", "a"},
+        {"{ foo a", "<foo><a>", "a"},
+        {"(foo a", "<foo><a>", "a"},
+        {"echo $(foo a", "<foo><a>", "a"},
+        {"echo \"$(foo a", "<foo><a>", "a"},
+        {"echo `foo a", "<foo><a>", "a"},
+        {"foo $(true; false) b", "<foo><$(true; false)><b>", "b"},
+        {"foo \"$(echo ')') x\" b", "<foo><\"$(echo ')') x\"><b>", "b"},
+        {"foo 'a;b' c", "<foo><'a;b'><c>", "c"},
+        {"foo a\\;b c", "<foo><a\\;b><c>", "c"},
+        {"sudo foo a", "<sudo><foo><a>", "a"},
+        {"", "<>", ""},
+        {"fo", "<fo>", "fo"},
+        {"foo; ", "<>", ""},
+        {"foo)", "<>", ""},
+        {"foo \\", "<foo><\\>", "\\"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Arena scratch = shell.scratch;
+        size_t len = strlen(cases[i].line);
+        Command_Line c = nb_split_command(cases[i].line, len, &scratch);
+        char words[256] = "";
+        for (size_t w = 0; w < c.count; ++w) {
+            strcat(words, "<");
+            strcat(words, c.words[w]);
+            strcat(words, ">");
+        }
+        if (strcmp(words, cases[i].words) || strcmp(cases[i].line + c.text_start, cases[i].text)) {
+            printf("line [%s]: words %s text [%s]\n", cases[i].line, words, cases[i].line + c.text_start);
+        }
+        eassert(!strcmp(words, cases[i].words));
+        eassert(!strcmp(cases[i].line + c.text_start, cases[i].text));
+    }
 }
 
 void completion_no_match_test(void)
@@ -655,7 +738,9 @@ int main(void)
     etest_run(completion_escaped_word_test);
     etest_run(completion_hidden_files_test);
     etest_run(completion_keeps_text_after_cursor_test);
-    etest_run(completion_quoted_word_ignored_test);
+    etest_run(completion_quoted_word_test);
+    etest_run(completion_after_redirection_test);
+    etest_run(split_command_test);
     etest_run(completion_no_match_test);
     etest_run(completion_home_test);
     etest_run(completion_commands_from_path_test);

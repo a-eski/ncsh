@@ -94,6 +94,135 @@ __ncsh_bash_list_jobs() {
     printf '%s%s' "$pids" "$new"
 }
 
+# load the completions of command $1, like bash does on the first tab. returns 1 if there was nothing to load.
+__ncsh_bash_load_completion() {
+    builtin complete -p -- "$1" >/dev/null 2>&1 && return 1
+    local spec
+    spec=$(builtin complete -p -D 2>/dev/null) || return 1
+    [[ $spec == *' -F '* ]] || return 1
+    spec=${spec##* -F }
+    local -a COMP_WORDS=("$1" '') COMPREPLY=()
+    local COMP_CWORD=1 COMP_LINE="$1 " COMP_POINT=$(( ${#1} + 1 )) COMP_TYPE=9 COMP_KEY=9
+    "${spec%% *}" "$1" '' "$1" </dev/null >/dev/null 2>&1
+    builtin complete -p -- "$1" >/dev/null 2>&1
+}
+
+# Answers the line editor's questions about completions, see nb_server_ask in ncsh_bash.c. It runs in a copy of this
+# shell, so it knows its functions, variables and completions and can't change them.
+__ncsh_bash_complete_server() {
+    set +efuvx
+    trap - DEBUG ERR RETURN
+    IFS=$' \t\n'
+    local kind out n cur
+    local -a words replies
+    exec {out}>&1 >/dev/null 2>&1
+
+    # bash's own only works when bash itself calls the function
+    compopt() {
+        while (( $# )); do
+            case $1 in
+                -o) __ncsh_bash_opts+="$2 "; shift ;;
+                +o) __ncsh_bash_opts=${__ncsh_bash_opts// $2 / }; shift ;;
+                *) return 0 ;; # for another command
+            esac
+            shift
+        done
+    }
+
+    while IFS= read -r -d '' kind; do
+        replies=()
+        __ncsh_bash_flags=+
+        if [[ $kind == v ]]; then
+            IFS= read -r -d '' cur
+            mapfile -t replies < <(compgen -v -- "$cur")
+        else
+            IFS= read -r -d '' n
+            words=()
+            while (( n-- > 0 )); do
+                IFS= read -r -d '' cur
+                words+=("$cur")
+            done
+            IFS= read -r -d '' cur
+            IFS= read -r -d '' COMP_LINE
+            __ncsh_bash_complete "$cur"
+        fi
+        printf '%s\0' "$__ncsh_bash_flags" "${replies[@]}" '' >&"$out"
+    done
+}
+
+# complete $1 as the last of words. sets replies, and flags: f filenames, n no space after it, d complete files
+# instead, l the completions were loaded
+__ncsh_bash_complete() {
+    local cmd=${words[0]} spec func program try reply i
+    local -a args actions
+    COMP_WORDS=("${words[@]}")
+    COMP_CWORD=$(( ${#words[@]} - 1 ))
+    COMP_TYPE=9
+    COMP_KEY=9
+
+    if ! builtin complete -p -- "$cmd"; then
+        # an alias for only another command: its completions
+        if [[ -n ${BASH_ALIASES[$cmd]-} && ${BASH_ALIASES[$cmd]} != *[!A-Za-z0-9_./+-]* ]]; then
+            cmd=${BASH_ALIASES[$cmd]}
+            COMP_WORDS[0]=$cmd
+            COMP_LINE=$cmd${COMP_LINE#"${words[0]}"}
+        elif [[ $cmd == */* ]] && builtin complete -p -- "${cmd##*/}"; then
+            cmd=${cmd##*/}
+        fi
+    fi
+    COMP_POINT=${#COMP_LINE}
+
+    # a function that returns 124 changed the completions of the command (loaded them): start again
+    for try in 1 2 3; do
+        __ncsh_bash_opts=' '
+        func= program= actions=()
+        if ! spec=$(builtin complete -p -- "$cmd"); then
+            spec=$(builtin complete -p -D) || break
+        fi
+        eval "args=($spec)" # quoted by bash
+        for (( i = 1; i < ${#args[@]}; ++i )); do
+            case ${args[i]} in
+                -o) __ncsh_bash_opts+="${args[++i]} " ;;
+                -F) func=${args[++i]} ;;
+                -C) program=${args[++i]} ;;
+                -[AGWPSX]) actions+=("${args[i]}" "${args[++i]}") ;;
+                -[abcdefgjksuv]) actions+=("${args[i]}") ;;
+            esac
+        done
+
+        replies=()
+        COMPREPLY=()
+        [[ ${#actions[@]} -gt 0 ]] && mapfile -t replies < <(compgen "${actions[@]}" -- "$1")
+        if [[ -n $func ]]; then
+            "$func" "$cmd" "$1" "${COMP_WORDS[COMP_CWORD-1]}" </dev/null
+            if [[ $? == 124 ]]; then
+                [[ $spec == *' -D'* ]] && __ncsh_bash_flags+=l
+                replies=()
+                continue
+            fi
+        fi
+        if [[ -n $program ]]; then
+            mapfile -t -O "${#COMPREPLY[@]}" COMPREPLY < <(
+                export COMP_LINE COMP_POINT COMP_TYPE COMP_KEY
+                eval "$program"' "$cmd" "$1" "${COMP_WORDS[COMP_CWORD-1]}"' </dev/null)
+        fi
+        for reply in "${COMPREPLY[@]}"; do
+            [[ -n $reply ]] && replies+=("$reply")
+        done
+        break
+    done
+
+    if [[ $__ncsh_bash_opts == *' plusdirs '* || ( ${#replies[@]} == 0 && $__ncsh_bash_opts == *' dirnames '* ) ]]; then
+        mapfile -t -O "${#replies[@]}" replies < <(compgen -d -- "$1")
+        __ncsh_bash_opts+='filenames '
+    fi
+    [[ $__ncsh_bash_opts == *' filenames '* ]] && __ncsh_bash_flags+=f
+    [[ $__ncsh_bash_opts == *' nospace '* ]] && __ncsh_bash_flags+=n
+    if [[ ${#replies[@]} == 0 && ( -z $spec || $__ncsh_bash_opts == *default\ * ) ]]; then
+        __ncsh_bash_flags+=d
+    fi
+}
+
 # read a command into __ncsh_bash_line. returns 1 to stop the loop.
 __ncsh_bash_read() {
     __ncsh_bash_line=
@@ -113,16 +242,43 @@ __ncsh_bash_read() {
         builtin jobs -n
     fi
 
+    # completions that a tab loaded in the copy of this shell, so that they aren't loaded again for each prompt
+    if [[ -n ${__ncsh_bash_to_load-} ]]; then
+        while [[ $__ncsh_bash_to_load == *$'\x1e'* ]]; do
+            __ncsh_bash_load_completion "${__ncsh_bash_to_load##*$'\x1e'}"
+            __ncsh_bash_to_load=${__ncsh_bash_to_load%$'\x1e'*}
+        done
+        __ncsh_bash_to_load=
+        builtin jobs -n >/dev/null 2>&1
+    fi
+
     local rc
     __ncsh_bash_ret "$__ncsh_bash_status" # $? in the prompt
     __ncsh_bash_ps1=${PS1@P}
     __ncsh_bash_line=$(
-        NCSH_BASH_CMDS=$(compgen -A function -A alias -A builtin -A keyword) \
-        NCSH_BASH_PATH=$BASH \
-        NCSH_BASH_HISTEXPAND=${-//[^H]/} \
-        command "$__ncsh_bash_bin" readline --ps2 "${PS2@P}" -- "$__ncsh_bash_ps1"
+        # the server has to be a child of ncsh-bash, which ends it: exec makes this process ncsh-bash
+        { coproc __ncsh_bash_srv { __ncsh_bash_complete_server; }; } 2>/dev/null
+        export NCSH_BASH_CMDS=$(compgen -A function -A alias -A builtin -A keyword)
+        export NCSH_BASH_PATH=$BASH NCSH_BASH_HISTEXPAND=${-//[^H]/} NCSH_BASH_WORDBREAKS=${COMP_WORDBREAKS-}
+        export NCSH_BASH_TYPED=${__ncsh_bash_typed-}
+        # opened again: bash closes the descriptors of a coproc on exec
+        if [[ -n ${__ncsh_bash_srv_PID-} && -e /dev/fd/${__ncsh_bash_srv[0]} ]]; then
+            builtin exec "$__ncsh_bash_bin" readline --complete "$__ncsh_bash_srv_PID" --ps2 "${PS2@P}" \
+                -- "$__ncsh_bash_ps1" 3<"/dev/fd/${__ncsh_bash_srv[0]}" 4>"/dev/fd/${__ncsh_bash_srv[1]}"
+        fi
+        builtin exec "$__ncsh_bash_bin" readline --ps2 "${PS2@P}" -- "$__ncsh_bash_ps1"
     )
     rc=$?
+    # after the line: keys typed after it while a completion was running, and commands with completions to load
+    __ncsh_bash_typed=
+    if [[ $rc == 0 && $__ncsh_bash_line == *$'\n\x1f'* ]]; then
+        __ncsh_bash_typed=${__ncsh_bash_line##*$'\n\x1f'}
+        __ncsh_bash_line=${__ncsh_bash_line%$'\n\x1f'*}
+    fi
+    if [[ $rc == 0 && $__ncsh_bash_line == *$'\n\x1e'* ]]; then
+        __ncsh_bash_to_load=$'\x1e'${__ncsh_bash_line##*$'\n\x1e'}
+        __ncsh_bash_line=${__ncsh_bash_line%$'\n\x1e'*}
+    fi
     case $rc in
         0) ;;
         130) # Ctrl-C at the prompt

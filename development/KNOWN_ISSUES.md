@@ -88,7 +88,9 @@ Fix these before using ncsh as a login shell.
 - [x] Pasted tabs completed and ran other commands, pasted newlines removed history entries (ncsh too). Commands typed
   while another one runs waited for another Enter (ncsh too). `~/.bash_history` wasn't saved when the terminal was
   closed. `&` didn't print the job.
-- [ ] No programmable completion (git branches, options) and no completion of variables.
+- [x] No programmable completion (git branches, options) and no completion of variables. A copy of the user's bash
+  answers the line editor (`__ncsh_bash_complete_server`), `nb_split_command` splits the line like bash does.
+- [ ] Tab accepts ghost text first, so it hides completions. Several completions are only shown one by one.
 - [ ] `$_` is the last argument of the loop's own commands. A job that ends before the next prompt has no `Done` line.
 
 ## 7. Missing for a login shell

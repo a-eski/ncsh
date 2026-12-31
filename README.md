@@ -238,7 +238,7 @@ eval "$(ncsh-bash init bash)"
 
 What you get:
 * Ghost text autocompletions while typing, from ncsh history. Tab accepts the suggestion.
-* Tab completion for commands (PATH, functions, aliases, builtins) and paths when there is no suggestion.
+* Tab completion when there is no suggestion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long.
 * Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
 * z, using the same z database as ncsh.
 * Pasted text is inserted as it is, and runs when you press Enter.
@@ -255,7 +255,6 @@ Unfinished commands (open quotes, `if` without `fi`, heredocs) are detected with
 
 Limitations:
 * Requires bash 4.4+.
-* bash programmable completions (like git branch completion) aren't available, completions come from ncsh.
 * Multiline commands are kept in bash history but not in ncsh history (it stores one command per line).
 * Tools that hook bash's DEBUG trap to detect when a command starts (bash-preexec, atuin) also see the loop's own commands.
 * Background jobs that finish while a foreground command runs aren't reported.

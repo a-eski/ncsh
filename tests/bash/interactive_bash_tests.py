@@ -4,7 +4,7 @@
 What acceptance_tests/bash_acceptance_test_runner.rb can't do with tmux: pasted text, keys typed while a command runs,
 closing the terminal. Uses a temporary HOME.
 
-Usage: tests/bash/interactive_bash_tests.py [path to ncsh-bash]
+Usage: tests/bash/interactive_bash_tests.py [path to ncsh-bash] [names of tests, all without any]
 """
 
 import fcntl
@@ -16,6 +16,8 @@ import sys
 import tempfile
 import termios
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.dont_write_bytecode = True
@@ -43,7 +45,7 @@ class Bash(it.Shell):
 
     def output(self, line):
         """What a command prints, without the line itself and the next prompt."""
-        out = self.send(line, wait_for=PROMPT)
+        out = self.send(line, wait_for=PROMPT, timeout=3)
         out = out[out.find("\n") + 1:]
         return out[:out.rfind("\n") + 1]
 
@@ -146,11 +148,125 @@ def syntax_errors(sh, _):
     check("the next command", sh.output("echo fine"), "fine\n")
 
 
+# completion functions like those of programs, so that the tests don't need any installed
+COMPLETIONS = r"""
+_vcs() {
+    calls=$((calls + 1))
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    case ${COMP_WORDS[1]} in
+        checkout) COMPREPLY=($(compgen -W 'main feature/one feature/two' -- "$cur") $(compgen -W 'main' -- "$cur")) ;;
+        commit) COMPREPLY=($(compgen -W '--amend --all' -- "$cur")) ;;
+        nospace) compopt -o nospace; COMPREPLY=('key=') ;;
+        files) compopt -o filenames; mapfile -t COMPREPLY < <(compgen -f -- "${cur//\\/}") ;;
+        args) COMPREPLY=("args:$#:$1:$2:$3:$COMP_CWORD:${#COMP_WORDS[@]}:$COMP_LINE:$COMP_POINT") ;;
+        slow) command sleep 30; COMPREPLY=(never) ;;
+        wait) command sleep 0.5; COMPREPLY=(waited) ;;
+        noisy) echo noise; echo noise >&2; read -r x; COMPREPLY=(quiet) ;;
+        nothing) COMPREPLY=() ;;
+        *) COMPREPLY=($(compgen -W 'checkout commit' -- "$cur")) ;;
+    esac
+}
+complete -F _vcs vcs
+complete -W 'alpha beta' words
+complete -o default -F _vcs filesafter
+complete -C 'printf "%s\n" from-command #' runs
+_load() { loads=$((loads + 1)); [[ $1 == lazy ]] || return 1; complete -W 'loaded' lazy; return 124; }
+complete -o default -D -F _load
+vcs() { echo "vcs[$*]"; }; words() { echo "words[$*]"; }; runs() { echo "runs[$*]"; }; lazy() { echo "lazy[$*]"; }
+filesafter() { echo "filesafter[$*]"; }; other() { echo "other[$*]"; }
+alias v=vcs
+MY_UNIQUE_VAR=value
+"""
+
+
+def completion(sh, home):
+    with open(os.path.join(home, "a file"), "w"):
+        pass
+
+    def tab(line, tabs=1):
+        sh.drain()
+        os.write(sh.fd, line.encode() + b"\t" * tabs)
+        time.sleep(0.25)
+        out = sh.send("", wait_for=PROMPT, timeout=2)
+        return out[out.find("\n"):]
+
+    check("completion function", tab("vcs comm"), "\nvcs[commit]\n")
+    check("common part of options", tab("vcs commit --"), "\nvcs[commit --a]\n")
+    check("option", tab("vcs commit --am"), "\nvcs[commit --amend]\n")
+    check("common part of branches", tab("vcs checkout f"), "\nvcs[checkout feature/]\n")
+    check("tab again for the first one", tab("vcs checkout f", 2), "\nvcs[checkout feature/one]\n")
+    check("duplicates are removed", tab("vcs checkout m"), "\nvcs[checkout main]\n")
+    check("in a pipeline", tab("true && vcs checkout m"), "\nvcs[checkout main]\n")
+    check("in a command substitution", tab("echo $(vcs checkout m") + sh.send(")", wait_for=PROMPT),
+          "\nvcs[checkout main]\n")
+    check("an alias of the command", tab("v comm"), "\nvcs[commit]\n")
+    check("compopt -o nospace", tab("vcs nospace k") + tab("vcs nospace kx\x7f"), "\nvcs[nospace key=]\n")
+    check("compopt -o filenames escapes", tab("vcs files a\\ f"), "\nvcs[files a file]\n")
+    check("compopt -o filenames, a directory", tab("vcs files a_d"), "\nvcs[files a_directory/]\n")
+    check("arguments and variables of the function", tab("true; vcs args x"),
+          "args:3:vcs:x:args:2:3:vcs args x:10]\n")
+    check("output and input of the function", tab("vcs noisy q"), "\nvcs[noisy quiet]\n", absent=("noise",))
+    check("nothing to complete", tab("vcs nothing a_d"), "\nvcs[nothing a_d]\n")
+    check("-o default: files", tab("filesafter nothing a_d"), "\nfilesafter[nothing a_directory/]\n")
+    check("no completion for the command: files", tab("other a_d"), "\nother[a_directory/]\n")
+    check("complete -W", tab("words al"), "\nwords[alpha]\n")
+    check("complete -C", tab("runs f"), "\nruns[from-command]\n")
+
+    check("completion loaded on the first tab", tab("lazy lo"), "\nlazy[loaded]\n")
+    check("it stays loaded", sh.output("complete -p lazy"), "complete -W 'loaded' lazy\n")
+    before = sh.output("echo $loads")
+    tab("lazy lo")
+    check("loaded once", sh.output("echo $loads"), before)
+    check("completions run in a copy of the shell", repr(sh.output("echo calls=$calls")), "calls=\\n")
+
+    check("variable", tab("echo $MY_UNI"), "\nvalue\n")
+    check("variable in braces", tab("echo ${MY_UNI"), "\nvalue\n")
+    check("variable in quotes", tab('echo "a $MY_UNI') + sh.send('"', wait_for=PROMPT), "\na value")
+    check("variable set at the prompt", sh.output("NEW_AT_PROMPT=now") + tab("echo $NEW_AT"), "\nnow\n")
+    check("no variables in single quotes", tab("echo '$MY_UNI") + sh.send("'", wait_for=PROMPT), "$MY_UNI")
+
+    # a slow completion: keys wait for it, Ctrl-C ends it
+    sh.drain()
+    os.write(sh.fd, b"vcs wait w\t")
+    time.sleep(0.2)
+    os.write(sh.fd, b"XY\r")
+    out = sh.read_until(lambda t: "]\n" in t, 3)
+    check("keys typed while it completes", out, "\nvcs[wait waited XY]\n")
+    sh.drain()
+    os.write(sh.fd, b"v wait q\t")
+    time.sleep(0.2)
+    os.write(sh.fd, b"\recho second\recho third\recho fou")
+    out = sh.read_until(lambda t: "\nthird\n" in t and t.endswith("fou"), 4)
+    check("lines typed while it completes", out + sh.send("rth", wait_for=PROMPT), "\nvcs[wait waited]\n",
+          "\nsecond\n", "\nthird\n", "\nfourth\n")
+    sh.drain()
+    os.write(sh.fd, b"vcs slow \t")
+    time.sleep(0.3)
+    start = time.time()
+    sh.key(3, wait_for="$ ", timeout=3)
+    check("Ctrl-C ends a slow completion", sh.output("echo status=$?"), "status=130\n")
+    check("without waiting for it", "fast" if time.time() - start < 2 else "slow", "fast")
+    check("its programs too", os.popen(f"pgrep -s {os.getsid(sh.pid)} -x sleep; echo end").read(), "end",
+          absent=("\nend",))
+    check("completion after it", tab("vcs comm"), "\nvcs[commit]\n")
+    sh.output("set -u")
+    check("with set -u", tab("vcs comm"), "\nvcs[commit]\n")
+    sh.output("set +u; coproc cat")
+    check("with a coproc of yours", tab("vcs comm"), "\nvcs[commit]\n", absent=("warning",))
+    sh.output("kill $COPROC_PID")
+    sh.drain()
+    check("no processes are left", os.popen(f"pgrep -s {os.getsid(sh.pid)} -xc bash").read(), "2\n")
+
+
 def main():
-    with_shell(history, rc="HISTCONTROL=ignorespace")
-    for test in (editor, prompt_status, int_trap, background_jobs, syntax_errors):
-        with_shell(test)
-    with_shell(prompt_status, rc="PROMPT_COMMAND='true'")
+    warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
+    tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
+             (background_jobs, ""), (syntax_errors, ""), (completion, COMPLETIONS),
+             (prompt_status, "PROMPT_COMMAND='true'")]
+    only = sys.argv[2:]
+    with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting
+        for result in [pool.submit(with_shell, *t) for t in tests if not only or t[0].__name__ in only]:
+            result.result()
     print(f"ncsh-bash interactive tests: {it.passed} passed, {it.failed} failed")
     return 0 if it.failed == 0 else 1
 
