@@ -68,9 +68,10 @@ Fix these before using ncsh as a login shell.
 
 ## 5. History and ncshrc
 
-- [ ] The history of other sessions is lost: `cleanup` rewrites the file from what this shell loaded, over what other
-  `ncsh` and `ncsh-bash` sessions added.
-- [ ] Nothing is saved when the terminal is closed (`SIGHUP`).
+- [x] The history of other sessions was lost: `cleanup` rewrote the file from what this shell loaded, over what other
+  `ncsh` and `ncsh-bash` sessions added. Commands are appended as they're run now, `history clean` and `history rm`
+  change the lines that are in the file (`src/io/history.c`).
+- [x] Nothing was saved when the terminal was closed (`SIGHUP`).
 - [ ] `history_join_lines` saves commands that don't run: a newline after `f()` or a `case` pattern becomes `;`, and lines
   after a `#` comment are joined to it. (from the code review, not rerun)
 - [ ] `PATH+=":$HOME/bin"` in ncshrc adds a broken entry: `rc_translate_line` quotes everything after `PATH+=`. (from the

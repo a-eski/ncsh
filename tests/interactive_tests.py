@@ -201,6 +201,88 @@ def ctrl_c_tests():
     check("Ctrl-C with a trap for INT continues a list", trapped_list[0], "SECOND")
 
 
+def history_tests():
+    """The history file is shared: a session only adds its own commands to it, as they're run."""
+    home = tempfile.mkdtemp(prefix="ncsh-history-")
+    path = os.path.join(home, ".config", "ncsh", "ncsh_history")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as f:
+        f.write("echo old\necho old\necho other\n")
+
+    def saved():
+        with open(path) as f:
+            return f.read()
+
+    shells = []
+
+    def shell():
+        shells.append(Shell(home))
+        return shells[-1]
+
+    try:
+        first, second = shell(), shell()
+        first.send("echo from first")
+        check("a command is saved when it's run", saved(), "echo other\necho from first\n")
+        second.send("echo from second")
+        with open(path, "a") as f:  # like ncsh-bash
+            f.write("echo from bash\n")
+        everything = "echo old\necho old\necho other\necho from first\necho from second\necho from bash\n"
+        for sh in (first, second):
+            os.write(sh.fd, b"exit\r")
+            sh.read_until(lambda t: "exit" in t[t.find("\n"):], 3)
+        check("exit keeps the commands of other sessions", saved(), everything)
+
+        sh = shell()
+        sh.send("echo twice")
+        sh.send("echo twice")
+        check("a repeated command is saved once", saved(), "echo twice\n", absent=("echo twice\necho twice",))
+        sh.send("cat <<EOF", wait_for=CONTINUATION)
+        sh.send("in the here-document", wait_for=CONTINUATION)
+        sh.send("EOF")
+        check("lines of a here-document aren't saved as commands", saved(), absent=("in the here-document", "EOF"))
+        sh.send("eval 'echo in eval'")
+        check("a command in eval isn't saved", saved(), "eval 'echo in eval'\n", absent=("\necho in eval",))
+        sh.send("fi")
+        check("a syntax error is saved", saved(), "\nfi\n")
+        check("history add", sh.send("history add 'echo added'; echo status=$?"), "status=0")
+        check("history add is saved", saved(), "\necho added\n")
+
+        # the terminal is closed while a command runs
+        sh.drain()
+        os.write(sh.fd, b"sleep 5 # closed\r")
+        time.sleep(0.4)
+        os.kill(sh.pid, signal.SIGKILL)
+        check("a command is saved before it ends", saved(), "sleep 5 # closed\n")
+
+        # clean and rm change the file, which has more than this session loaded
+        sh = shell()
+        with open(path, "a") as f:
+            f.write("echo added later\necho from first\n")
+        check("a command after history clean", sh.send("history clean; echo still here"), "\nstill here")
+        text = saved()
+        check("history clean keeps other sessions' commands", text, "echo added later\n")
+        check("history clean removes duplicates", str([text.count(c + "\n") for c in ("echo old", "echo from first")]),
+              "[1, 1]")
+        check("history clean reloads", sh.send("history"), "echo added later\n")
+        with open(path, "a") as f:
+            f.write("echo added last\n")
+        sh.send("history rm 'echo from second'")
+        text = saved()
+        check("history rm", text, "echo added last\n", "echo from first\n", absent=("\necho from second\n",))
+        out = sh.send("history")
+        check("history rm removes it from this session", out, "echo from first\n", "echo added last\n",
+              absent=("\necho from second\n",))
+        check("history rm of what isn't there", sh.send("history rm nothing"), "was not found")
+        check("the shell still works", sh.send("history count; echo fine"), "fine")
+        check("permissions of the history file", oct(os.stat(path).st_mode & 0o777), "0o600")
+        check("nothing else is left next to it", str([n for n in os.listdir(os.path.dirname(path)) if "ncsh_history" in n]),
+              "['ncsh_history']")
+    finally:
+        for sh in shells:
+            sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -305,6 +387,7 @@ def main():
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
+    history_tests()
     ctrl_c_tests()
 
     print(f"interactive tests: {passed} passed, {failed} failed")

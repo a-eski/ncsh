@@ -310,16 +310,12 @@ static int builtins_history(Str* restrict strs)
     if (args && args[1].value && !args[2].value) {
         // history add
         if (estrcmp(*args, Str_Lit(NCSH_HISTORY_ADD))) {
-            return bestlineHistoryAdd(args[1].value) == EXIT_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE_CONTINUE;
+            return bestlineHistoryAddSave(args[1].value);
         }
         // history rm/remove
         else if (estrcmp(*args, Str_Lit(NCSH_HISTORY_RM)) ||
                  estrcmp(*args, Str_Lit(NCSH_HISTORY_REMOVE))) {
-            if (args[1].length > INT_MAX) {
-                tty_print("ncsh history: unable to remove entry, length was too long for conversion.\n");
-                return EXIT_FAILURE_CONTINUE;
-            }
-            return bestlineHistoryRemove(args[1].value, (int)args[1].length);
+            return bestlineHistoryRemove(args[1].value);
         }
     }
 

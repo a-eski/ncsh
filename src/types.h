@@ -152,6 +152,8 @@ typedef struct Shell {
     char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
+    // called once, when the command that was read at the prompt is complete and about to run. NULL otherwise
+    void (*before_run)(struct Shell* restrict shell, Arena scratch);
 
     // parameters
     Str name;            // $0: the script, the name after ncsh -c CMD, or ncsh

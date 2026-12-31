@@ -45,6 +45,7 @@
 #include "../eskilib/str.h"
 #include "../io/ac.h"
 #include "../io/bestline.h"
+#include "../io/history.h"
 #include "../ttyio/ttyio.h"
 #include "../z/z.h"
 #include "ncsh_bash_init.h" // generated from src/bash/ncsh.bash by the makefile
@@ -59,9 +60,6 @@
 
 #define NB_HINT_COLOR "\033[35m"       /* magenta foreground, same as ncsh */
 #define NB_HINT_COLOR_RESET "\033[39m" /* reset foreground */
-
-/* rewrite the history file from the in memory history once it grows past this size */
-#define NB_HISTORY_COMPACT_BYTES (512 * 1024)
 
 #define NB_MAX_COMPLETIONS 256
 
@@ -725,41 +723,13 @@ static bool nb_needs_more_input(const char* cmd)
 
 /* nb_history_append
  * Append a command to the ncsh history file shared with ncsh.
- * Appends instead of rewriting so commands from other open shells aren't lost.
  * Multiline commands aren't saved since the history file is one command per line.
  */
-static void nb_history_append(const char* cmd, const char* last_entry)
+static void nb_history_append(const char* cmd)
 {
-    char* file = shell.config.history_file.value;
-    if (!file || !*cmd || *cmd == ' ' || strchr(cmd, '\n') || (last_entry && !strcmp(cmd, last_entry))) {
-        return;
+    if (*cmd != ' ') { // like HISTCONTROL=ignorespace
+        history_file_append(shell.config.history_file.value, cmd);
     }
-
-    size_t len = strlen(cmd);
-    char* line = arena_malloc(&shell.scratch, len + 2, char);
-    memcpy(line, cmd, len);
-    line[len] = '\n';
-
-    int fd = open(file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return;
-    }
-    (void)nb_write_all(fd, line, len + 1);
-
-    struct stat sb;
-    bool compact = !fstat(fd, &sb) && sb.st_size > NB_HISTORY_COMPACT_BYTES;
-    if (compact && flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        // keep the most recent entries (what is loaded in memory) and drop the rest
-        bestlineHistoryAdd(cmd);
-        char tmp[PATH_MAX];
-        int n = snprintf(tmp, sizeof(tmp), "%s.%d.tmp", file, (int)getpid());
-        if (n > 0 && (size_t)n < sizeof(tmp) && !bestlineHistorySave(tmp)) {
-            if (rename(tmp, file) == -1) {
-                remove(tmp);
-            }
-        }
-    }
-    close(fd);
 }
 
 /* history add [--] CMD: add a command to ncsh history */
@@ -783,11 +753,7 @@ static int nb_history(int argc, char** argv, char** envp)
     if (!nb_init(envp)) {
         return NB_EXIT_ERROR;
     }
-    if (shell.config.history_file.value) {
-        bestlineHistoryLoad(shell.config.history_file.value);
-    }
-    unsigned count = bestlineHistoryCount();
-    nb_history_append(argv[i], count ? bestlineHistory()[count - 1] : NULL);
+    nb_history_append(argv[i]);
     return NB_EXIT_OK;
 }
 
@@ -846,12 +812,6 @@ static int nb_readline(int argc, char** argv, char** envp)
     if (shell.config.history_file.value) {
         bestlineHistoryLoad(shell.config.history_file.value);
     }
-    unsigned history_count = bestlineHistoryCount();
-    char* last_entry = NULL;
-    if (history_count) {
-        char* last = bestlineHistory()[history_count - 1];
-        last_entry = nb_strndup(last, strlen(last), &shell.arena);
-    }
 
     char* prompt = nb_prompt_prepare(ps1, out_fd, &shell.arena);
     char* line = bestlineRaw(prompt, in_fd, out_fd);
@@ -891,7 +851,7 @@ static int nb_readline(int argc, char** argv, char** envp)
     // with history expansion on, bash may rewrite lines containing !, it adds the expanded line with history add
     char* histexpand = getenv("NCSH_BASH_HISTEXPAND");
     if (!(histexpand && *histexpand && strchr(cmd, '!'))) {
-        nb_history_append(cmd, last_entry);
+        nb_history_append(cmd);
     }
     free(cmd);
     return rv;

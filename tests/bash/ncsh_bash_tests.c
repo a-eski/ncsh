@@ -354,8 +354,8 @@ static size_t history_lines(char* lines[], size_t max)
 void history_append_test(void)
 {
     remove(history_file);
-    nb_history_append("echo one", NULL);
-    nb_history_append("echo two", "echo one");
+    nb_history_append("echo one");
+    nb_history_append("echo two");
     char* lines[8];
     eassert(history_lines(lines, 8) == 2);
     eassert(!strcmp(lines[0], "echo one"));
@@ -365,11 +365,11 @@ void history_append_test(void)
 void history_append_skips_test(void)
 {
     remove(history_file);
-    nb_history_append("echo one", NULL);
-    nb_history_append("echo one", "echo one");     // same as the last entry
-    nb_history_append(" secret", "echo one");      // leading space, like HISTCONTROL=ignorespace
-    nb_history_append("for i in 1\ndo", "echo one"); // multiline, history is one command per line
-    nb_history_append("", "echo one");
+    nb_history_append("echo one");
+    nb_history_append("echo one");     // same as the last entry
+    nb_history_append(" secret");      // leading space, like HISTCONTROL=ignorespace
+    nb_history_append("for i in 1\ndo"); // multiline, history is one command per line
+    nb_history_append("");
     char* lines[8];
     eassert(history_lines(lines, 8) == 1);
     eassert(!strcmp(lines[0], "echo one"));
@@ -387,11 +387,11 @@ void history_compacts_large_file_test(void)
 
     history_reset();
     bestlineHistoryLoad(history_file);
-    nb_history_append("echo newest", NULL);
+    nb_history_append("echo newest");
 
     struct stat sb;
     eassert(!stat(history_file, &sb));
-    eassert(sb.st_size < NB_HISTORY_COMPACT_BYTES);
+    eassert(sb.st_size < HISTORY_FILE_MAX_BYTES);
 
     char* lines[2048];
     size_t count = history_lines(lines, 2048);

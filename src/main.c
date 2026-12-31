@@ -23,7 +23,7 @@
 #include "io/prompt.h"
 #include "io/bestline.h"
 #include "io/bestout.h"
-#include "io/hashset.h"
+#include "io/history.h"
 #include "ttyio/ttyio.h"
 #include "debug.h"
 #include "arena.h"
@@ -111,80 +111,44 @@ char *hints(const char *buf, const char **ansi1, const char **ansi2)
     return NULL;
 }
 
-void history_clean(char** history, unsigned count)
+/* Load the history file again after lines were removed from it. It has all commands of this session. */
+static void history_reload()
 {
-    if (!history || !count)
-        return;
-
-    tty_print("ncsh history: starting to clean history with %u entries.\n", count);
-
-    bestlineHistorySave(conf_->history_file.value);
-
-    Hashset hset = {0};
-    hashset_malloc(0, input_->scratch, &hset);
-
-    FILE* file = fopen(conf_->history_file.value, "w");
-    if (!file) {
-        tty_perror("ncsh: Could not open .ncsh_history file to clean history");
-        return;
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        if (!history[i] || !*history[i]) {
-            continue;
-        }
-
-        Str entry = Str_Get(history[i]);
-        if (!hashset_exists(entry.value, &hset)) {
-            hashset_set(entry, input_->scratch, &hset);
-
-            if (!fputs(entry.value, file)) {
-                tty_perror("ncsh history: Error writing to file");
-                fclose(file);
-                return;
-            }
-            if (!fputc('\n', file)) {
-                tty_perror("ncsh history: Error writing to file");
-                fclose(file);
-                return;
-            }
-        }
-    }
-
-    fclose(file);
-
+    bestlineHistoryFree(); // loading an empty file doesn't
     bestlineHistoryLoad(conf_->history_file.value);
+}
+
+void history_clean()
+{
+    tty_print("ncsh history: starting to clean history with %u entries.\n", bestlineHistoryCount());
+    if (!history_file_clean(conf_->history_file.value, NULL, NULL)) {
+        tty_perror("ncsh history: could not clean the history file");
+        return;
+    }
+    history_reload();
     tty_print("ncsh history: finished cleaning history, history now has %u entries.\n", bestlineHistoryCount());
 }
 
-// clean history first so there is just 1 entry to remove after (if the entry is found).
-void history_remove(const char* rm, int n, char** history, unsigned count)
+void history_remove(const char* rm)
 {
-    assert(rm); assert(n); assert(history); assert(count);
-
-    Str s = *estrdup(&Str((char*)rm, (size_t)n), arena_);
-
-    history_clean(history, count);
-
-    char **h = bestlineHistory(); // get the reloaded history
-    for (size_t i = 0; i < bestlineHistoryCount(); ++i) {
-        if (estrcmp(Str_Get(h[i]), s)) {
-            free(h[i]);
-            h[i] = NULL;
-            if (i + 1 == count || !count) {
-                return;
-            }
-
-            for (size_t j = i; j < count - 1; ++j) {
-                h[i] = h[i + 1];
-            }
-            bestlineHistoryCountDecrement();
-            tty_print("ncsh history: removed entry: %s\n", s.value);
-            return;
-        }
+    assert(rm);
+    bool found;
+    if (!history_file_clean(conf_->history_file.value, rm, &found)) {
+        tty_perror("ncsh history: could not change the history file");
+        return;
     }
+    history_reload();
+    if (found) {
+        tty_print("ncsh history: removed entry: %s\n", rm);
+    }
+    else {
+        tty_print("ncsh history: entry to remove '%s' was not found\n", rm);
+    }
+}
 
-    tty_print("ncsh history: entry to remove '%s' was not found\n", s.value);
+void history_add(const char* command)
+{
+    history_file_append(conf_->history_file.value, command);
 }
 
 /* hooks into bestline history loading to populate trie used for autocompletions */
@@ -284,6 +248,20 @@ static char* history_join_lines(const char* restrict text, bool* restrict joinab
     }
     out[n] = 0;
     return out;
+}
+
+/* history_save
+ * Add the command that was read to the history file. Called before it runs (see before_run), so that it's saved when the
+ * terminal is closed, or exec replaces the shell, while it runs.
+ */
+static void history_save(Shell* restrict shell, Arena scratch)
+{
+    bool joinable = true;
+    const char* text = shell->input.buffer;
+    if (strchr(text, '\n')) {
+        text = history_join_lines(text, &joinable, &scratch);
+    }
+    history_file_append(shell->config.history_file.value, text);
 }
 
 /* rc_translate_line
@@ -452,6 +430,7 @@ static bool init(Shell* restrict shell, char** restrict envp)
     bestlineHistoryLoad(shell->config.history_file.value);
     bestlineSetOnHistoryCleanCallback(history_clean);
     bestlineSetOnHistoryRemoveCallback(history_remove);
+    bestlineSetOnHistoryAddCallback(history_add);
 
     rc_run(shell);
     shell->arena = *arena_;
@@ -461,9 +440,6 @@ static bool init(Shell* restrict shell, char** restrict envp)
 
 static void cleanup(Shell* restrict shell)
 {
-    if (shell->config.history_file.value) {
-        bestlineHistorySave(shell->config.history_file.value);
-    }
     if (shell->input.buffer) {
         free(shell->input.buffer);
     }
@@ -797,6 +773,7 @@ int main(int argc, char** argv, char** envp)
 
         shell.input.pos = strlen(shell.input.buffer) + 1;
 
+        shell.before_run = history_save;
         int command_result = interpreter_run(&shell, shell.scratch);
         while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
             char* more = bestline("> ");
@@ -825,6 +802,10 @@ int main(int argc, char** argv, char** envp)
             shell.input.buffer = joined;
             shell.input.pos = len + more_len + 2;
             command_result = interpreter_run(&shell, shell.scratch);
+        }
+        if (shell.before_run) { // nothing ran: a syntax error
+            shell.before_run = NULL;
+            history_save(&shell, shell.scratch);
         }
         if (command_result == EXIT_FAILURE) {
             rv = EXIT_FAILURE;

@@ -265,6 +265,7 @@ static bestlineCompletionCallback *completionCallback;
 static bestlineOnHistoryLoadedCallback *onHistoryLoadedCallback;
 static bestlineHistoryCleanCallback *historyCleanCallback;
 static bestlineHistoryRemoveCallback *historyRemoveCallback;
+static bestlineHistoryAddCallback *historyAddCallback;
 
 static void bestlineAtExit(void);
 static void bestlineRefreshLine(struct bestlineState *);
@@ -3800,11 +3801,6 @@ unsigned bestlineHistoryCount()
     return historylen;
 }
 
-void bestlineHistoryCountDecrement()
-{
-    --historylen;
-}
-
 char **bestlineHistory()
 {
     return bl_history;
@@ -3813,14 +3809,23 @@ char **bestlineHistory()
 int bestlineHistoryClean()
 {
     if (historyCleanCallback)
-        historyCleanCallback(bl_history, historylen);
+        historyCleanCallback();
     return 0;
 }
 
-int bestlineHistoryRemove(const char * rm, int n)
+int bestlineHistoryRemove(const char * rm)
 {
     if (historyRemoveCallback)
-        historyRemoveCallback(rm, n, bl_history, historylen);
+        historyRemoveCallback(rm);
+    return 0;
+}
+
+/* add to the history and, with a callback for it, to the history file */
+int bestlineHistoryAddSave(const char * line)
+{
+    bestlineHistoryAdd(line);
+    if (historyAddCallback)
+        historyAddCallback(line);
     return 0;
 }
 
@@ -4031,6 +4036,10 @@ void bestlineSetOnHistoryCleanCallback(bestlineHistoryCleanCallback *fn) {
 
 void bestlineSetOnHistoryRemoveCallback(bestlineHistoryRemoveCallback *fn) {
     historyRemoveCallback = fn;
+}
+
+void bestlineSetOnHistoryAddCallback(bestlineHistoryAddCallback *fn) {
+    historyAddCallback = fn;
 }
 
 /**

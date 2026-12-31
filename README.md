@@ -60,6 +60,8 @@ history count
 history clean
 ```
 
+Commands are added to the history file as they're run, so sessions that are open at the same time (ncsh and ncsh-bash) don't overwrite each other's. A session sees the commands of others when it starts, or after `history clean` or `history rm`. When the file gets larger than 512 KB the last 1024 commands are kept. Commands that can't be saved as one line, like those with a here-document, aren't in the file.
+
 ### z? What is z?
 
 The z command is a better cd command.

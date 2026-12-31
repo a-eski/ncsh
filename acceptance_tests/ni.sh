@@ -1,7 +1,7 @@
 #!/bin/env bash
 
 rm t.txt t2.txt t3.txt t4.txt
-rm _z_database.bin ncsh_history_test
+rm _z_database.bin .ncsh_history_test
 set -e
 
 echo "COMPILING NONINTERACTIVE ACCEPTANCE TESTS"
@@ -12,4 +12,4 @@ echo "STARING NONINTERACTIVE ACCEPTANCE TESTS"
 make clean
 
 set +e
-rm _z_database.bin ncsh_history_test
+rm _z_database.bin .ncsh_history_test
