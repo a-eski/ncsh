@@ -16,16 +16,19 @@
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
+#include "interpreter/builtins.h"
 #include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
 #include "interpreter/script.h"
 #include "io/ac.h"
+#include "io/complete.h"
 #include "io/prompt.h"
 #include "io/bestline.h"
 #include "io/bestout.h"
 #include "io/history.h"
 #include "ttyio/ttyio.h"
 #include "debug.h"
+#include "alias.h"
 #include "arena.h"
 #include "conf.h"
 #include "defines.h"
@@ -60,28 +63,60 @@ static bool arena_init(Shell* restrict shell)
     return arena_reserve(&shell->arena, arena_capacity) && arena_reserve(&shell->scratch, scratch_capacity);
 }
 
+static Shell* shell_; // for tab completion
+
+static void complete_name(const char* name, const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    if (!strncmp(name, start, len)) {
+        complete_candidate_add(c, name, strlen(name), false, a);
+    }
+}
+
+static void complete_commands(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    const char* name;
+    for (size_t i = 0; (name = exec_name(shell_, i)); ++i) {
+        complete_name(name, start, len, c, a);
+    }
+    for (size_t i = 0; (name = builtins_name(i)); ++i) {
+        if (builtins_is(Str_Get((char*)name))) { // not disabled
+            complete_name(name, start, len, c, a);
+        }
+    }
+    for (size_t i = 0; (name = alias_name(i)); ++i) {
+        complete_name(name, start, len, c, a);
+    }
+}
+
+extern char** environ;
+
+static void complete_variable_names(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    for (size_t i = 0; i < shell_->vars->capacity; ++i) {
+        Var_Entry* entry = shell_->vars->slots[i];
+        if (entry && entry->var.type != V_EMPTY) {
+            complete_name(entry->name.value, start, len, c, a);
+        }
+    }
+    for (char** env = environ; *env; ++env) {
+        const char* end = strchr(*env, '=');
+        if (end && (size_t)(end - *env) >= len && !strncmp(*env, start, len)) {
+            complete_candidate_add(c, *env, (size_t)(end - *env), false, a);
+        }
+    }
+}
+
+/* tab: complete a command, a variable or a path */
 void completion(const char *buf, int pos, bestlineCompletions *lc)
 {
-    if (pos <= 0 || !buf) {
+    if (!buf || pos < 0) {
         return;
     }
 
-    uint8_t ac_matches_count =
-        ac_first((char*)buf, input_->current_autocompletion, input_->autocompletions_tree, *input_->scratch);
-
-    if (!ac_matches_count) {
-        if (input_->current_autocompletion[0] == '\0') {
-            return;
-        }
-        input_->current_autocompletion[0] = '\0';
-        input_->current_autocompletion_len = 0;
-        return;
-    }
-
-    if (input_->current_autocompletion) {
-        Str* completion = estrcat(&Str((char*)buf, (size_t)(pos + 1)), &Str_Get(input_->current_autocompletion), input_->scratch);
-        bestlineAddCompletion(lc, completion->value);
-    }
+    static const char* const dir_commands[] = {"cd", "z", "rmdir", NULL};
+    static const Completion_Source source = {
+        .commands = complete_commands, .variables = complete_variable_names, .dir_commands = dir_commands};
+    complete_line(buf, (size_t)pos, &source, lc, *input_->scratch);
 }
 
 char *hints(const char *buf, const char **ansi1, const char **ansi2)
@@ -420,6 +455,7 @@ static bool init(Shell* restrict shell, char** restrict envp)
         return false;
     }
 
+    shell_ = shell;
     input_ = &shell->input;
     input_->scratch = &shell->scratch;
     arena_ = &shell->arena;

@@ -244,6 +244,7 @@ struct bestlineState {
     char seq[2][16]; /* keystroke history for yanking code */
     char final; /* set to true on last update */
     char dirty; /* if an update was squashed */
+    char hinted; /* if a hint is shown after the line */
     struct abuf full; /* used for multiline mode */
 };
 
@@ -2712,8 +2713,10 @@ StartOver:
         t = Max(0, t);
         x += t;
     }
+    l->hinted = 0;
     if (!l->final && (hint = bestlineRefreshHints(l))) {
         if (GetMonospaceWidth(hint, strlen(hint), 0) < xn - x) {
+            l->hinted = 1;
             if (cx < 0) {
                 cx = x;
             }
@@ -2905,6 +2908,43 @@ static void bestlineEditLeftWord(struct bestlineState *l) {
 static void bestlineEditRightWord(struct bestlineState *l) {
     l->pos = ForwardWord(l, l->pos);
     bestlineRefreshLine(l);
+}
+
+/* Insert the hint that's shown after the line, or only its first word.
+ * Returns 0 when there isn't one or the cursor isn't at the end of the line. */
+static int bestlineAcceptHint(struct bestlineState *l, int word) {
+    char *hint;
+    size_t n, end;
+    const char *ansi1 = 0, *ansi2 = 0;
+    if (l->pos != l->len || !l->hinted || !(hint = hintsCallback(l->buf, &ansi1, &ansi2)))
+        return 0;
+    n = strlen(hint);
+    if (n && bestlineGrow(l, l->len + n + 1)) {
+        memcpy(l->buf + l->len, hint, n + 1);
+        l->len += n;
+        end = word ? ForwardWord(l, l->pos) : l->len;
+        l->pos = l->len = end;
+        l->buf[end] = 0;
+        bestlineRefreshLine(l);
+    }
+    if (freeHintsCallback)
+        freeHintsCallback(hint);
+    return n > 0;
+}
+
+static void bestlineEditRightOrHint(struct bestlineState *l) {
+    if (!bestlineAcceptHint(l, 0))
+        bestlineEditRight(l);
+}
+
+static void bestlineEditEndOrHint(struct bestlineState *l) {
+    if (!bestlineAcceptHint(l, 0))
+        bestlineEditEnd(l);
+}
+
+static void bestlineEditRightWordOrHint(struct bestlineState *l) {
+    if (!bestlineAcceptHint(l, 1))
+        bestlineEditRightWord(l);
 }
 
 static void bestlineEditLeftExpr(struct bestlineState *l) {
@@ -3522,14 +3562,14 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
         }
         switch (seq[0]) {
             Case(Ctrl('P'), bestlineEditUp(&l));
-            Case(Ctrl('E'), bestlineEditEnd(&l));
+            Case(Ctrl('E'), bestlineEditEndOrHint(&l));
             Case(Ctrl('N'), bestlineEditDown(&l));
             Case(Ctrl('A'), bestlineEditHome(&l));
             Case(Ctrl('B'), bestlineEditLeft(&l));
             Case(Ctrl('@'), bestlineEditMark(&l));
             Case(Ctrl('Y'), bestlineEditYank(&l));
             Case(Ctrl('Q'), bestlineEditCtrlq(&l));
-            Case(Ctrl('F'), bestlineEditRight(&l));
+            Case(Ctrl('F'), bestlineEditRightOrHint(&l));
             Case(Ctrl('\\'), bestlineEditQuit());
             Case(Ctrl('S'), bestlineEditPause(&l));
             Case(Ctrl('?'), bestlineEditRubout(&l));
@@ -3629,7 +3669,7 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                 Case('_', bestlineEditLastArg(&l));
                 Case('\\', bestlineEditSqueeze(&l));
                 Case('b', bestlineEditLeftWord(&l));
-                Case('f', bestlineEditRightWord(&l));
+                Case('f', bestlineEditRightWordOrHint(&l));
                 Case('h', bestlineEditRuboutWord(&l));
                 Case('d', bestlineEditDeleteWord(&l));
                 Case('l', bestlineEditLowercaseWord(&l));
@@ -3650,7 +3690,7 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                 }
                 if (nread == 6 && !memcmp(seq, "\033[1;", 4)) { /* arrows, home and end with shift, alt, ctrl */
                     if (seq[4] >= '3' && seq[5] == 'C') {
-                        bestlineEditRightWord(&l);
+                        bestlineEditRightWordOrHint(&l);
                         break;
                     }
                     if (seq[4] >= '3' && seq[5] == 'D') {
@@ -3669,7 +3709,7 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                         switch (seq[2]) {
                             Case('1', bestlineEditHome(&l)); /* \e[1~ */
                             Case('3', bestlineEditDelete(&l)); /* \e[3~ */
-                            Case('4', bestlineEditEnd(&l)); /* \e[4~ */
+                            Case('4', bestlineEditEndOrHint(&l)); /* \e[4~ */
                         default:
                             break;
                         }
@@ -3678,10 +3718,10 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                     switch (seq[2]) {
                         Case('A', bestlineEditUp(&l));
                         Case('B', bestlineEditDown(&l));
-                        Case('C', bestlineEditRight(&l));
+                        Case('C', bestlineEditRightOrHint(&l));
                         Case('D', bestlineEditLeft(&l));
                         Case('H', bestlineEditHome(&l));
-                        Case('F', bestlineEditEnd(&l));
+                        Case('F', bestlineEditEndOrHint(&l));
                     default:
                         break;
                     }
@@ -3693,10 +3733,10 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
                 switch (seq[2]) {
                     Case('A', bestlineEditUp(&l));
                     Case('B', bestlineEditDown(&l));
-                    Case('C', bestlineEditRight(&l));
+                    Case('C', bestlineEditRightOrHint(&l));
                     Case('D', bestlineEditLeft(&l));
                     Case('H', bestlineEditHome(&l));
-                    Case('F', bestlineEditEnd(&l));
+                    Case('F', bestlineEditEndOrHint(&l));
                 default:
                     break;
                 }

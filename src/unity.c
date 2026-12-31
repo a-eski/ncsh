@@ -42,6 +42,7 @@
 
 #include "io/bestline.c"
 #include "io/ac.c"
+#include "io/complete.c"
 #include "io/hashset.c"
 #include "io/history.c"
 #include "io/prompt.c"

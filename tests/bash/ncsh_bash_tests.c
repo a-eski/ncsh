@@ -175,12 +175,11 @@ void needs_more_input_extglob_test(void)
 
 /* completion tests, run in test_dir */
 
-void completion_accepts_hint_test(void)
+void completion_ignores_hint_test(void)
 {
     ac_add("git status", sizeof("git status"), ac_tree, &shell.arena);
     bestlineCompletions lc = complete("git st");
-    eassert(lc.len == 1);
-    eassert(!strcmp(lc.cvec[0], "git status"));
+    eassert(lc.len == 0);
     bestlineFreeCompletions(&lc);
 }
 
@@ -350,7 +349,7 @@ void split_command_test(void)
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         Arena scratch = shell.scratch;
         size_t len = strlen(cases[i].line);
-        Command_Line c = nb_split_command(cases[i].line, len, &scratch);
+        Command_Line c = complete_split_command(cases[i].line, len, NULL, &scratch);
         char words[256] = "";
         for (size_t w = 0; w < c.count; ++w) {
             strcat(words, "<");
@@ -727,7 +726,7 @@ int main(void)
     etest_run(needs_more_input_syntax_error_is_not_incomplete_test);
     etest_run(needs_more_input_extglob_test);
 
-    etest_run(completion_accepts_hint_test);
+    etest_run(completion_ignores_hint_test);
     etest_run(completion_hint_not_used_when_cursor_not_at_end_test);
     etest_run(completion_single_file_test);
     etest_run(completion_directory_gets_slash_test);

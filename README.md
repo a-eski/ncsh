@@ -7,7 +7,7 @@ The goal is to build a shell with modern features and experience and as close to
 ## Features
 
 * Autocompletions as you type: autocompletions based on history and weight.
-* Ctrl+A or Tab shows all autocompletions: view available options by pressing tab and cycle through with up/down keys and select with enter.
+* Tab completes commands, paths and variables.
 * History: command history tracked and can be cycled through using up/down keys.
 * Manipulate input: home, end, CTRL+W to delete word, CTRL+U to delete line, etc.
 * z: a native autojump/z-oxide/z command builtin.
@@ -21,9 +21,9 @@ A lot of controls will feel familar to GNU readline applications like Bash.
 * Up/down arrow keys move through your history
 * home/end go to start and end of the line
 * Ctrl+W deletes a word, Ctrl+U deletes the entire line
-* If an autocompletion is visible and you are at the end of the line, right arrow will complete the autocompletion. Will add functionality to be able to switch this to tab
+* If an autocompletion is visible and you are at the end of the line, right arrow or end (Ctrl+F, Ctrl+E) accepts it, and Ctrl+right (Alt+F) accepts its next word.
 * Backspace and delete work as expected.
-* Tab will show you all possible completions for your current input. Use up and down arrow to scroll through, then enter to select the completion.
+* Tab completes the command, path or variable at the cursor, press it again for the next one.
 
 ### History
 
@@ -237,8 +237,8 @@ eval "$(ncsh-bash init bash)"
 ```
 
 What you get:
-* Ghost text autocompletions while typing, from ncsh history. Tab accepts the suggestion.
-* Tab completion when there is no suggestion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long.
+* Ghost text autocompletions while typing, from ncsh history. Right arrow or end accepts the suggestion, Ctrl+right only its next word.
+* Tab completion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long.
 * Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
 * z, using the same z database as ncsh.
 * Pasted text is inserted as it is, and runs when you press Enter.
@@ -274,7 +274,6 @@ Please see COMPILE.md.
 
 ### Long-term
 
-* Incorporate traditional tab autocompletions
 * Adjust current implementation of tab 'show all' autocompletions
 * More rc file configurations
 * More compile-time configurations

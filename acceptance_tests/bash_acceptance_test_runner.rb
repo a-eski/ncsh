@@ -69,7 +69,7 @@ def ghost_text_test
   # ghost text from ncsh history after the cursor
   @tty.assert_row(0, "#{PROMPT}echo hello world")
   @tty.assert_cursor_position(PROMPT.length + 2, 0)
-  @tty.send_keys(TTYtest::TAB) # accept
+  @tty.send_right_arrow # accept
   @tty.assert_cursor_position(PROMPT.length + 'echo hello world'.length, 0)
   @tty.send_return
   @tty.assert_row(1, 'hello world')

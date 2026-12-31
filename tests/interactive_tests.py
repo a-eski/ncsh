@@ -285,6 +285,7 @@ def history_tests():
 
 PASTE = b"\x1b[200~%s\x1b[201~"
 CTRL_LEFT, CTRL_RIGHT, ALT_DOT = b"\x1b[1;5D", b"\x1b[1;5C", b"\x1b."
+LEFT, RIGHT, END = b"\x1b[D", b"\x1b[C", b"\x1b[F"
 
 
 def editor_checks(name, sh, prompt):
@@ -336,6 +337,26 @@ def editor_checks(name, sh, prompt):
     check(f"{name}: Alt-. again: the command before", output(b"echo B " + ALT_DOT * 2 + b" C"), "\nB older C\n")
     check(f"{name}: Alt-. in the middle", output(b"echo D  E" + b"\x1b[D" * 2 + ALT_DOT), "\nD C E\n")
 
+    # ghost text: the rest of an earlier command
+    for key, accept in ("Right", RIGHT), ("End", END), ("Ctrl-F", b"\x06"), ("Ctrl-E", b"\x05"):
+        word = "ghost" + key.replace("-", "").lower()
+        sh.send(f"echo {word}s one/two three", wait_for=prompt)
+        check(f"{name}: {key} accepts ghost text", output(f"echo {word}".encode() + accept),
+              f"\n{word}s one/two three\n")
+    sh.send("echo wordghosts one/two three", wait_for=prompt)
+    check(f"{name}: Ctrl-Right accepts a word", output(b"echo wordgh" + CTRL_RIGHT), "\nwordghosts\n")
+    sh.send("echo pathghosts one/two three", wait_for=prompt)
+    check(f"{name}: Ctrl-Right again", output(b"echo pathgh" + CTRL_RIGHT * 2 + b"X"), "\npathghosts oneX\n")
+    sh.send("echo tabghosts one", wait_for=prompt)
+    check(f"{name}: Tab doesn't accept ghost text", output(b"echo tabgh\t"), "\ntabgh\n")
+    sh.send("echo entghosts one", wait_for=prompt)
+    check(f"{name}: Enter doesn't accept ghost text", output(b"echo entgh"), "\nentgh\n")
+    sh.send("echo midghosts one", wait_for=prompt)
+    check(f"{name}: Right in the line only moves", output(b"echo midgh" + LEFT + RIGHT), "\nmidgh\n")
+    check(f"{name}: End in the line only moves", output(b"echo midgh" + LEFT + END), "\nmidgh\n")
+    check(f"{name}: Right without ghost text", output(b"echo nothing_like_it" + RIGHT), "\nnothing_like_it\n")
+
+
 
 def editor_tests():
     home = tempfile.mkdtemp(prefix="ncsh-editor-")
@@ -343,6 +364,58 @@ def editor_tests():
     sh = Shell(home)
     try:
         editor_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def completion_tests():
+    """Tab in ncsh: commands, paths and variables. ncsh-bash has bash's completions too, see its tests."""
+    home = tempfile.mkdtemp(prefix="ncsh-completion-")
+    for name in "a file", "unique_file", "only/inside":
+        path = os.path.join(home, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+    for name in "a_directory", "bin", "unique_dir":
+        os.mkdir(os.path.join(home, name))
+    program = os.path.join(home, "bin", "zq_program")
+    with open(program, "w") as f:
+        f.write('#!/bin/sh\necho "program[$*]"\n')
+    os.chmod(program, 0o755)
+    sh = Shell(home)
+
+    def tab(line, after=b""):
+        sh.drain()
+        os.write(sh.fd, line.encode() + b"\t" + after)
+        time.sleep(0.2)
+        out = sh.send("", timeout=2)
+        return out[out.find("\n"):]
+
+    try:
+        sh.send("export PATH=$PATH:$HOME/bin MY_EXPORTED_VAR=exported")
+        sh.send("MY_SHELL_VAR=shell")
+        sh.send("zq_function() { echo \"function[$*]\"; }")
+        sh.send("alias zqalias='echo aliased'")
+        check("complete a program", tab("zq_p", b"x"), "\nprogram[x]\n")
+        check("complete a function", tab("zq_f", b"x"), "\nfunction[x]\n")
+        check("complete an alias", tab("zqa", b"x"), "\naliased x\n")
+        check("complete a builtin", tab("unali", b"zqalias; echo $?"), "\n0\n")
+        check("complete a builtin of the executor", tab("readarr", b"</dev/null; echo $?"), "\n0\n")
+        check("complete after a pipe", tab("true && zq_p", b"y"), "\nprogram[y]\n")
+        check("complete a program by its path", tab("./bin/zq", b"z"), "\nprogram[z]\n")
+        check("complete a file", tab("echo unique_f"), "\nunique_file\n")
+        check("complete a file with a space", tab("echo a\\ f"), "\na file\n")
+        check("complete in quotes", tab("echo 'a f"), "\na file\n")
+        check("complete a directory", tab("echo a_d", b"x"), "\na_directory/x\n")
+        check("complete in a directory", tab("echo ~/only/ins", b"; echo x"), "/only/inside\nx\n")
+        check("complete after a redirection", tab("echo to_file >unique_f", b"; cat unique_file"), "\nto_file\n")
+        check("complete a directory for cd", tab("cd unique_", b"; pwd; cd"), "/unique_dir\n")
+        check("complete a variable", tab("echo $MY_SH"), "\nshell\n")
+        check("complete an exported variable", tab("echo $MY_EX"), "\nexported\n")
+        check("complete a variable in braces", tab("echo ${MY_SH", b"x"), "\nshellx\n")
+        check("complete a variable in quotes", tab('echo "a $MY_SH', b'"'), "\na shell\n")
+        check("complete nothing", tab("echo zzz_nothing"), "\nzzz_nothing\n")
+        check("complete the middle of a line", tab("echo unique_f end" + "\x1b[D" * 4, b"X"), "\nunique_file X end\n")
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
@@ -452,8 +525,9 @@ def main():
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
-    history_tests()
-    editor_tests()
+    with ThreadPoolExecutor(3) as pool:  # they spend their time waiting
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests)]:
+            result.result()
     ctrl_c_tests()
 
     print(f"interactive tests: {passed} passed, {failed} failed")

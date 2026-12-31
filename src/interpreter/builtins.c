@@ -1221,6 +1221,15 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
 
 static const char* builtins_extra[] = {Z, NCSH_HISTORY, NCSH_ALIAS, "set", "shift", NCSH_UNSET};
 
+const char* builtins_name(size_t i)
+{
+    constexpr size_t extra_count = sizeof(builtins_extra) / sizeof(builtins_extra[0]);
+    if (i < extra_count) {
+        return builtins_extra[i];
+    }
+    return i - extra_count < builtins_count ? builtins[i - extra_count].str.value : NULL;
+}
+
 bool builtins_is(Str name)
 {
     if (!name.value) {

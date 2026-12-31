@@ -1395,6 +1395,21 @@ static const char* exec_own_builtins[] = {"break", "continue", "return", "local"
                                           "jobs",   "fg",      "bg",       "kill",   "disown",  "trap",
                                           "mapfile", "readarray"};
 
+const char* exec_name(Shell* restrict shell, size_t i)
+{
+    constexpr size_t reserved_count = sizeof(exec_reserved_words) / sizeof(exec_reserved_words[0]);
+    constexpr size_t builtin_count = sizeof(exec_own_builtins) / sizeof(exec_own_builtins[0]);
+    if (i < reserved_count) {
+        return exec_reserved_words[i];
+    }
+    i -= reserved_count;
+    if (i < builtin_count) {
+        return exec_own_builtins[i];
+    }
+    i -= builtin_count;
+    return shell->funcs && i < shell->funcs->count ? shell->funcs->names[i].value : NULL;
+}
+
 [[nodiscard]]
 static bool exec_is_own_builtin(Str name)
 {

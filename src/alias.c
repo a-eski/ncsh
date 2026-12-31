@@ -39,6 +39,11 @@ Str alias_check(Str alias)
     return Str_Empty;
 }
 
+const char* alias_name(size_t i)
+{
+    return i < aliases_count ? aliases[i].alias->value : NULL;
+}
+
 void alias_add(Str alias, Arena* restrict arena)
 {
     assert(alias.value); assert(alias.length > 0); assert(*alias.value); assert(strlen(alias.value) + 1 == alias.length);

@@ -21,6 +21,12 @@ int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch);
 [[nodiscard]]
 bool exec_is_function(Shell* restrict shell, Str name);
 
+/* exec_name
+ * Returns: the name of command number i of those in exec.c: keywords, builtins, functions. NULL when there are fewer.
+ */
+[[nodiscard]]
+const char* exec_name(Shell* restrict shell, size_t i);
+
 /* exec_unset_function
  * Remove the function named name (unset -f).
  */
