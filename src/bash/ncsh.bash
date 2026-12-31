@@ -6,6 +6,7 @@
 # Options, set before the eval line:
 #     NCSH_BASH_NO_READLINE=1  only add z, keep bash's own line editor.
 # At runtime:
+#     NCSH_TAB=accept          a single tab accepts ghost text like the right arrow, two complete.
 #     NCSH_BASH_DISABLE=1      switch back to bash's own line editor (unset it to switch back to ncsh's).
 #
 # How it works: bash's line editor (readline) can't draw ghost text, so instead of letting bash read commands, a
@@ -324,6 +325,7 @@ __ncsh_bash_read() {
         { coproc __ncsh_bash_srv { __ncsh_bash_complete_server; }; } 2>/dev/null
         export NCSH_BASH_CMDS=$(compgen -A function -A alias -A builtin -A keyword)
         export NCSH_BASH_PATH=$BASH NCSH_BASH_HISTEXPAND=${-//[^H]/} NCSH_BASH_WORDBREAKS=${COMP_WORDBREAKS-}
+        export NCSH_TAB=${NCSH_TAB-}
         export NCSH_BASH_TYPED=${__ncsh_bash_typed-}
         # opened again: bash closes the descriptors of a coproc on exec
         if [[ -n ${__ncsh_bash_srv_PID-} && -e /dev/fd/${__ncsh_bash_srv[0]} ]]; then

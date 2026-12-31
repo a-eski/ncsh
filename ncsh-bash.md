@@ -68,6 +68,7 @@ grep -av '^#[0-9]' ~/.bash_history >> ~/.config/ncsh/ncsh_history
 
 ## Options
 
+* `NCSH_TAB=accept`: one Tab accepts the suggestion, like Right. Two quick ones (within half a second) complete or open the list. Put it in `~/.bashrc` to keep it, `unset NCSH_TAB` goes back.
 * `NCSH_BASH_DISABLE=1`: back to bash's own line editor in this shell. `unset NCSH_BASH_DISABLE` turns ncsh-bash on again.
 * `NCSH_BASH_NO_READLINE=1`, set above the line in `~/.bashrc`: only add `z`.
 

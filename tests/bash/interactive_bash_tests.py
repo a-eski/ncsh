@@ -72,6 +72,11 @@ def completion_list(sh, home):
     it.list_checks("ncsh-bash", sh, PROMPT)
 
 
+def tab(sh, home):
+    it.list_files(home)
+    it.tab_checks("ncsh-bash", sh, PROMPT)
+
+
 def history(sh, home):
     def read(name):
         with open(os.path.join(home, name)) as f:
@@ -365,7 +370,7 @@ def main():
     warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
     tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
              (background_jobs, ""), (finished_jobs, ""), (last_argument, ""),
-             (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""),
+             (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""),
              (prompt_status, "PROMPT_COMMAND='true'")]
     only = sys.argv[2:]
     with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting

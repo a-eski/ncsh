@@ -500,6 +500,16 @@ static void welcome()
     bestlineWriteStr(STDOUT_FILENO, Str_Lit(NCSH " version: " NCSH_VERSION "\n"));
 }
 
+/* tab_accepts
+ * If a single tab accepts autocompletions like the right arrow: NCSH_TAB=accept, in ncshrc or at any time.
+ */
+static bool tab_accepts(Shell* restrict shell)
+{
+    Var* var = vars_get(shell->vars, Str_Lit("NCSH_TAB"));
+    const char* value = var ? (var->type == V_STR ? var->val.s.value : NULL) : getenv("NCSH_TAB");
+    return value && !strcmp(value, "accept");
+}
+
 static void startup_time()
 {
 #ifdef NCSH_START_TIME
@@ -797,6 +807,7 @@ int main(int argc, char** argv, char** envp)
     constexpr size_t scratch_keep = (size_t)1 << 22; // 4 MB
     Str prompt;
     while ((prompt = prompt_get(&shell.input, &shell.scratch)).value) {
+        bestlineTabAcceptsMode(tab_accepts(&shell));
         shell.input.buffer = bestline(prompt.value);
         if (!shell.input.buffer) {
             // Check if bestline returned NULL due to interrupt (Ctrl+C)

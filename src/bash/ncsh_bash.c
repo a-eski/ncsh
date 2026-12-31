@@ -829,6 +829,8 @@ static int nb_readline(int argc, char** argv, char** envp)
     signal(SIGPIPE, SIG_IGN);
     // Ctrl-Z would stop this process while bash waits on it in a command substitution
     bestlineNoSuspendMode(1);
+    const char* tab = getenv("NCSH_TAB");
+    bestlineTabAcceptsMode(tab && !strcmp(tab, "accept"));
 
     current_hint = arena_malloc(&shell.arena, NCSH_MAX_INPUT, char);
     ac_tree = ac_alloc(&shell.arena);

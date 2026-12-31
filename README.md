@@ -24,6 +24,7 @@ A lot of controls will feel familar to GNU readline applications like Bash.
 * If an autocompletion is visible and you are at the end of the line, right arrow or end (Ctrl+F, Ctrl+E) accepts it, and Ctrl+right (Alt+F) accepts its next word.
 * Backspace and delete work as expected.
 * Tab completes the command, path or variable at the cursor. When there are several, a list opens below the line: tab, shift+tab and the arrow keys choose, enter keeps the choice (press it again to run the line), escape closes the list. Typing goes on from the choice.
+* With `NCSH_TAB=accept` in ncshrc, a single tab does what the right arrow does (accepts the autocompletion or moves the cursor), and two in quick succession do what tab does otherwise.
 
 ### History
 
@@ -249,6 +250,7 @@ What you get:
 
 Options:
 * `NCSH_BASH_NO_READLINE=1` (set before the eval line): only add z, keep bash's own line editor.
+* `NCSH_TAB=accept` (at any time, usually in `~/.bashrc`): a single tab does what the right arrow does, two in quick succession complete.
 * `NCSH_BASH_DISABLE=1` (at any time): switch to bash's own line editor, `unset NCSH_BASH_DISABLE` to switch back.
 
 How it works: bash's line editor can't draw ghost text, so a read/eval loop runs from `PROMPT_COMMAND`.

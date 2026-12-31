@@ -429,6 +429,50 @@ def list_checks(name, sh, prompt):
     check(f"{name}: Ctrl-C in the list", output(b"echo after"), "\nafter\n")
 
 
+def tab_checks(name, sh, prompt):
+    """NCSH_TAB=accept: tab is like the right arrow, twice completes. The directory has the files of list_files."""
+    def output(*keys, wait=0.15):
+        sh.drain()
+        for k in keys:
+            os.write(sh.fd, k)
+            time.sleep(wait)
+        out = sh.send("", wait_for=prompt, timeout=2)
+        return out[out.find("\n"):]
+
+    sh.send("echo p_ghost", wait_for=prompt)
+    check(f"{name}: a tab completes without NCSH_TAB", output(b"echo p_a" + TAB), "\np_alpha\n")
+    sh.send("NCSH_TAB=accept", wait_for=prompt)
+    sh.send("echo ghost_text", wait_for=prompt)
+    sh.send("echo p_ghost", wait_for=prompt)
+    check(f"{name}: a tab accepts ghost text", output(b"echo p_", TAB), "\np_ghost\n")
+    check(f"{name}: a tab doesn't complete", output(b"echo v_s", TAB), "\nv_s\n")
+    check(f"{name}: a tab moves right", output(b"echo xz" + LEFT, TAB, b"y"), "\nxzy\n")
+    check(f"{name}: two tabs complete", output(b"echo p_a", TAB + TAB), "\np_alpha\n")
+    check(f"{name}: two tabs, slower", output(b"echo p_a", TAB, TAB), "\np_alpha\n")
+    check(f"{name}: two tabs complete what was typed, not the ghost text", output(b"echo p_", TAB, TAB, TAB + ENTER),
+          "\np_alpha\n")
+    check(f"{name}: two tabs in a line", output(b"echo p_a end" + LEFT * 4, TAB, TAB, b"X"), "\np_alpha X end\n")
+    check(f"{name}: a late tab doesn't take ghost text back", output(b"echo gho", TAB, TAB, wait=0.8),
+          "\nghost_text\n")
+    check(f"{name}: a late tab completes when the first did nothing", output(b"echo lo_ng_o", TAB, TAB, wait=0.8),
+          "\nlo_ng_one\n")
+    check(f"{name}: another key between two tabs", output(b"echo gho", TAB, b"z", TAB), "\nghost_textz\n")
+    check(f"{name}: tabs in the list", output(b"echo p_", TAB + TAB, TAB, TAB, ENTER), "\np_beta\n")
+    sh.send("unset NCSH_TAB", wait_for=prompt)
+    check(f"{name}: a tab completes after unset NCSH_TAB", output(b"echo p_a" + TAB), "\np_alpha\n")
+
+
+def tab_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-tab-")
+    list_files(home)
+    sh = Shell(home)
+    try:
+        tab_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def list_tests():
     home = tempfile.mkdtemp(prefix="ncsh-list-")
     list_files(home)
@@ -608,7 +652,7 @@ def main():
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
-        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests)]:
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests)]:
             result.result()
     ctrl_c_tests()
 

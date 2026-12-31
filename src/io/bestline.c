@@ -137,7 +137,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 
 #ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 1 /* so GCC builds in ANSI mode */
+#define _POSIX_C_SOURCE 200809L /* so GCC builds in ANSI mode, clock_gettime */
 #endif
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700 /* so GCC builds in ANSI mode */
@@ -161,6 +161,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bestline.h"
@@ -193,6 +194,7 @@ Copyright 2010-2013 Pieter Noordhuis <pcnoordhuis@gmail.com>\"");
 #define TAB_WIDTH 4 /* a tab in the line is shown as this many spaces */
 #define LIST_ROWS 8 /* rows of completions, more scroll */
 #define LIST_GAP 2 /* columns between completions */
+#define DOUBLE_TAB_MS 500 /* a second tab in this time completes, see bestlineTabAcceptsMode */
 #define LIST_CUT 20 /* columns that a completion has at least when long ones are cut */
 #define LIST_ESCAPE_MS 50 /* the rest of a key that starts with escape arrives sooner */
 
@@ -258,6 +260,9 @@ struct bestlineState {
     char final; /* set to true on last update */
     char dirty; /* if an update was squashed */
     char hinted; /* if a hint is shown after the line */
+    char tabbed; /* if the last key was a tab that did what the right arrow does */
+    unsigned tablen, tabpos; /* the length and cursor before that tab */
+    long long tabtime; /* when it was, in ms */
     struct bestlineList *list; /* 0 when it isn't open */
     struct abuf full; /* used for multiline mode */
 };
@@ -271,6 +276,7 @@ static int escapewait; /* ms to wait for the rest of a key that starts with esca
 static signed char rawmode;
 static char maskmode;
 static char emacsmode;
+static char tabaccepts;
 static char llamamode;
 static char balancemode;
 static char ispaused;
@@ -3139,6 +3145,32 @@ static void bestlineEditRightOrHint(struct bestlineState *l) {
         bestlineEditRight(l);
 }
 
+static long long NowMs(void) {
+    struct timespec t = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* A tab when a single one is like the right arrow. Returns 1 when it's the second one and has to complete: the first
+ * one is undone then. One that comes late only completes when the first one had nothing to do. */
+static int bestlineEditTab(struct bestlineState *l) {
+    long long now = NowMs();
+    if (l->tabbed && ((l->len == l->tablen && l->pos == l->tabpos) || now - l->tabtime <= DOUBLE_TAB_MS)) {
+        l->tabbed = 0;
+        l->len = l->tablen; /* accepting a hint only adds to the end */
+        l->pos = l->tabpos;
+        l->buf[l->len] = 0;
+        bestlineRefreshLine(l);
+        return 1;
+    }
+    l->tabbed = 1;
+    l->tablen = l->len;
+    l->tabpos = l->pos;
+    l->tabtime = now;
+    bestlineEditRightOrHint(l);
+    return 0;
+}
+
 static void bestlineEditEndOrHint(struct bestlineState *l) {
     if (!bestlineAcceptHint(l, 0))
         bestlineEditEnd(l);
@@ -3737,6 +3769,9 @@ static ssize_t bestlineEdit(int stdin_fd, int stdout_fd, const char *prompt, con
             continue;
         }
         if (rc > 0) {
+            if (seq[0] == '\t' && tabaccepts && !bestlineEditTab(&l))
+                continue;
+            l.tabbed = 0;
             if (seq[0] == Ctrl('R')) {
                 rc = bestlineSearch(&l, seq, sizeof(seq));
                 if (!rc)
@@ -4474,6 +4509,14 @@ void bestlineBalanceMode(char mode) {
  */
 void bestlineLlamaMode(char mode) {
     llamamode = mode;
+}
+
+/**
+ * Makes a single tab the same as the right arrow: it accepts the hint or
+ * moves the cursor. A second one takes that back and completes.
+ */
+void bestlineTabAcceptsMode(char mode) {
+    tabaccepts = mode;
 }
 
 /**

@@ -57,6 +57,7 @@ void bestlineLlamaMode(char);
 void bestlineMaskModeDisable(void);
 void bestlineMaskModeEnable(void);
 void bestlineNoSuspendMode(char);
+void bestlineTabAcceptsMode(char);
 
 void bestlineUserIO(int (*)(int, void *, int), int (*)(int, const void *, int),
                     int (*)(int, int, int));
