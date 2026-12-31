@@ -29,7 +29,8 @@ def setup_home
     PS1='#{PROMPT}'
     PS2='#{CONTINUATION_PROMPT}'
     HISTFILE=#{home}/.bash_history
-    PROMPT_COMMAND='LAST_STATUS=$?'
+    prompt_hook() { LAST_STATUS=$?; [[ -n $RUN_IN_HOOK ]] && /bin/true; return $LAST_STATUS; }
+    PROMPT_COMMAND=prompt_hook
     eval "$(#{NCSH_BASH} init bash)"
   RC
   home
@@ -104,6 +105,19 @@ def exit_status_test
   run('echo "status=$? prompt_command_saw=$LAST_STATUS"')
   @tty.assert_row(2, 'status=1 prompt_command_saw=1')
   test_passed('exit status and PROMPT_COMMAND')
+end
+
+# a program run by another PROMPT_COMMAND (zoxide's hook after cd) isn't reported as a finished job
+def prompt_command_program_test
+  reset
+  run('RUN_IN_HOOK=1')
+  @tty.assert_row(1, PROMPT.strip)
+  run('echo hooked')
+  @tty.assert_row(2, 'hooked')
+  @tty.assert_row(3, PROMPT.strip)
+  run('RUN_IN_HOOK=')
+  @tty.assert_row(4, PROMPT.strip)
+  test_passed('program in PROMPT_COMMAND')
 end
 
 def ctrl_c_test
@@ -256,6 +270,7 @@ begin
   history_added_during_session_test
   shell_state_test
   exit_status_test
+  prompt_command_program_test
   ctrl_c_test
   ctrl_z_test
   multiline_test

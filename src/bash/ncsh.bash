@@ -155,6 +155,8 @@ if [[ -z ${NCSH_BASH_DISABLE-} && -t 0 && -t 1 ]]; then
             if [[ -n $__ncsh_bash_other_pc ]]; then
                 __ncsh_bash_ret "$__ncsh_bash_status"
                 eval -- "$__ncsh_bash_other_pc"
+                # programs they ran, like zoxide after cd
+                builtin jobs -n >/dev/null 2>&1
             fi
         fi
         __ncsh_bash_read
