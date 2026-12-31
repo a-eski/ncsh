@@ -164,6 +164,9 @@ check "long construct" "$(for n in $(seq 1 300); do printf 'w%s ' "$n"; done | s
 check "long while loop" "20000" 0 "$NCSH" -c 'i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; echo $i'
 check "long for loop" "200010000" 0 "$NCSH" -c 'n=0; for i in $(seq 20000); do n=$((n + i)); done; echo $n'
 
+# values larger than the 16 MB the arenas had
+check "20 MB value" "20000000" 0 "$NCSH" -c 'x=$(head -c 20000000 /dev/zero | tr "\0" a); echo ${#x}'
+
 # many commands
 seq 1 500 | sed 's/^/echo /' > many.sh
 check "many commands" "$(seq 1 500)" 0 "$NCSH" many.sh

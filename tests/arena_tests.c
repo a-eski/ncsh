@@ -85,6 +85,41 @@ void arena_realloc_non_char_test()
     ARENA_TEST_TEARDOWN;
 }
 
+void arena_reserve_test()
+{
+    Arena arena = {0};
+    size_t size = arena_reserve(&arena, (size_t)1 << 32); // 4 GB of addresses: memory only for what's used
+    eassert(size == (size_t)1 << 32);
+    eassert((size_t)(arena.end - arena.start) == size);
+    char* first = arena_malloc(&arena, 100, char);
+    first[99] = 'x';
+    arena.end[-1] = 'y'; // the last byte is part of it
+    arena_release(first, size);
+}
+
+void arena_reserve_too_large_test()
+{
+    Arena arena = {0};
+    size_t size = arena_reserve(&arena, (size_t)1 << 60); // more than there are addresses: smaller, not a failure
+    eassert(size && size < (size_t)1 << 60);
+    eassert(size >= ARENA_RESERVE_MIN);
+    eassert((size_t)(arena.end - arena.start) == size);
+    arena_release(arena.start, size);
+}
+
+void arena_trim_test()
+{
+    constexpr size_t keep = 1 << 20;
+    Arena arena = {0};
+    size_t size = arena_reserve(&arena, (size_t)1 << 28);
+    eassert(size);
+    memset(arena.start, 'x', keep * 2);
+    arena_trim(&arena, keep);
+    eassert(arena.start[0] == 'x' && arena.start[keep - 1] == 'x'); // the first part stays
+    eassert(!arena.start[keep] && !arena.start[keep * 2 - 1]); // the rest went back to the system, it reads as zeros
+    arena_release(arena.start, size);
+}
+
 void arena_tests()
 {
     etest_start();
@@ -93,6 +128,9 @@ void arena_tests()
     etest_run(arena_malloc_multiple_test);
     etest_run(arena_realloc_test);
     etest_run(arena_realloc_non_char_test);
+    etest_run(arena_reserve_test);
+    etest_run(arena_reserve_too_large_test);
+    etest_run(arena_trim_test);
 
     etest_finish();
 }

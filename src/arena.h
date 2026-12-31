@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/cdefs.h> // for __attribute_malloc__
 
@@ -33,6 +34,26 @@ typedef struct {
  * abort_func should call exit, abort, or longjmp.
  */
 void arena_abort_fn_set(void (*abort_func)());
+
+/* arena_reserve
+ * Point arena at size bytes of zeroed address space. They take memory only once they're used, so size can be far
+ * larger than what's needed. When there isn't that much (ulimit -v), half is tried, down to ARENA_RESERVE_MIN.
+ * Returns: the size reserved, for arena_release. 0 when it failed.
+ */
+#define ARENA_RESERVE_MIN ((size_t)1 << 24)
+
+[[nodiscard]]
+size_t arena_reserve(Arena* restrict arena, size_t size);
+
+/* arena_release
+ * Free what arena_reserve reserved. start is where the arena started, not where it is now.
+ */
+void arena_release(void* start, size_t size);
+
+/* arena_trim
+ * Give the memory of an arena after the next keep bytes back to the system. What was there reads as zeros.
+ */
+void arena_trim(const Arena* restrict arena, size_t keep);
 
 /* arena_malloc
  * Call to allocate in the arena.

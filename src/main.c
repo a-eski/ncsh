@@ -46,30 +46,18 @@ Arena* arena_;
 Config* conf_;
 
 /* arena_init
- * Initialize arenas used for the lifteim of the shell.
- * A permanent arena and a scratch arena are allocated.
- * Returns: pointer to start of the memory block allocated.
+ * Initialize arenas used for the lifetime of the shell: a permanent arena and a scratch arena.
+ * These are address ranges, they take memory only for what's used. The size of scratch limits how much one command can
+ * expand to, it's reset for each command. They're not freed: they last until the process ends.
+ * Returns: false when there isn't enough memory.
  */
 [[nodiscard]]
-static char* arena_init(Shell* restrict shell)
+static bool arena_init(Shell* restrict shell)
 {
-    constexpr int arena_capacity = 1 << 24;
-    // the VM resets half of scratch for every command (loops), the other half holds the parsed line.
-    // Untouched pages of the block aren't backed by memory, the size only limits large expansions like $(seq 100000).
-    constexpr int scratch_capacity = 1 << 24;
-    constexpr int total_capacity = arena_capacity + scratch_capacity;
+    constexpr size_t arena_capacity = (size_t)1 << 28;   // 256 MB
+    constexpr size_t scratch_capacity = (size_t)1 << 32; // 4 GB
 
-    char* memory = malloc(total_capacity);
-    if (!memory) {
-        return NULL;
-    }
-
-    shell->arena = (Arena){.start = memory, .end = memory + (arena_capacity)};
-    char* scratch_memory_start = memory + arena_capacity; // was + 1: the end was a byte past the block
-    shell->scratch =
-        (Arena){.start = scratch_memory_start, .end = scratch_memory_start + (scratch_capacity)};
-
-    return memory;
+    return arena_reserve(&shell->arena, arena_capacity) && arena_reserve(&shell->scratch, scratch_capacity);
 }
 
 void completion(const char *buf, int pos, bestlineCompletions *lc)
@@ -414,14 +402,13 @@ static void rc_run(Shell* restrict shell)
 }
 
 [[nodiscard]]
-static char* init(Shell* restrict shell, char** restrict envp)
+static bool init(Shell* restrict shell, char** restrict envp)
 {
-    char* memory = arena_init(shell);
-    if (!memory) {
+    if (!arena_init(shell)) {
         tty_color_set(TTYIO_RED_ERROR);
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
         tty_color_reset();
-        return NULL;
+        return false;
     }
 
     shell->interactive = true;
@@ -432,7 +419,7 @@ static char* init(Shell* restrict shell, char** restrict envp)
     vars_new(shell);
 
     if (conf_init(shell) != E_SUCCESS) {
-        return NULL;
+        return false;
     }
 
     prompt_init();
@@ -447,12 +434,12 @@ static char* init(Shell* restrict shell, char** restrict envp)
 
     enum z_Result z_result = z_init(&shell->config.location, &shell->z_db, &shell->arena);
     if (z_result != Z_SUCCESS) {
-        return NULL;
+        return false;
     }
 
     if ((shell->pgid = signal_init()) < 0) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: fatal error while initializing signal handlers\n"));
-        return NULL;
+        return false;
     }
 
     input_ = &shell->input;
@@ -469,15 +456,11 @@ static char* init(Shell* restrict shell, char** restrict envp)
     rc_run(shell);
     shell->arena = *arena_;
 
-    return memory;
+    return true;
 }
 
-static void cleanup(char* restrict shell_memory, Shell* restrict shell)
+static void cleanup(Shell* restrict shell)
 {
-    // don't bother cleaning up if no shell memory allocated
-    if (!shell_memory) {
-        return;
-    }
     if (shell->config.history_file.value) {
         bestlineHistorySave(shell->config.history_file.value);
     }
@@ -487,7 +470,6 @@ static void cleanup(char* restrict shell_memory, Shell* restrict shell)
     if (shell->z_db.database_file) {
         z_exit(&shell->z_db);
     }
-    free(shell_memory);
 }
 
 static clock_t start;
@@ -720,8 +702,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     }
 
     Shell shell = {0};
-    char* memory = arena_init(&shell);
-    if (!memory) {
+    if (!arena_init(&shell)) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
         free(buffer);
         return EXIT_FAILURE;
@@ -754,7 +735,6 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     int rv = noninteractive_run(&script, name, &shell);
 
     script_free(&script);
-    free(memory);
     free(buffer);
     return rv;
 }
@@ -790,8 +770,7 @@ int main(int argc, char** argv, char** envp)
     welcome();
 
     Shell shell = {0};
-    char* memory = init(&shell, envp);
-    if (!memory) {
+    if (!init(&shell, envp)) {
         return EXIT_FAILURE;
     }
 
@@ -801,6 +780,7 @@ int main(int argc, char** argv, char** envp)
 
     startup_time();
 
+    constexpr size_t scratch_keep = (size_t)1 << 22; // 4 MB
     Str prompt;
     while ((prompt = prompt_get(&shell.input, &shell.scratch)).value) {
         shell.input.buffer = bestline(prompt.value);
@@ -866,6 +846,7 @@ int main(int argc, char** argv, char** envp)
         }
         shell.input.pos = 0;
         free(shell.input.buffer);
+        arena_trim(&shell.scratch, scratch_keep); // a large command's memory doesn't stay in use at the prompt
     }
 
 exit:
@@ -874,7 +855,7 @@ exit:
         rv = shell.status;
     }
     tty_puts("exit");
-    cleanup(memory, &shell);
+    cleanup(&shell);
     tty_deinit_caps();
     return rv;
 }
