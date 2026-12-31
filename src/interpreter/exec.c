@@ -353,25 +353,277 @@ static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
                   a->value.value[a->value.length - 2] == ')';
 }
 
-static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t count, Fields* restrict out,
-                              Arena* restrict scratch);
+/* Assign_Item
+ * An element of NAME=(...), expanded.
+ */
+typedef struct {
+    enum {
+        ITEM_NEXT,  // word: the index after the previous element
+        ITEM_INDEX, // [sub]=word: idx, negative counts back from the end of the array
+        ITEM_KEY    // of an associative array
+    } type;
+    bool append; // [sub]+=word
+    Str sub;     // the subscript's text
+    int64_t idx;
+    Str key;
+    Str value;
+} Assign_Item;
 
-/* array_index
- * A subscript: an arithmetic expression, negative counts back from the end of the array.
+/* Expanded_Assign
+ * An assignment whose names, subscripts and values are expanded: storing it evaluates nothing.
+ */
+typedef struct {
+    Str name;
+    enum {
+        ASSIGN_SCALAR,  // NAME=value
+        ASSIGN_ELEMENT, // NAME[sub]=value
+        ASSIGN_LIST     // NAME=(...)
+    } type;
+    bool append; // +=
+    bool assoc;  // NAME is an associative array
+    Assign_Item element;
+    Assign_Item* items; // the list
+    size_t count;
+    size_t capacity;
+    Str value; // of a scalar
+    Str shown; // what set -x prints
+} Expanded_Assign;
+
+static void assign_item_push(Expanded_Assign* restrict e, Assign_Item item, Arena* restrict scratch)
+{
+    if (e->count == e->capacity) {
+        size_t capacity = e->capacity ? e->capacity * 2 : 8;
+        Assign_Item* items = arena_malloc(scratch, capacity, Assign_Item);
+        if (e->count) {
+            memcpy(items, e->items, e->count * sizeof(Assign_Item));
+        }
+        e->items = items;
+        e->capacity = capacity;
+    }
+    e->items[e->count++] = item;
+}
+
+/* assign_expand_list
+ * The words between the parentheses of NAME=(...): [sub]=value, or words expanded like arguments (split, globbed).
+ * For an associative array [key]=value, or key value key value ... like bash 5.1.
  */
 [[nodiscard]]
-static bool array_index(Shell* restrict sh, Str sub, Array* restrict a, int64_t* restrict idx, Arena* restrict scratch)
+static bool assign_expand_list(Shell* restrict sh, Str text, Expanded_Assign* restrict e, Arena* restrict scratch)
 {
-    if (!word_arith(sub, sh, scratch, idx)) {
+    Str inner = {.value = arena_malloc(scratch, text.length - 2, char), .length = text.length - 2};
+    memcpy(inner.value, text.value + 1, inner.length - 1);
+    Lexemes lexemes = {0};
+    lex(inner, &lexemes, scratch);
+
+    Str pending_key = {0};
+    for (size_t i = 0; i < lexemes.count; ++i) {
+        if (lexemes.ops[i] == T_NEWLINE) {
+            continue;
+        }
+        Str w = lexemes.strs[i];
+        char* close = NULL;
+        if (w.value[0] == '[') {
+            char* set = strstr(w.value, "]=");
+            char* append = strstr(w.value, "]+=");
+            close = set && append ? (set < append ? set : append) : (set ? set : append);
+        }
+        if (close) {
+            size_t sub_len = (size_t)(close - w.value) - 1;
+            Assign_Item item = {.type = e->assoc ? ITEM_KEY : ITEM_INDEX, .append = close[1] == '+'};
+            item.sub = (Str){.value = arena_malloc(scratch, sub_len + 1, char), .length = sub_len + 1};
+            memcpy(item.sub.value, w.value + 1, sub_len);
+            if (e->assoc) { // a string, not arithmetic
+                Str* key = word_expand_str(item.sub, WF_NONE, sh, scratch);
+                if (!key) {
+                    return false;
+                }
+                item.key = *key;
+            }
+            char* start = close + (item.append ? 3 : 2);
+            Str* value = word_expand_str((Str){.value = start, .length = w.length - (size_t)(start - w.value)},
+                                         WF_ASSIGNMENT, sh, scratch);
+            if (!value) {
+                return false;
+            }
+            item.value = *value;
+            assign_item_push(e, item, scratch);
+            continue;
+        }
+        if (e->assoc) {
+            Str* word = word_expand_str(w, WF_NONE, sh, scratch);
+            if (!word) {
+                return false;
+            }
+            if (!pending_key.value) {
+                pending_key = *word;
+                continue;
+            }
+            assign_item_push(e, (Assign_Item){.type = ITEM_KEY, .key = pending_key, .value = *word}, scratch);
+            pending_key = (Str){0};
+            continue;
+        }
+        Fields f = {0};
+        if (!exec_expand_words(sh, &w, 1, &f, scratch)) {
+            return false;
+        }
+        for (size_t k = 0; k < f.count; ++k) {
+            assign_item_push(e, (Assign_Item){.type = ITEM_NEXT, .value = f.strs[k]}, scratch);
+        }
+    }
+    if (pending_key.value) { // a key without its value: an empty value
+        assign_item_push(e, (Assign_Item){.type = ITEM_KEY, .key = pending_key, .value = Str_Lit("")}, scratch);
+    }
+
+    for (size_t i = 0; i < e->count; ++i) { // after all the values, like bash
+        if (e->items[i].type == ITEM_INDEX && !word_arith(e->items[i].sub, sh, scratch, &e->items[i].idx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* assign_expand
+ * The first half of an assignment: everything that can run code or change other variables ($( ), $((x=1)), ${x:=y}).
+ * The variable itself isn't changed, and out has nothing that points to a variable's value.
+ * assoc: the variable is an associative array, or will be one when it's stored.
+ * Returns: false when expansion failed (printed).
+ */
+[[nodiscard]]
+static bool assign_expand(Shell* restrict sh, Str raw, bool assoc, Expanded_Assign* restrict out,
+                          Arena* restrict scratch)
+{
+    Assign a;
+    assign_parse(raw, &a, scratch);
+    *out = (Expanded_Assign){.name = a.name, .append = a.append, .assoc = assoc, .shown = a.value};
+    if (a.compound) {
+        out->type = ASSIGN_LIST;
+        return assign_expand_list(sh, a.value, out, scratch);
+    }
+
+    Str* key = NULL;
+    if (a.has_sub && assoc) { // the key is a string, not arithmetic
+        key = word_expand_str(a.sub, WF_NONE, sh, scratch);
+        if (!key) {
+            return false;
+        }
+    }
+    Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
+    if (!value) {
         return false;
     }
-    if (*idx < 0) {
-        *idx += array_max(a) + 1;
-        if (*idx < 0) {
-            tty_fprintln(stderr, "ncsh: %s: bad array subscript", sub.value);
+    out->value = *value;
+    out->shown = *value;
+    if (!a.has_sub) {
+        out->type = ASSIGN_SCALAR;
+        return true;
+    }
+
+    out->type = ASSIGN_ELEMENT;
+    out->element = (Assign_Item){.type = key ? ITEM_KEY : ITEM_INDEX, .append = a.append, .sub = a.sub, .value = *value};
+    if (key) {
+        out->element.key = *key;
+        return true;
+    }
+    return word_arith(a.sub, sh, scratch, &out->element.idx);
+}
+
+static void assign_store_key(Shell* restrict sh, Assoc* restrict m, Assign_Item* restrict item, Arena* restrict scratch)
+{
+    Str* old = item->append ? assoc_get(m, item->key) : NULL;
+    assoc_set(m, item->key, old ? *estrcat(old, &item->value, scratch) : item->value, &sh->arena);
+}
+
+/* assign_store_index
+ * next: the index for an element without a subscript, moved to the one after this element.
+ * Returns: false when the subscript is negative and before the start of the array (printed).
+ */
+[[nodiscard]]
+static bool assign_store_index(Shell* restrict sh, Array* restrict arr, Assign_Item* restrict item,
+                               int64_t* restrict next, Arena* restrict scratch)
+{
+    int64_t idx = item->type == ITEM_NEXT ? *next : item->idx;
+    if (idx < 0) {
+        idx += array_max(arr) + 1;
+        if (idx < 0) {
+            tty_fprintln(stderr, "ncsh: %s: bad array subscript", item->sub.value);
+            return false;
+        }
+    }
+    Str* old = item->append ? array_get(arr, idx) : NULL;
+    array_set(arr, idx, old ? *estrcat(old, &item->value, scratch) : item->value, &sh->arena);
+    *next = idx + 1;
+    return true;
+}
+
+/* assign_store
+ * The second half of an assignment: change the variable. Nothing is expanded or evaluated here.
+ * Returns: false when the variable is readonly or a subscript is bad (printed).
+ */
+[[nodiscard]]
+static bool assign_store(Shell* restrict sh, Expanded_Assign* restrict e, Arena* restrict scratch)
+{
+    if (e->type == ASSIGN_SCALAR) {
+        Str v = e->value;
+        if (e->append) { // appends to the string, to element 0 of an array
+            Var* var = vars_get(sh->vars, e->name);
+            Str* old = NULL;
+            Str env;
+            if (var && var->type == V_STR) {
+                old = &var->val.s;
+            }
+            else if (var && var->type == V_ARRAY) {
+                old = array_get(var->val.a, 0);
+            }
+            else if (var && var->type == V_ASSOC) {
+                old = assoc_get(var->val.m, Str_Lit("0"));
+            }
+            else if (!var && getenv(e->name.value)) {
+                env = Str_Get(getenv(e->name.value));
+                old = &env;
+            }
+            if (old) {
+                v = *estrcat(old, &e->value, scratch);
+            }
+        }
+        if (!vars_set_str(sh, e->name, v)) {
             sh->status = EXIT_FAILURE;
             return false;
         }
+        return true;
+    }
+
+    bool clear = e->type == ASSIGN_LIST && !e->append;
+    if (e->assoc) {
+        Assoc* m = vars_assoc(sh, e->name, clear);
+        if (!m) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        if (e->type == ASSIGN_ELEMENT) {
+            assign_store_key(sh, m, &e->element, scratch);
+            return true;
+        }
+        for (size_t i = 0; i < e->count; ++i) {
+            assign_store_key(sh, m, &e->items[i], scratch);
+        }
+        return true;
+    }
+
+    Array* arr = vars_array(sh, e->name, clear);
+    if (!arr) {
+        sh->status = EXIT_FAILURE;
+        return false;
+    }
+    int64_t next = array_max(arr) + 1;
+    if (e->type == ASSIGN_ELEMENT) {
+        if (!assign_store_index(sh, arr, &e->element, &next, scratch)) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        return true;
+    }
+    for (size_t i = 0; i < e->count; ++i) {
+        (void)assign_store_index(sh, arr, &e->items[i], &next, scratch); // a bad subscript skips the element, like bash
     }
     return true;
 }
@@ -385,214 +637,12 @@ static bool exec_assign(Shell* restrict sh, Str raw, Arena* restrict scratch, St
 {
     Assign a;
     assign_parse(raw, &a, scratch);
-    *shown = a.value;
-
-    Assoc* assoc = vars_assoc_get(sh->vars, a.name);
-    if (assoc && a.compound) { // m=([key]=value ...), or m=(key value key value ...) like bash 5.1
-        Str inner = {.value = arena_malloc(scratch, a.value.length - 2, char), .length = a.value.length - 2};
-        memcpy(inner.value, a.value.value + 1, inner.length - 1);
-        Lexemes lexemes = {0};
-        lex(inner, &lexemes, scratch);
-        Str* keys = arena_malloc(scratch, lexemes.count + 1, Str);
-        Str* vals = arena_malloc(scratch, lexemes.count + 1, Str);
-        size_t n = 0;
-        Str pending_key = {0};
-        for (size_t i = 0; i < lexemes.count; ++i) {
-            if (lexemes.ops[i] == T_NEWLINE) {
-                continue;
-            }
-            Str w = lexemes.strs[i];
-            char* close = w.value[0] == '[' ? strstr(w.value, "]=") : NULL;
-            if (close) {
-                Str key_raw = {.value = arena_malloc(scratch, (size_t)(close - w.value), char),
-                               .length = (size_t)(close - w.value)};
-                memcpy(key_raw.value, w.value + 1, key_raw.length - 1);
-                Str* key = word_expand_str(key_raw, WF_NONE, sh, scratch);
-                Str value_raw = {.value = close + 2, .length = w.length - (size_t)(close + 2 - w.value)};
-                Str* value = word_expand_str(value_raw, WF_ASSIGNMENT, sh, scratch);
-                if (!key || !value) {
-                    return false;
-                }
-                keys[n] = *key;
-                vals[n++] = *value;
-                continue;
-            }
-            Str* word = word_expand_str(w, WF_NONE, sh, scratch);
-            if (!word) {
-                return false;
-            }
-            if (!pending_key.value) {
-                pending_key = *word;
-            }
-            else {
-                keys[n] = pending_key;
-                vals[n++] = *word;
-                pending_key = (Str){0};
-            }
-        }
-        if (pending_key.value) { // a key without its value: an empty value
-            keys[n] = pending_key;
-            vals[n++] = Str_Lit("");
-        }
-        Assoc* target = vars_assoc(sh, a.name, !a.append);
-        if (!target) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            assoc_set(target, keys[i], vals[i], &sh->arena);
-        }
-        return true;
-    }
-    if (assoc && a.has_sub) { // m[key]=value: the key is a string, not arithmetic
-        Str* key = word_expand_str(a.sub, WF_NONE, sh, scratch);
-        Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
-        if (!key || !value) {
-            return false;
-        }
-        *shown = *value;
-        Assoc* target = vars_assoc(sh, a.name, false);
-        if (!target) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        Str v = *value;
-        Str* old = assoc_get(target, *key);
-        if (a.append && old) {
-            v = *estrcat(old, value, scratch);
-        }
-        assoc_set(target, *key, v, &sh->arena);
-        return true;
-    }
-
-    if (a.compound) {
-        // the words between the parentheses: [sub]=value, or words expanded like arguments (split, globbed)
-        Str inner = {.value = arena_malloc(scratch, a.value.length - 2, char), .length = a.value.length - 2};
-        memcpy(inner.value, a.value.value + 1, inner.length - 1);
-        inner.value[inner.length - 1] = 0;
-        Lexemes lexemes = {0};
-        lex(inner, &lexemes, scratch);
-
-        size_t capacity = lexemes.count + 1;
-        int64_t* idxs = arena_malloc(scratch, capacity, int64_t);
-        Str* vals = arena_malloc(scratch, capacity, Str);
-        size_t n = 0;
-        Array* existing = vars_array_get(sh->vars, a.name);
-        int64_t next = 0;
-        if (a.append) {
-            Var* v = vars_get(sh->vars, a.name);
-            next = existing ? array_max(existing) + 1 : (v ? 1 : 0);
-        }
-        for (size_t i = 0; i < lexemes.count; ++i) {
-            enum Token tok = (enum Token)lexemes.ops[i];
-            if (tok == T_NEWLINE) {
-                continue;
-            }
-            Str w = lexemes.strs[i];
-            char* close = w.value[0] == '[' ? strstr(w.value, "]=") : NULL;
-            if (close) { // [sub]=value
-                Str sub = {.value = w.value + 1, .length = (size_t)(close - w.value)};
-                char* sub_copy = arena_malloc(scratch, sub.length, char);
-                memcpy(sub_copy, sub.value, sub.length - 1);
-                sub_copy[sub.length - 1] = 0;
-                int64_t idx;
-                if (!array_index(sh, (Str){.value = sub_copy, .length = sub.length}, existing, &idx, scratch)) {
-                    return false;
-                }
-                Str raw_value = {.value = close + 2, .length = w.length - (size_t)(close + 2 - w.value)};
-                Str* value = word_expand_str(raw_value, WF_ASSIGNMENT, sh, scratch);
-                if (!value) {
-                    return false;
-                }
-                if (n + 1 >= capacity) {
-                    break;
-                }
-                idxs[n] = idx;
-                vals[n++] = *value;
-                next = idx + 1;
-                continue;
-            }
-            Fields f = {0};
-            if (!exec_expand_words(sh, &w, 1, &f, scratch)) {
-                return false;
-            }
-            for (size_t k = 0; k < f.count; ++k) {
-                if (n + 1 >= capacity) { // a word that expanded to many fields: grow
-                    size_t bigger = capacity * 2 + f.count;
-                    int64_t* gi = arena_malloc(scratch, bigger, int64_t);
-                    Str* gv = arena_malloc(scratch, bigger, Str);
-                    memcpy(gi, idxs, n * sizeof(int64_t));
-                    memcpy(gv, vals, n * sizeof(Str));
-                    idxs = gi;
-                    vals = gv;
-                    capacity = bigger;
-                }
-                idxs[n] = next++;
-                vals[n++] = f.strs[k];
-            }
-        }
-
-        Array* arr = vars_array(sh, a.name, !a.append);
-        if (!arr) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            array_set(arr, idxs[i], vals[i], &sh->arena);
-        }
-        return true;
-    }
-
-    Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
-    if (!value) {
+    Expanded_Assign e;
+    if (!assign_expand(sh, raw, vars_assoc_get(sh->vars, a.name) != NULL, &e, scratch)) {
         return false;
     }
-    *shown = *value;
-
-    if (a.has_sub) {
-        Array* arr = vars_array(sh, a.name, false);
-        if (!arr) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        int64_t idx;
-        if (!array_index(sh, a.sub, arr, &idx, scratch)) {
-            return false;
-        }
-        Str v = *value;
-        Str* old = array_get(arr, idx);
-        if (a.append && old) {
-            v = *estrcat(old, value, scratch);
-        }
-        array_set(arr, idx, v, &sh->arena);
-        return true;
-    }
-
-    Str v = *value;
-    if (a.append) { // NAME+=value appends to the string (to element 0 of an array)
-        Var* var = vars_get(sh->vars, a.name);
-        Str old = {0};
-        if (var && var->type == V_STR) {
-            old = var->val.s;
-        }
-        else if (var && var->type == V_NUM) {
-            old = *numtostr(var->val.n, scratch);
-        }
-        else if (var && var->type == V_ARRAY && array_get(var->val.a, 0)) {
-            old = *array_get(var->val.a, 0);
-        }
-        else if (!var && getenv(a.name.value)) {
-            old = Str_Get(getenv(a.name.value));
-        }
-        if (old.value) {
-            v = *estrcat(&old, value, scratch);
-        }
-    }
-    if (!vars_set_str(sh, a.name, v)) {
-        sh->status = EXIT_FAILURE;
-        return false;
-    }
-    return true;
+    *shown = e.shown;
+    return assign_store(sh, &e, scratch);
 }
 
 /* Functions */
@@ -2393,7 +2443,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     Str ifs = Str_Lit(" \t\n");
     Var* ifs_var = vars_get(ex->sh->vars, Str_Lit("IFS"));
     if (ifs_var && ifs_var->type == V_STR) {
-        ifs = ifs_var->val.s;
+        ifs = *estrdup(&ifs_var->val.s, scratch); // IFS can be one of the names
     }
     else if (getenv("IFS")) {
         ifs = (Str){.value = getenv("IFS"), .length = strlen(getenv("IFS")) + 1};
@@ -2774,8 +2824,9 @@ static void xtrace(Exec* restrict ex, const char* restrict prefix, Str* restrict
     Str ps4 = Str_Lit("+ ");
     Var* v = vars_get(ex->sh->vars, Str_Lit("PS4"));
     if (v && v->type == V_STR) {
-        Str* expanded = word_expand_str(v->val.s, WF_NONE, ex->sh, &scratch);
-        ps4 = expanded ? *expanded : v->val.s;
+        ps4 = *estrdup(&v->val.s, &scratch); // expanding it can change PS4
+        Str* expanded = word_expand_str(ps4, WF_NONE, ex->sh, &scratch);
+        ps4 = expanded ? *expanded : ps4;
     }
     fflush(stdout);
     fputs(ps4.value, stderr);
@@ -3588,12 +3639,12 @@ static bool exec_var_is_set(const char* name)
     if (m) {
         return assoc_get(m, (Str){.value = sub, .length = sub_len + 1}) != NULL;
     }
-    Array* arr = vars_array_get(sh->vars, var_name);
     Arena scratch = sh->scratch;
     int64_t idx;
     if (!word_arith((Str){.value = sub, .length = sub_len + 1}, sh, &scratch, &idx)) {
         return false;
     }
+    Array* arr = vars_array_get(sh->vars, var_name);
     if (arr) {
         if (idx < 0) {
             idx += array_max(arr) + 1;

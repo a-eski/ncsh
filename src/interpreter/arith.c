@@ -222,6 +222,13 @@ static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, s
         arith_error(a, "expression recursion level exceeded");
         return 0;
     }
+    bool number = true;
+    for (size_t i = 0; i < value_len && number; ++i) {
+        number = value[i] >= '0' && value[i] <= '9';
+    }
+    if (!number) { // evaluating the text can change the variable it's from: x="x=5"
+        value = estrdup(&(Str){.value = (char*)value, .length = value_len + 1}, a->scratch)->value;
+    }
     Arith inner = {.s = value, .len = value_len, .sh = a->sh, .scratch = a->scratch, .skip = a->skip,
                    .depth = a->depth + 1};
     int64_t rv = arith_comma(&inner);

@@ -448,6 +448,27 @@ same 'cd; pwd | grep -c home; unset HOME; cd 2>/dev/null; echo $?; cd - 2>/dev/n
 same 'set -- a b; shift 5; echo $?; shift x 2>/dev/null; shift 2; echo $#'
 same 'alias x="echo aliased"; alias x; alias | grep -c x=; x 2>/dev/null; echo $?; unalias x; unalias nosuch 2>/dev/null; echo $?; alias nosuch 2>/dev/null; echo $?'
 
+# expansions that change a variable while they use it
+same 'x=ab; echo ${x#$((x=1))} $x; x=1b; echo ${x#$((x=1))} $x; x=b1; echo ${x%$((x=1))} $x'
+same 'x=ab; echo ${x/a/$((x=1))} $x; x=ab; echo ${x^^$((x=1))} $x'
+same 'x=abcdef; echo ${x:$((x=1)):2} $x; x=abcdef; echo ${x:x=1:2} $x'
+same 'a=(1 2 3); echo "${a[@]/1/$((a[1]=9))}"; a=(1 2 3); echo "${a[@]#$((a[1]=9))}"'
+same 'a=(1 2 3); echo "${a[@]:$((a[5]=9, 1)):9}"; a=(1 2 3); echo "${a[@]/1/$((a[1]=9, a[7]=1, a[8]=1, a[9]=1, a[10]=1, a[11]=1, a[12]=1))}"'
+same 'declare -A m=([x]=1); echo "${m[@]/1/$((m[y]=1))}"; declare -A n=([x]=1); echo "${n[@]:$((n[y]=1,0)):9}"'
+same 'x=12; echo "${x[@]/1/$((x=31))}"'
+same 'x="x=5"; echo $((x)) $x; x="x=5,x"; echo $((x+x)) $x; a=("a[0]=7,a[3]=4"); echo $((a[0])) ${a[@]}'
+same 'declare -A m=([k]="m[k]=3"); echo $((m[k])) ${m[k]}'
+same '{ PS4='"'"'$((PS4=1))+ '"'"'; set -x; echo hi; echo ho; } 2>&1'
+same 'IFS=; x=a:b; set -- $x${IFS:=:}; echo $# "$1"'
+
+# subscripts of NAME=( ) belong to the new array, or to the array with what += added so far
+same 'a=(1 2 3); a+=([-1]=x y); declare -p a; a=(1 2 3); a=([5]=x [-1]=z); declare -p a'
+same 'a=(1 2 3); a=(${a[2]} $((a[0]=5)) ${a[0]}); declare -p a; a=(1 2); a+=($((a[7]=5))); declare -p a'
+same 'i=0; a[i++]=v; echo $i; declare -p a; a=(1 2 3); a[-1]=z; a[-1]+=y; declare -p a; x=q; x=(1 $x 2); declare -p x'
+same 'x="1 2"; a=($x [5]=foo $x [1]=q); declare -p a; a=(1 2); a=([0]+=5); a+=([0]+=5); declare -p a; i=0; a=([i++]=$i [i++]=$i); declare -p a'
+same 'declare -A m=([0]=a); m+=b; echo "${m[0]}"; a=(); echo "[${a[@]:0}]" "[${!a[@]}]"'
+same 'a=([-1]=x y) 2>/dev/null; echo $?; declare -p a; a[-5]=x; echo not reached'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'

@@ -977,12 +977,12 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
                 assoc_unset(m, sub, &shell->arena);
                 continue;
             }
-            Array* arr = vars_array_get(shell->vars, name);
             int64_t idx;
             if (!word_arith(sub, shell, scratch, &idx)) {
                 status = EXIT_FAILURE;
                 continue;
             }
+            Array* arr = vars_array_get(shell->vars, name);
             if (arr) {
                 if (idx < 0) {
                     idx += array_max(arr) + 1;
