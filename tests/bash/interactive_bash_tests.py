@@ -26,6 +26,7 @@ import interactive_tests as it  # noqa: E402
 
 NCSH_BASH = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "./bin/ncsh-bash")
 PROMPT = "$ "
+BASH_VERSION = tuple(int(n) for n in os.popen("bash -c 'echo ${BASH_VERSINFO[@]:0:2}'").read().split())
 check = it.check
 
 
@@ -175,7 +176,8 @@ def finished_jobs(sh, _):
     lines("sleep 0.7 &", "[1] PID")
     lines("fg", "sleep 0.7")
     lines("true")
-    lines("sleep 0.3 & fg", "sleep 0.3", "[1] PID")
+    # bash 5.3 forgets jobs that ended in the foreground
+    lines("sleep 0.3 & fg", "sleep 0.3", *(["[1] PID"] if BASH_VERSION < (5, 3) else []))
     lines("IFS=:0; sleep 0.1 & sleep 0.3", "[1] PID", "[1]+  Done  sleep 0.1")
     lines("unset IFS; set -u; sleep 0.1 & sleep 0.3", "[1] PID", "[1]+  Done  sleep 0.1")
     lines("set +u")
@@ -209,7 +211,9 @@ def finished_jobs(sh, _):
     lines("sleep 0.6", "[1]+  Stopped  { sleep 0.4; read -r x; }")
     lines("kill -9 $!; sleep 0.2", "[1]+  Killed  { sleep 0.4; read -r x; }")
     lines("[[ abc =~ b ]]; true & sleep 0.2; echo $? ${BASH_REMATCH[0]}", "0 b", "[1] PID", "[1]+  Done  true")
-    lines("(exit 6) & sleep 0.2; wait $!; echo $?", "6")  # bash forgets it in wait
+    # bash forgets it in wait, 5.3 prints it then
+    lines("(exit 6) & sleep 0.2; wait $!; echo $?", *(["[1]+  Exit 6  ( exit 6 )"] if BASH_VERSION >= (5, 3) else []),
+          "6")
 
 
 def last_argument(sh, _):
@@ -229,7 +233,7 @@ def last_argument(sh, _):
     sh.output("echo kept")
     sh.output("echo )")
     check("$_ after a syntax error", sh.output("echo $_"), "kept\n")
-    check("$? after a syntax error", sh.output("echo )\necho $?"), "\n2\n")
+    check("$? after a syntax error", sh.output("echo )\necho $?"), "\n2\n" if BASH_VERSION >= (5, 0) else "\n1\n")
     sh.output("PS1='<$_>$ '")
     check("$_ in the prompt", sh.send("echo in prompt", wait_for=PROMPT), "\n<prompt>$ ")
     check("$? stays", sh.output("(exit 5)\necho $? $?"), "5 5\n")

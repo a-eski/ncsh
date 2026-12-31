@@ -97,10 +97,11 @@ Fix these before using ncsh as a login shell.
   names, those are cut (`ListColumns`).
 - [x] `$_` was the last argument of the loop's own commands. It's saved in the same `eval` as the command
   (`__ncsh_bash_save`).
-- [x] A job that ended before the next prompt had no `Done` line (`__ncsh_bash_report_jobs`). Bash 5.2 and newer only keep
-  the status of jobs that ran in the background, `wait` tells which ones did. Before 5.2 it's a guess: jobs that were
-  there before the command, and the last one it started.
-- [ ] `sleep 1 & wait` has no lines about the job: bash forgets it in `wait`, before the loop can look.
+- [x] A job that ended before the next prompt had no `Done` line (`__ncsh_bash_report_jobs`). Bash 5.1 and newer only
+  keep the status of jobs that ran in the background, `wait` tells which ones did.
+- [ ] Before bash 5.1 it's a guess: a job that `fg` ended has a `Done` line, and of several short jobs on one line only
+  the last has one.
+- [ ] `sleep 1 & wait` has no lines about the job before bash 5.3: bash forgets it in `wait`, before the loop can look.
 - [ ] `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
 
 ## 7. Missing for a login shell

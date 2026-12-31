@@ -58,13 +58,15 @@ __ncsh_bash_leave() {
 # Prints what bash's own prompt does about jobs: the number and process id of new background jobs, like [1] 1234, and
 # the ones that ended, like [1]+  Done. Here bash keeps all of them, also programs that ran in the foreground.
 # $1: status of the last command, or quiet to not print new jobs
-__ncsh_bash_bg=${!-}
+__ncsh_bash_bg=$(set +u; printf '%s' "$!")
 __ncsh_bash_known_jobs=' '
 __ncsh_bash_resumed=' ' # process ids of jobs that bg started
 __ncsh_bash_report_jobs() {
+    local -
+    set +u # bash 4.4: ${!-} is an error without background jobs
     # no jobs before and no new ones, only programs that ran in the foreground.
     # 148: a job was stopped with Ctrl-Z, it isn't new when bg starts it
-    if [[ $__ncsh_bash_known_jobs == ' ' && ${!-} == "$__ncsh_bash_bg" && ${1-} != 148 ]]; then
+    if [[ $__ncsh_bash_known_jobs == ' ' && $! == "$__ncsh_bash_bg" && ${1-} != 148 ]]; then
         builtin jobs -n >/dev/null 2>&1
         return
     fi
@@ -79,20 +81,25 @@ __ncsh_bash_report_jobs() {
         read -r number pid state known <<<"${rows[i]}"
         case $state in
             Running) ;;
-            Stopped) text[i]=$(builtin jobs "%$number") ;;
-            *) [[ -n $known || ${!-} != "$__ncsh_bash_bg" ]] && text[i]=$(builtin jobs "%$number") ;;
+            Stopped)
+                text[i]=$(builtin jobs "%$number")
+                # bash 5.3 printed the one that Ctrl-Z stopped
+                (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 503 )) &&
+                    [[ ${1-} == 148 && ${text[i]} == "[$number]+"* ]] && text[i]=
+                ;;
+            *) [[ -n $known || $! != "$__ncsh_bash_bg" ]] && text[i]=$(builtin jobs "%$number") ;;
         esac
     done
     for i in "${!rows[@]}"; do
         read -r number pid state known <<<"${rows[i]}"
         case $state in
             Running) ;;
-            Stopped) [[ $pid == "${!-}" ]] || known=known ;; # it ran in the foreground
+            Stopped) [[ $pid == "$!" ]] || known=known ;; # it ran in the foreground
             *)
                 builtin jobs "%$number" >/dev/null 2>&1 # bash forgets it after this
                 [[ -n ${text[i]-} ]] || continue
                 if ! __ncsh_bash_is_background "$pid" "$known" "$state" "${text[i]}"; then
-                    [[ -z $known && $pid == "${!-}" ]] || continue
+                    [[ -z $known && $pid == "$!" ]] || continue
                     text[i]= # fg on the same line
                 fi
                 ;;
@@ -101,21 +108,22 @@ __ncsh_bash_report_jobs() {
         [[ -n ${text[i]-} ]] && texts+=${text[i]}$'\n'
     done
     printf '%s' "$texts" >&2
-    if [[ ${!-} != "$__ncsh_bash_bg" && $__ncsh_bash_known_jobs == *" ${!-} "* ]]; then
-        __ncsh_bash_resumed=" ${!-} $__ncsh_bash_resumed"
+    if [[ $! != "$__ncsh_bash_bg" && $__ncsh_bash_known_jobs == *" $! "* ]]; then
+        __ncsh_bash_resumed=" $! $__ncsh_bash_resumed"
     fi
     __ncsh_bash_known_jobs=${list%%$'\n'*}
-    __ncsh_bash_bg=${!-}
+    __ncsh_bash_bg=$!
 }
 
-# if the job with the last process $1, that ended and that bash forgot, ran in the background: bash only keeps the
-# status of those. $2: set if it's a job from before the last command, $3: its state, $4: what bash prints about it
+# if the job with the last process $1, that ended and that bash forgot, ran in the background: bash 5.1 and newer
+# only keep the status of those. $2: set if it's a job from before the last command, $3: its state, $4: what bash prints about it
 __ncsh_bash_is_background() {
     # stopped with Ctrl-Z, and then started by bg or killed. fg can have ended it when it wasn't
     [[ $__ncsh_bash_resumed == *" $1 "* ]] && return
     [[ $__ncsh_bash_known_jobs == *" $1:stopped "* && $3 != @(Done|Exit|Interrupt) ]] && return
-    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 502 )) || [[ $4 == *'Exit 127 '* ]]; then
-        [[ -n $2 || $1 == "${!-}" ]]
+    # wait can't tell: a guess
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501 )) || [[ $4 == *'Exit 127 '* ]]; then
+        [[ -n $2 || $1 == "$!" ]]
         return
     fi
     builtin wait "$1" 2>/dev/null

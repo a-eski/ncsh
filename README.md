@@ -259,7 +259,7 @@ Limitations:
 * Requires bash 4.4+.
 * Multiline commands are kept in bash history but not in ncsh history (it stores one command per line).
 * Tools that hook bash's DEBUG trap to detect when a command starts (bash-preexec, atuin) also see the loop's own commands.
-* A job that `wait` ended on the same line that started it, like `sleep 1 & wait`, has no `Done` line.
+* A job that `wait` ended on the same line that started it, like `sleep 1 & wait`, has no `Done` line before bash 5.3.
 * `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
 
 ## Running tests
