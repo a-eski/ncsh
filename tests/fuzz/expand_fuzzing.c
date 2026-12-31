@@ -154,16 +154,16 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     shell_init(&shell, &arena, environ);
     // some variables and an alias for the input to refer to
     vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
-    Num forty_two = estrtonum(Str_Lit("42")); // not inside Var_n: the macro would split Str_Lit's commas
-    *vars_add_or_get(shell.vars, Str_Lit("NUM"), &shell.arena) = Var_n(forty_two);
+    vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));
+    vars_set_str(&shell, Str_Lit("SELF"), Str_Lit("SELF=5")); // $((SELF)) changes the text it evaluates
     vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
     vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
     Array* arr = vars_array(&shell, Str_Lit("ARR"), true); // ${ARR[@]}, ${!ARR[@]}, ${ARR[3]} ...
-    array_set(arr, 0, Str_Lit("zero"), &shell.arena);
-    array_set(arr, 3, Str_Lit("t h"), &shell.arena);
+    array_set(arr, 0, Str_Lit("zero"));
+    array_set(arr, 3, Str_Lit("t h"));
     Assoc* map = vars_assoc(&shell, Str_Lit("MAP"), true); // ${MAP[key]}, ${!MAP[@]} ...
-    assoc_set(map, Str_Lit("key"), Str_Lit("value"), &shell.arena);
-    assoc_set(map, Str_Lit("a b"), Str_Lit(""), &shell.arena);
+    assoc_set(map, Str_Lit("key"), Str_Lit("value"));
+    assoc_set(map, Str_Lit("a b"), Str_Lit(""));
     shell.params_count = 2;
     shell.params = arena_malloc(&shell.arena, 2, Str);
     shell.params[0] = Str_Lit("p 1");
@@ -182,6 +182,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         expand_node(rv.root, &shell, scratch_arena, 0);
     }
 
+    vars_free(&shell);
     alias_reset(); // the alias table lives in this run's arena
     ARENA_TEST_TEARDOWN;
     SCRATCH_ARENA_TEST_TEARDOWN;

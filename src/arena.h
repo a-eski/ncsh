@@ -55,6 +55,15 @@ void arena_release(void* start, size_t size);
  */
 void arena_trim(const Arena* restrict arena, size_t keep);
 
+/* heap_malloc
+ * Zeroed memory that's freed with free: for what's replaced while the shell runs (see vars.h), an arena can't give that
+ * back. Like an arena, it ends the shell when there's no memory left.
+ */
+#define heap_malloc(count, type) (type*)heap_malloc__(count, sizeof(type))
+
+[[nodiscard]]
+void* heap_malloc__(size_t count, size_t size);
+
 /* arena_malloc
  * Call to allocate in the arena.
  * Convience wrapper for arena_malloc__

@@ -50,6 +50,7 @@ void conf_init_creates_rc_file_test()
     eassert(created);
 
     alias_reset();
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -95,6 +96,7 @@ void conf_init_finds_rc_file_test()
     eassert(found);
     eassert(kept);
 
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -124,6 +126,7 @@ void conf_location_xdg_config_home_test()
     eassert(matches);
     eassert(created);
 
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -155,6 +158,7 @@ void conf_location_home_test()
     eassert(matches);
     eassert(created);
 
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -181,6 +185,7 @@ void conf_process_alias_test()
     eassert(result.value && !strcmp(result.value, "git")); // used to lose its last character
 
     alias_reset();
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -196,6 +201,7 @@ void conf_process_crlf_test()
     eassert(result.value && !strcmp(result.value, "ls -l"));
 
     alias_reset();
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -211,6 +217,7 @@ void conf_process_invalid_lines_test()
     eassert(!alias_check(Str_Lit("ll")).value);
 
     alias_reset();
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -230,6 +237,7 @@ void conf_process_path_test()
 
     setenv("PATH", original, 1);
     free(original);
+    vars_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 

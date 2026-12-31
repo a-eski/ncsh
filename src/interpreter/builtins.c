@@ -974,7 +974,7 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
             }
             Assoc* m = vars_assoc_get(shell->vars, name);
             if (m) { // unset 'm[key]': the key as it is
-                assoc_unset(m, sub, &shell->arena);
+                assoc_unset(m, sub);
                 continue;
             }
             int64_t idx;
@@ -1088,17 +1088,15 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
 static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     if (argc < 2) {
-        for (size_t k = 0; k < var_size; ++k) {
-            Var* var = &shell->vars->vals[k];
-            if (!shell->vars->keys[k].value || var->type == V_EMPTY) {
+        for (size_t k = 0; k < shell->vars->capacity; ++k) {
+            Var_Entry* entry = shell->vars->slots[k];
+            if (!entry || entry->var.type == V_EMPTY) {
                 continue;
             }
-            if (var->type == V_NUM) {
-                tty_dprint(vm_output_fd, "%s=%d\n", shell->vars->keys[k].value, var->val.n.value.i);
-            }
-            else if (var->type == V_ASSOC) { // name=([key]="value" )
+            Var* var = &entry->var;
+            if (var->type == V_ASSOC) { // name=([key]="value" )
                 Assoc* m = var->val.m;
-                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
                 for (size_t e = 0; e < m->count; ++e) {
                     tty_dprint(vm_output_fd, "[%s]=\"%s\" ", m->keys[e].value, m->vals[e].value);
                 }
@@ -1106,14 +1104,14 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
             }
             else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
                 Array* arr = var->val.a;
-                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
                 for (size_t e = 0; e < arr->count; ++e) {
                     tty_dprint(vm_output_fd, "%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
                 }
                 tty_dprint(vm_output_fd, ")\n");
             }
             else {
-                tty_dprint(vm_output_fd, "%s=%s\n", shell->vars->keys[k].value, var->val.s.value);
+                tty_dprint(vm_output_fd, "%s=%s\n", entry->name.value, var->val.s.value);
             }
         }
         return EXIT_SUCCESS;

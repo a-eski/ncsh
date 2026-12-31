@@ -60,6 +60,16 @@ void arena_trim(const Arena* restrict arena, size_t keep)
     madvise(arena->start + keep, available - keep, MADV_DONTNEED);
 }
 
+void* heap_malloc__(size_t count, size_t size)
+{
+    assert(count); assert(size);
+    void* memory = calloc(count, size);
+    if (!memory) {
+        arena_abort_fn__();
+    }
+    return memory;
+}
+
 [[nodiscard]]
 ATTR_MALLOC
 ATTR_ALLOC_ALIGN(4)

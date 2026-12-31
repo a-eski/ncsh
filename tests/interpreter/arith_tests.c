@@ -41,7 +41,9 @@ static bool var_is(Shell* shell, const char* name, const char* expected)
     char* envp[] = {NULL};                                                                                             \
     shell_init(&shell, &a, envp)
 
-#define ARITH_TEST_TEARDOWN ARENA_TEST_TEARDOWN
+#define ARITH_TEST_TEARDOWN                                                                                            \
+    vars_free(&shell);                                                                                                 \
+    ARENA_TEST_TEARDOWN
 
 void arith_basic_test()
 {

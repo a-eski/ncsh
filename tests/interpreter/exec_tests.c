@@ -33,6 +33,7 @@ extern char** environ;
     shell_init(&shell, &a, environ)
 
 #define EXEC_TEST_TEARDOWN                                                                                             \
+    vars_free(&shell);                                                                                                 \
     SCRATCH_ARENA_TEST_TEARDOWN;                                                                                       \
     ARENA_TEST_TEARDOWN
 

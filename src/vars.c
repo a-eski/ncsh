@@ -13,18 +13,108 @@
 #include "vars.h"
 #include "eskilib/str.h"
 
+constexpr size_t vars_initial_capacity = 128;
+
 void vars_new(Shell* restrict shell)
 {
     assert(shell);
 
-    shell->vars = arena_malloc(&shell->arena, 1, Vars);
+    shell->vars = heap_malloc(1, Vars);
+    shell->vars->slots = heap_malloc(vars_initial_capacity, Var_Entry*);
+    shell->vars->capacity = vars_initial_capacity;
+}
+
+/* str_own
+ * A copy of s on the heap, null terminated.
+ */
+[[nodiscard]]
+static Str str_own(Str s)
+{
+    size_t len = s.length ? s.length - 1 : 0;
+    char* copy = heap_malloc(len + 1, char);
+    if (len) {
+        memcpy(copy, s.value, len);
+    }
+    return (Str){.value = copy, .length = len + 1};
+}
+
+static void array_free(Array* restrict a)
+{
+    for (size_t i = 0; i < a->count; ++i) {
+        free(a->vals[i].value);
+    }
+    free(a->idx);
+    free(a->vals);
+    free(a);
+}
+
+static void assoc_free(Assoc* restrict m)
+{
+    for (size_t i = 0; i < m->count; ++i) {
+        free(m->keys[i].value);
+        free(m->vals[i].value);
+    }
+    free(m->keys);
+    free(m->vals);
+    free(m->slots);
+    free(m);
+}
+
+void var_clear(Var* restrict var)
+{
+    assert(var);
+    switch (var->type) {
+    case V_STR: free(var->val.s.value); break;
+    case V_ARRAY: array_free(var->val.a); break;
+    case V_ASSOC: assoc_free(var->val.m); break;
+    case V_EMPTY: break;
+    }
+    *var = (Var){0};
+}
+
+Var var_take(Var* restrict var)
+{
+    assert(var);
+    Var value = *var;
+    *var = (Var){0};
+    return value;
+}
+
+void var_put(Var* restrict var, Var value)
+{
+    var_clear(var);
+    *var = value;
+}
+
+static void var_entry_free(Var_Entry* entry)
+{
+    var_clear(&entry->var);
+    free(entry->name.value);
+    free(entry);
+}
+
+void vars_free(Shell* restrict shell)
+{
+    assert(shell);
+    Vars* vars = shell->vars;
+    if (!vars) {
+        return;
+    }
+    for (size_t i = 0; i < vars->capacity; ++i) {
+        if (vars->slots[i]) {
+            var_entry_free(vars->slots[i]);
+        }
+    }
+    free(vars->slots);
+    free(vars);
+    shell->vars = NULL;
 }
 
 #define VARS_FNV_OFFSET 14695981039346656037ULL
 #define VARS_FNV_PRIME 1099511628211ULL
 
 /* vars_hash
- * FNV-1a. Was a loop starting at the FNV offset instead of 0, so it never ran and every key hashed the same.
+ * FNV-1a.
  */
 [[nodiscard]]
 static uint64_t vars_hash(Str key)
@@ -48,94 +138,198 @@ static bool vars_key_eq(Str a, Str b)
 }
 
 /* vars_find
- * Returns: index of key's slot, or of the empty slot where it would go. var_size when the table is full and key isn't in it.
+ * Returns: index of key's slot, or of the empty slot where it would go. There always is one: the table is never full.
  */
 [[nodiscard]]
-static size_t vars_find(Vars* restrict vars, Str key)
+static size_t vars_find(Vars* restrict vars, Str key, uint64_t hash)
 {
-    constexpr size_t mask = var_size - 1;
-    size_t i = (size_t)vars_hash(key) & mask;
-    for (size_t probes = 0; probes < var_size; ++probes, i = (i + 1) & mask) {
-        if (!vars->keys[i].value || vars_key_eq(vars->keys[i], key)) {
-            return i;
-        }
+    size_t mask = vars->capacity - 1;
+    size_t i = (size_t)hash & mask;
+    while (vars->slots[i] && (vars->slots[i]->hash != hash || !vars_key_eq(vars->slots[i]->name, key))) {
+        i = (i + 1) & mask;
     }
-    return var_size;
+    return i;
+}
+
+/* vars_rebuild
+ * Make room: drop the entries of variables that were unset, and double the capacity when that isn't enough.
+ */
+static void vars_rebuild(Vars* restrict vars)
+{
+    size_t live = 0;
+    for (size_t i = 0; i < vars->capacity; ++i) {
+        Var_Entry* entry = vars->slots[i];
+        live += entry && (entry->var.type != V_EMPTY || entry->var.readonly);
+    }
+
+    Vars old = *vars;
+    vars->capacity = live >= old.capacity / 2 ? old.capacity * 2 : old.capacity;
+    vars->slots = heap_malloc(vars->capacity, Var_Entry*);
+    vars->count = live;
+    for (size_t i = 0; i < old.capacity; ++i) {
+        Var_Entry* entry = old.slots[i];
+        if (!entry) {
+            continue;
+        }
+        if (entry->var.type == V_EMPTY && !entry->var.readonly) {
+            var_entry_free(entry);
+            continue;
+        }
+        size_t k = (size_t)entry->hash & (vars->capacity - 1);
+        while (vars->slots[k]) {
+            k = (k + 1) & (vars->capacity - 1);
+        }
+        vars->slots[k] = entry;
+    }
+    free(old.slots);
+}
+
+Var* vars_slot(Vars* restrict vars, Str key)
+{
+    assert(vars);
+    if (!key.value || key.length < 2) {
+        return NULL;
+    }
+    Var_Entry* entry = vars->slots[vars_find(vars, key, vars_hash(key))];
+    return entry ? &entry->var : NULL;
 }
 
 Var* vars_get(Vars* restrict vars, Str key)
+{
+    Var* var = vars_slot(vars, key);
+    return var && var->type != V_EMPTY ? var : NULL;
+}
+
+Var* vars_add_or_get(Vars* restrict vars, Str key)
 {
     assert(vars);
     if (!key.value || key.length < 2) {
         return NULL;
     }
 
-    size_t i = vars_find(vars, key);
-    if (i == var_size || !vars->keys[i].value || vars->vals[i].type == V_EMPTY) {
-        return NULL;
+    uint64_t hash = vars_hash(key);
+    size_t i = vars_find(vars, key, hash);
+    if (!vars->slots[i]) {
+        if ((vars->count + 1) * 4 > vars->capacity * 3) {
+            vars_rebuild(vars);
+            i = vars_find(vars, key, hash);
+        }
+        Var_Entry* entry = heap_malloc(1, Var_Entry);
+        *entry = (Var_Entry){.name = str_own(key), .hash = hash};
+        vars->slots[i] = entry;
+        ++vars->count;
     }
-    return vars->vals + i;
+    return &vars->slots[i]->var;
 }
 
-Var* vars_add_or_get(Vars* restrict vars, Str key, Arena* restrict arena)
-{
-    assert(vars); assert(arena);
-    if (!key.value || key.length < 2) {
-        return NULL;
-    }
-
-    size_t i = vars_find(vars, key);
-    if (i == var_size) {
-        return NULL;
-    }
-    if (!vars->keys[i].value) {
-        size_t len = key.length - 1;
-        char* copy = arena_malloc(arena, len + 1, char);
-        memcpy(copy, key.value, len);
-        vars->keys[i] = (Str){.value = copy, .length = len + 1};
-        vars->vals[i] = (Var){0};
-    }
-    return vars->vals + i;
-}
-
-bool vars_set_str(Shell* restrict shell, Str key, Str value)
+/* vars_to_change
+ * The variable named key, added when it isn't there. NULL when it's readonly (the error is printed).
+ */
+[[nodiscard]]
+static Var* vars_to_change(Shell* restrict shell, Str key)
 {
     assert(shell);
-    Var* var = vars_add_or_get(shell->vars, key, &shell->arena);
-    if (!var) {
-        return false;
-    }
-    if (var->readonly) {
+    Var* var = vars_add_or_get(shell->vars, key);
+    if (var && var->readonly) {
         fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
-        return false;
+        return NULL;
     }
+    return var;
+}
 
-    size_t len = value.length ? value.length - 1 : 0;
-    char* copy = arena_malloc(&shell->arena, len + 1, char);
-    if (len) {
-        memcpy(copy, value.value, len);
-    }
-    if (var->type == V_ARRAY) { // NAME=value on an array sets its element 0, like bash
-        array_set(var->val.a, 0, (Str){.value = copy, .length = len + 1}, &shell->arena);
-        return true;
-    }
-    if (var->type == V_ASSOC) { // and on an associative array the element "0"
-        assoc_set(var->val.m, Str_Lit("0"), (Str){.value = copy, .length = len + 1}, &shell->arena);
-        return true;
-    }
-    *var = Var_s(((Str){.value = copy, .length = len + 1}));
-    var->readonly = false;
-
-    // keep exported variables exported: commands get the environment, not the shell's variables
-    size_t key_len = key.length - 1;
+/* vars_env_update
+ * Keep exported variables exported: commands get the environment, not the shell's variables.
+ */
+static void vars_env_update(Shell* restrict shell, Str key, const char* restrict value)
+{
     char name[256];
+    size_t key_len = key.length - 1;
     if (key_len < sizeof(name)) {
         memcpy(name, key.value, key_len);
         name[key_len] = 0;
         if (getenv(name) || shell->opt.allexport) { // set -a exports every assignment
-            setenv(name, copy, 1);
+            setenv(name, value, 1);
         }
     }
+}
+
+bool vars_set_str(Shell* restrict shell, Str key, Str value)
+{
+    Var* var = vars_to_change(shell, key);
+    if (!var) {
+        return false;
+    }
+    if (var->type == V_ARRAY) { // NAME=value on an array sets its element 0, like bash
+        array_set(var->val.a, 0, value);
+        return true;
+    }
+    if (var->type == V_ASSOC) { // and on an associative array the element "0"
+        assoc_set(var->val.m, Str_Lit("0"), value);
+        return true;
+    }
+
+    Str copy = str_own(value); // before the old value is freed: value can be part of it
+    var_put(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+    vars_env_update(shell, key, copy.value);
+    return true;
+}
+
+/* str_concat
+ * a and b joined, on the heap.
+ */
+[[nodiscard]]
+static Str str_concat(Str a, Str b)
+{
+    size_t a_len = a.length ? a.length - 1 : 0;
+    size_t b_len = b.length ? b.length - 1 : 0;
+    char* s = heap_malloc(a_len + b_len + 1, char);
+    if (a_len) {
+        memcpy(s, a.value, a_len);
+    }
+    if (b_len) {
+        memcpy(s + a_len, b.value, b_len);
+    }
+    return (Str){.value = s, .length = a_len + b_len + 1};
+}
+
+bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
+{
+    Var* var = vars_to_change(shell, key);
+    if (!var) {
+        return false;
+    }
+    if (var->type == V_ARRAY || var->type == V_ASSOC) {
+        Str* old = var->type == V_ARRAY ? array_get(var->val.a, 0) : assoc_get(var->val.m, Str_Lit("0"));
+        Str joined = str_concat(old ? *old : (Str){0}, value);
+        (void)vars_set_str(shell, key, joined);
+        free(joined.value);
+        return true;
+    }
+    if (var->type == V_EMPTY) {
+        char* name = from_env ? str_own(key).value : NULL;
+        const char* env = name ? getenv(name) : NULL;
+        Str joined = str_concat(env ? (Str){.value = (char*)env, .length = strlen(env) + 1} : (Str){0}, value);
+        free(name);
+        var_put(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
+    }
+    else {
+        Str* s = &var->val.s;
+        size_t len = value.length ? value.length - 1 : 0;
+        if (s->length + len > var->capacity) {
+            size_t capacity = var->capacity * 2 > s->length + len ? var->capacity * 2 : s->length + len;
+            char* grown = heap_malloc(capacity, char);
+            memcpy(grown, s->value, s->length);
+            free(s->value);
+            s->value = grown;
+            var->capacity = capacity;
+        }
+        if (len) {
+            memcpy(s->value + s->length - 1, value.value, len);
+        }
+        s->length += len;
+        s->value[s->length - 1] = 0;
+    }
+    vars_env_update(shell, key, var->val.s.value);
     return true;
 }
 
@@ -148,7 +342,7 @@ bool vars_unset(Shell* restrict shell, Str key)
         return false;
     }
     if (var) {
-        *var = (Var){0};
+        var_clear(var);
     }
     unsetenv(key.value);
     return true;
@@ -189,30 +383,27 @@ int64_t array_max(Array* restrict a)
     return a && a->count ? a->idx[a->count - 1] : -1;
 }
 
-void array_set(Array* restrict a, int64_t idx, Str value, Arena* restrict arena)
+void array_set(Array* restrict a, int64_t idx, Str value)
 {
-    size_t len = value.length ? value.length - 1 : 0;
-    char* copy = arena_malloc(arena, len + 1, char);
-    if (len) {
-        memcpy(copy, value.value, len);
-    }
-    copy[len] = 0;
-    Str v = {.value = copy, .length = len + 1};
+    Str v = str_own(value);
 
     bool found;
     size_t i = array_find(a, idx, &found);
     if (found) {
+        free(a->vals[i].value);
         a->vals[i] = v;
         return;
     }
     if (a->count == a->cap) {
         size_t capacity = a->cap ? a->cap * 2 : 8;
-        int64_t* idxs = arena_malloc(arena, capacity, int64_t);
-        Str* vals = arena_malloc(arena, capacity, Str);
+        int64_t* idxs = heap_malloc(capacity, int64_t);
+        Str* vals = heap_malloc(capacity, Str);
         if (a->count) {
             memcpy(idxs, a->idx, a->count * sizeof(int64_t));
             memcpy(vals, a->vals, a->count * sizeof(Str));
         }
+        free(a->idx);
+        free(a->vals);
         a->idx = idxs;
         a->vals = vals;
         a->cap = capacity;
@@ -231,6 +422,7 @@ void array_unset(Array* restrict a, int64_t idx)
     if (!found) {
         return;
     }
+    free(a->vals[i].value);
     memmove(a->idx + i, a->idx + i + 1, (a->count - i - 1) * sizeof(int64_t));
     memmove(a->vals + i, a->vals + i + 1, (a->count - i - 1) * sizeof(Str));
     --a->count;
@@ -244,26 +436,19 @@ Array* vars_array_get(Vars* restrict vars, Str key)
 
 Array* vars_array(Shell* restrict shell, Str key, bool clear)
 {
-    assert(shell);
-    Var* var = vars_add_or_get(shell->vars, key, &shell->arena);
+    Var* var = vars_to_change(shell, key);
     if (!var) {
-        return NULL;
-    }
-    if (var->readonly) {
-        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
         return NULL;
     }
     if (var->type == V_ARRAY && !clear) {
         return var->val.a;
     }
 
-    Array* a = arena_malloc(&shell->arena, 1, Array);
-    if (!clear && (var->type == V_STR || var->type == V_NUM)) { // a scalar becomes element 0
-        Str old = var->type == V_STR ? var->val.s : *numtostr(var->val.n, &shell->arena);
-        array_set(a, 0, old, &shell->arena);
+    Array* a = heap_malloc(1, Array);
+    if (!clear && var->type == V_STR) { // a scalar becomes element 0
+        array_set(a, 0, var->val.s);
     }
-    var->type = V_ARRAY;
-    var->val.a = a;
+    var_put(var, (Var){.type = V_ARRAY, .val.a = a});
     return a;
 }
 
@@ -280,14 +465,15 @@ static uint32_t assoc_hash(Str key)
     return h;
 }
 
-static void assoc_reindex(Assoc* restrict m, Arena* restrict arena)
+static void assoc_reindex(Assoc* restrict m)
 {
     size_t nslots = 16;
     while (nslots < m->count * 2 + 2) {
         nslots *= 2;
     }
     if (nslots != m->nslots) {
-        m->slots = arena_malloc(arena, nslots, uint32_t);
+        free(m->slots);
+        m->slots = heap_malloc(nslots, uint32_t);
         m->nslots = nslots;
     }
     else {
@@ -331,31 +517,34 @@ Str* assoc_get(Assoc* restrict m, Str key)
     return i < m->count ? &m->vals[i] : NULL;
 }
 
-void assoc_set(Assoc* restrict m, Str key, Str value, Arena* restrict arena)
+void assoc_set(Assoc* restrict m, Str key, Str value)
 {
-    Str v = *estrdup(&value, arena);
+    Str v = str_own(value);
     size_t i = assoc_find(m, key);
     if (i < m->count) {
+        free(m->vals[i].value);
         m->vals[i] = v;
         return;
     }
     if (m->count == m->cap) {
         size_t capacity = m->cap ? m->cap * 2 : 8;
-        Str* keys = arena_malloc(arena, capacity, Str);
-        Str* vals = arena_malloc(arena, capacity, Str);
+        Str* keys = heap_malloc(capacity, Str);
+        Str* vals = heap_malloc(capacity, Str);
         if (m->count) {
             memcpy(keys, m->keys, m->count * sizeof(Str));
             memcpy(vals, m->vals, m->count * sizeof(Str));
         }
+        free(m->keys);
+        free(m->vals);
         m->keys = keys;
         m->vals = vals;
         m->cap = capacity;
     }
-    m->keys[m->count] = *estrdup(&key, arena);
+    m->keys[m->count] = str_own(key);
     m->vals[m->count] = v;
     ++m->count;
     if (m->count * 2 + 2 > m->nslots) {
-        assoc_reindex(m, arena);
+        assoc_reindex(m);
     }
     else {
         size_t s = assoc_hash(key) & (m->nslots - 1);
@@ -366,16 +555,18 @@ void assoc_set(Assoc* restrict m, Str key, Str value, Arena* restrict arena)
     }
 }
 
-void assoc_unset(Assoc* restrict m, Str key, Arena* restrict arena)
+void assoc_unset(Assoc* restrict m, Str key)
 {
     size_t i = assoc_find(m, key);
     if (i >= m->count) {
         return;
     }
+    free(m->keys[i].value);
+    free(m->vals[i].value);
     memmove(m->keys + i, m->keys + i + 1, (m->count - i - 1) * sizeof(Str));
     memmove(m->vals + i, m->vals + i + 1, (m->count - i - 1) * sizeof(Str));
     --m->count;
-    assoc_reindex(m, arena); // positions after i moved
+    assoc_reindex(m); // positions after i moved
 }
 
 Assoc* vars_assoc_get(Vars* restrict vars, Str key)
@@ -386,13 +577,8 @@ Assoc* vars_assoc_get(Vars* restrict vars, Str key)
 
 Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
 {
-    assert(shell);
-    Var* var = vars_add_or_get(shell->vars, key, &shell->arena);
+    Var* var = vars_to_change(shell, key);
     if (!var) {
-        return NULL;
-    }
-    if (var->readonly) {
-        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
         return NULL;
     }
     if (var->type == V_ASSOC && !clear) {
@@ -402,12 +588,10 @@ Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
         fprintf(stderr, "ncsh: %.*s: cannot convert indexed to associative array\n", (int)(key.length - 1), key.value);
         return NULL;
     }
-    Assoc* m = arena_malloc(&shell->arena, 1, Assoc);
-    if (!clear && (var->type == V_STR || var->type == V_NUM)) { // a scalar becomes the element "0"
-        Str old = var->type == V_STR ? var->val.s : *numtostr(var->val.n, &shell->arena);
-        assoc_set(m, Str_Lit("0"), old, &shell->arena);
+    Assoc* m = heap_malloc(1, Assoc);
+    if (!clear && var->type == V_STR) { // a scalar becomes the element "0"
+        assoc_set(m, Str_Lit("0"), var->val.s);
     }
-    var->type = V_ASSOC;
-    var->val.m = m;
+    var_put(var, (Var){.type = V_ASSOC, .val.m = m});
     return m;
 }

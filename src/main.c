@@ -470,6 +470,7 @@ static void cleanup(Shell* restrict shell)
     if (shell->z_db.database_file) {
         z_exit(&shell->z_db);
     }
+    vars_free(shell);
 }
 
 static clock_t start;
@@ -735,6 +736,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     int rv = noninteractive_run(&script, name, &shell);
 
     script_free(&script);
+    vars_free(&shell);
     free(buffer);
     return rv;
 }

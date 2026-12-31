@@ -77,13 +77,13 @@ typedef struct Func_Table {
 } Func_Table;
 
 /* Saved_Var
- * A variable's value before local or a NAME=value prefix changed it, restored afterwards.
+ * A variable's value before local or a NAME=value prefix changed it, restored afterwards. It owns the value: the
+ * variable doesn't have it in the meantime. On the heap, local runs in a deeper call than the function it's for.
  */
 typedef struct Saved_Var Saved_Var;
 struct Saved_Var {
     Str name;
-    bool had_value;
-    Var value;
+    Var value; // V_EMPTY when it wasn't set
     char* env; // the environment's value when the variable was exported, NULL when it wasn't
     Saved_Var* next;
 };
@@ -256,30 +256,36 @@ static int exec_expansion_failed(Exec* restrict ex)
 
 /* Variables */
 
+/* var_save
+ * Move a variable's value to list: the variable is unset until it's assigned, vars_restore_to moves the value back.
+ */
 static void var_save(Exec* restrict ex, Str name, Saved_Var** restrict list)
 {
-    Saved_Var* s = arena_malloc(&ex->sh->arena, 1, Saved_Var);
-    s->name = *estrdup(&name, &ex->sh->arena);
-    Var* v = vars_get(ex->sh->vars, name);
-    s->had_value = v != NULL;
+    Saved_Var* s = heap_malloc(1, Saved_Var);
+    s->name = (Str){.value = heap_malloc(name.length, char), .length = name.length};
+    memcpy(s->name.value, name.value, name.length - 1);
+    Var* v = vars_slot(ex->sh->vars, name);
     if (v) {
-        s->value = *v;
+        s->value = var_take(v);
     }
     const char* env = getenv(s->name.value);
     if (env) {
         size_t len = strlen(env);
-        s->env = arena_malloc(&ex->sh->arena, len + 1, char);
-        memcpy(s->env, env, len + 1);
+        s->env = heap_malloc(len + 1, char);
+        memcpy(s->env, env, len);
     }
     s->next = *list;
     *list = s;
 }
 
+/* var_restore
+ * Put the value back and free s.
+ */
 static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
 {
-    Var* v = vars_add_or_get(ex->sh->vars, s->name, &ex->sh->arena);
+    Var* v = vars_add_or_get(ex->sh->vars, s->name);
     if (v) {
-        *v = s->had_value ? s->value : (Var){0};
+        var_put(v, s->value);
     }
     if (s->env) {
         setenv(s->name.value, s->env, 1);
@@ -287,6 +293,9 @@ static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
     else {
         unsetenv(s->name.value);
     }
+    free(s->env);
+    free(s->name.value);
+    free(s);
 }
 
 /* vars_restore_to
@@ -295,8 +304,9 @@ static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
 static void vars_restore_to(Exec* restrict ex, Saved_Var** restrict list, Saved_Var* mark)
 {
     while (*list && *list != mark) {
-        var_restore(ex, *list);
-        *list = (*list)->next;
+        Saved_Var* s = *list;
+        *list = s->next;
+        var_restore(ex, s);
     }
 }
 
@@ -381,6 +391,7 @@ typedef struct {
     } type;
     bool append; // +=
     bool assoc;  // NAME is an associative array
+    bool fresh;  // a new local variable: += starts from nothing, not from the environment's value
     Assign_Item element;
     Assign_Item* items; // the list
     size_t count;
@@ -527,10 +538,10 @@ static bool assign_expand(Shell* restrict sh, Str raw, bool assoc, Expanded_Assi
     return word_arith(a.sub, sh, scratch, &out->element.idx);
 }
 
-static void assign_store_key(Shell* restrict sh, Assoc* restrict m, Assign_Item* restrict item, Arena* restrict scratch)
+static void assign_store_key(Assoc* restrict m, Assign_Item* restrict item, Arena* restrict scratch)
 {
     Str* old = item->append ? assoc_get(m, item->key) : NULL;
-    assoc_set(m, item->key, old ? *estrcat(old, &item->value, scratch) : item->value, &sh->arena);
+    assoc_set(m, item->key, old ? *estrcat(old, &item->value, scratch) : item->value);
 }
 
 /* assign_store_index
@@ -538,8 +549,8 @@ static void assign_store_key(Shell* restrict sh, Assoc* restrict m, Assign_Item*
  * Returns: false when the subscript is negative and before the start of the array (printed).
  */
 [[nodiscard]]
-static bool assign_store_index(Shell* restrict sh, Array* restrict arr, Assign_Item* restrict item,
-                               int64_t* restrict next, Arena* restrict scratch)
+static bool assign_store_index(Array* restrict arr, Assign_Item* restrict item, int64_t* restrict next,
+                               Arena* restrict scratch)
 {
     int64_t idx = item->type == ITEM_NEXT ? *next : item->idx;
     if (idx < 0) {
@@ -550,7 +561,7 @@ static bool assign_store_index(Shell* restrict sh, Array* restrict arr, Assign_I
         }
     }
     Str* old = item->append ? array_get(arr, idx) : NULL;
-    array_set(arr, idx, old ? *estrcat(old, &item->value, scratch) : item->value, &sh->arena);
+    array_set(arr, idx, old ? *estrcat(old, &item->value, scratch) : item->value);
     *next = idx + 1;
     return true;
 }
@@ -563,29 +574,7 @@ static bool assign_store_index(Shell* restrict sh, Array* restrict arr, Assign_I
 static bool assign_store(Shell* restrict sh, Expanded_Assign* restrict e, Arena* restrict scratch)
 {
     if (e->type == ASSIGN_SCALAR) {
-        Str v = e->value;
-        if (e->append) { // appends to the string, to element 0 of an array
-            Var* var = vars_get(sh->vars, e->name);
-            Str* old = NULL;
-            Str env;
-            if (var && var->type == V_STR) {
-                old = &var->val.s;
-            }
-            else if (var && var->type == V_ARRAY) {
-                old = array_get(var->val.a, 0);
-            }
-            else if (var && var->type == V_ASSOC) {
-                old = assoc_get(var->val.m, Str_Lit("0"));
-            }
-            else if (!var && getenv(e->name.value)) {
-                env = Str_Get(getenv(e->name.value));
-                old = &env;
-            }
-            if (old) {
-                v = *estrcat(old, &e->value, scratch);
-            }
-        }
-        if (!vars_set_str(sh, e->name, v)) {
+        if (e->append ? !vars_append_str(sh, e->name, e->value, !e->fresh) : !vars_set_str(sh, e->name, e->value)) {
             sh->status = EXIT_FAILURE;
             return false;
         }
@@ -600,11 +589,11 @@ static bool assign_store(Shell* restrict sh, Expanded_Assign* restrict e, Arena*
             return false;
         }
         if (e->type == ASSIGN_ELEMENT) {
-            assign_store_key(sh, m, &e->element, scratch);
+            assign_store_key(m, &e->element, scratch);
             return true;
         }
         for (size_t i = 0; i < e->count; ++i) {
-            assign_store_key(sh, m, &e->items[i], scratch);
+            assign_store_key(m, &e->items[i], scratch);
         }
         return true;
     }
@@ -616,14 +605,14 @@ static bool assign_store(Shell* restrict sh, Expanded_Assign* restrict e, Arena*
     }
     int64_t next = array_max(arr) + 1;
     if (e->type == ASSIGN_ELEMENT) {
-        if (!assign_store_index(sh, arr, &e->element, &next, scratch)) {
+        if (!assign_store_index(arr, &e->element, &next, scratch)) {
             sh->status = EXIT_FAILURE;
             return false;
         }
         return true;
     }
     for (size_t i = 0; i < e->count; ++i) {
-        (void)assign_store_index(sh, arr, &e->items[i], &next, scratch); // a bad subscript skips the element, like bash
+        (void)assign_store_index(arr, &e->items[i], &next, scratch); // a bad subscript skips the element, like bash
     }
     return true;
 }
@@ -2053,9 +2042,6 @@ static void print_declaration(Shell* restrict sh, Str name, Var* restrict v)
         fputc('=', stdout);
         print_declared_value(v->val.s.value);
     }
-    else if (v && v->type == V_NUM) {
-        printf("=\"%d\"", v->val.n.value.i);
-    }
     else if (!v && exported) {
         fputc('=', stdout);
         print_declared_value(getenv(name.value));
@@ -2132,15 +2118,16 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
         return EXIT_SUCCESS;
     }
     if (i >= argc || (opt_p && kind != DECL_EXPORT && i >= argc)) {
-        for (size_t k = 0; k < var_size; ++k) {
-            Var* v = &sh->vars->vals[k];
-            if (!sh->vars->keys[k].value || (v->type == V_EMPTY && !v->readonly)) {
+        for (size_t k = 0; k < sh->vars->capacity; ++k) {
+            Var_Entry* entry = sh->vars->slots[k];
+            if (!entry || (entry->var.type == V_EMPTY && !entry->var.readonly)) {
                 continue;
             }
+            Var* v = &entry->var;
             if (kind == DECL_READONLY && !v->readonly) {
                 continue;
             }
-            print_declaration(sh, sh->vars->keys[k], v);
+            print_declaration(sh, entry->name, v);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
@@ -2176,45 +2163,46 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
             continue;
         }
 
-        bool saved = false;
+        bool fresh = false; // a new local variable
         if (local) { // saved once per function call: the innermost function's locals come first, up to its marker
+            bool saved = false;
             for (Saved_Var* sv = ex->locals; sv && sv->name.value; sv = sv->next) {
                 if (estrcmp(sv->name, name)) {
                     saved = true;
                     break;
                 }
             }
-            if (!saved) {
-                Var* old = vars_get(sh->vars, name);
-                if (old && old->readonly) {
-                    tty_fprintln(stderr, "ncsh: %s: %s: readonly variable", cmd, name.value);
-                    status = EXIT_FAILURE;
-                    continue;
-                }
-                var_save(ex, name, &ex->locals);
+            fresh = !saved;
+            Var* old = fresh ? vars_slot(sh->vars, name) : NULL;
+            if (old && old->readonly) {
+                tty_fprintln(stderr, "ncsh: %s: %s: readonly variable", cmd, name.value);
+                status = EXIT_FAILURE;
+                continue;
             }
         }
 
-        if (opt_A && vars_array_get(sh->vars, name)) {
+        if (opt_A && !fresh && vars_array_get(sh->vars, name)) {
             tty_fprintln(stderr, "ncsh: %s: %s: cannot convert indexed to associative array", cmd, name.value);
             status = EXIT_FAILURE;
             continue;
+        }
+        Expanded_Assign e;
+        if (assign && !assign_expand(sh, arg, opt_A || (!fresh && vars_assoc_get(sh->vars, name)), &e, scratch)) {
+            status = EXIT_FAILURE;
+            continue;
+        }
+        if (fresh) { // after expanding: local x=$x uses the value that's saved here
+            var_save(ex, name, &ex->locals);
         }
         if (opt_A && !vars_assoc(sh, name, false)) { // declare -A m=(...): an associative array before the assignment
             status = EXIT_FAILURE;
             continue;
         }
         if (assign) {
-            Str shown;
-            if (!exec_assign(sh, arg, scratch, &shown)) {
+            e.fresh = fresh;
+            if (!assign_store(sh, &e, scratch)) {
                 status = EXIT_FAILURE;
                 continue;
-            }
-        }
-        else if (local && !saved) {
-            Var* v = vars_get(sh->vars, name);
-            if (v) {
-                *v = (Var){0}; // local NAME: unset in the function until assigned, like bash
             }
         }
         if (opt_a && !opt_A && !vars_array_get(sh->vars, name) && !vars_array(sh, name, false)) {
@@ -2223,15 +2211,14 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
         }
 
         Var* v = vars_get(sh->vars, name);
-        if (opt_x && v && v->type != V_ARRAY) {
-            Str value = v->type == V_STR ? v->val.s : *numtostr(v->val.n, scratch);
-            setenv(name.value, value.value, 1);
+        if (opt_x && v && v->type == V_STR) {
+            setenv(name.value, v->val.s.value, 1);
         }
         if (unexport) {
             unsetenv(name.value);
         }
         if (opt_r) {
-            Var* slot = vars_add_or_get(sh->vars, name, &sh->arena);
+            Var* slot = vars_add_or_get(sh->vars, name);
             if (slot) {
                 slot->readonly = true;
             }
@@ -2348,7 +2335,7 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
                     --n;
                 }
                 line[n] = 0;
-                array_set(arr, origin + stored++, (Str){.value = line, .length = n + 1}, &ex->sh->arena);
+                array_set(arr, origin + stored++, (Str){.value = line, .length = n + 1});
             }
             len = 0;
         }
@@ -2481,7 +2468,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
             if (pos < len && READ_IS_IFS(pos)) { // one non-whitespace separator
                 ++pos;
             }
-            array_set(arr, idx++, (Str){.value = line + start, .length = end - start + 1}, &ex->sh->arena);
+            array_set(arr, idx++, (Str){.value = line + start, .length = end - start + 1});
         }
         return got_newline ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -2758,7 +2745,10 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
     }
     Saved_Var* prefixes = NULL;
     for (size_t i = 0; i < assigns; ++i) {
-        var_save(ex, names[i], &prefixes);
+        Var* old = vars_slot(sh->vars, names[i]);
+        if (!old || !old->readonly) { // setting a readonly one fails below
+            var_save(ex, names[i], &prefixes);
+        }
         vars_set_str(sh, names[i], values[i]);
     }
 
@@ -3319,7 +3309,7 @@ static int cond_primary(Cond* restrict c, bool eval)
                         mv[mlen] = 0;
                         m = (Str){.value = mv, .length = mlen + 1};
                     }
-                    array_set(rematch, (int64_t)g, m, &c->ex->sh->arena);
+                    array_set(rematch, (int64_t)g, m);
                 }
             }
             return r;

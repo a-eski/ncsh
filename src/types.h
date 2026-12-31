@@ -75,29 +75,39 @@ typedef struct {
     size_t nslots;
 } Assoc;
 
+/* Var
+ * A variable's value. It's on the heap and belongs to this Var alone, see vars.h.
+ */
 typedef struct {
     enum {
         V_EMPTY = 0,
         V_STR,
-        V_NUM,
         V_ARRAY,
         V_ASSOC
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
+    size_t capacity; // bytes allocated for a V_STR, += has room to grow
     union {
         Str s;
-        Num n;
         Array* a;
         Assoc* m;
     } val;
 } Var;
 
-constexpr size_t var_exp = 9;
-constexpr size_t var_size = 1 << var_exp; // 512
-typedef struct
-{
-    Str keys[var_size];
-    Var vals[var_size];
+/* Vars
+ * The shell's variables: a hashtable with open addressing that grows. Entries are allocated one by one, so a Var* stays
+ * valid when other variables are added. See vars.h for who owns what.
+ */
+typedef struct {
+    Str name;
+    uint64_t hash;
+    Var var; // V_EMPTY when it was unset
+} Var_Entry;
+
+typedef struct {
+    Var_Entry** slots; // NULL when empty
+    size_t capacity;   // a power of 2
+    size_t count;      // entries, also those that are V_EMPTY
 } Vars;
 
 /* Config

@@ -331,12 +331,7 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
         return v != NULL;
     }
     if (var) {
-        if (var->type == V_NUM) {
-            *value = *numtostr(var->val.n, ctx->scratch);
-        }
-        else {
-            *value = var->val.s;
-        }
+        *value = var->val.s;
         return true;
     }
 
@@ -786,9 +781,14 @@ static Array* array_lookup(Wctx* restrict ctx, const char* restrict name, size_t
 {
     Shell* sh = ctx->sh;
     if (n == 10 && !memcmp(name, "PIPESTATUS", 10)) {
+        // temporary, in scratch: only read, array_set is for the shell's own arrays on the heap
         Array* a = arena_malloc(ctx->scratch, 1, Array);
-        for (size_t i = 0; i < sh->pipestatus_count; ++i) {
-            array_set(a, (int64_t)i, word_str_num(sh->pipestatus[i], ctx->scratch), ctx->scratch);
+        a->idx = arena_malloc(ctx->scratch, sh->pipestatus_count + 1, int64_t);
+        a->vals = arena_malloc(ctx->scratch, sh->pipestatus_count + 1, Str);
+        a->count = sh->pipestatus_count;
+        for (size_t i = 0; i < a->count; ++i) {
+            a->idx[i] = (int64_t)i;
+            a->vals[i] = word_str_num(sh->pipestatus[i], ctx->scratch);
         }
         return a;
     }
@@ -1298,13 +1298,13 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         if (ref.has_key) {
             Assoc* m = vars_assoc(ctx->sh, key, false);
             if (m) {
-                assoc_set(m, ref.key, assigned, &ctx->sh->arena);
+                assoc_set(m, ref.key, assigned);
             }
         }
         else if (ref.has_sub) {
             Array* a = vars_array(ctx->sh, key, false);
             if (a) {
-                array_set(a, ref.sub, assigned, &ctx->sh->arena);
+                array_set(a, ref.sub, assigned);
             }
         }
         else {

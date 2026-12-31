@@ -6,11 +6,36 @@
 #include "eskilib/str.h"
 #include "types.h"
 
-#define Var_n(num) (Var){.type = V_NUM, .val.n = (num)} // parameter not named n: it would also replace the field name
-
-#define Var_s(str) (Var){.type = V_STR, .val.s = str}
+/* Ownership
+ * A value (the text, Array or Assoc) is on the heap and belongs to exactly one place: a variable, an array element, or a
+ * Var taken out with var_take. It's freed when it's replaced. Setting copies, so callers can pass temporary memory.
+ *
+ * What the functions here return is borrowed: valid until that variable changes. Expanding a word or evaluating
+ * arithmetic can change any variable (${x:=y}, $((x=1))), so use a value before doing that, or copy it to scratch first.
+ */
 
 void vars_new(Shell* restrict shell);
+
+/* vars_free
+ * Free every variable, when the shell exits.
+ */
+void vars_free(Shell* restrict shell);
+
+/* var_clear
+ * Free the value: the variable becomes V_EMPTY, and isn't readonly.
+ */
+void var_clear(Var* restrict var);
+
+/* var_take
+ * Move the value out of the variable, which becomes V_EMPTY. The caller owns the value: give it to var_put or var_clear.
+ */
+[[nodiscard]]
+Var var_take(Var* restrict var);
+
+/* var_put
+ * Free the variable's value and move value into it.
+ */
+void var_put(Var* restrict var, Var value);
 
 /* vars_get
  * Returns: the variable named key, or NULL when it isn't set. Never adds key to the table.
@@ -18,20 +43,33 @@ void vars_new(Shell* restrict shell);
 [[nodiscard]]
 Var* vars_get(Vars* restrict vars, Str key);
 
-/* vars_add_or_get
- * Returns: the slot for the variable named key, adding it when it isn't in the table yet (the value is V_EMPTY then).
- * The key is copied into arena when it's added, so it can point to temporary memory.
- * Returns NULL when the table is full.
+/* vars_slot
+ * Returns: the variable named key, also when it has no value (unset, or readonly without one). NULL when it isn't in the table.
  */
 [[nodiscard]]
-Var* vars_add_or_get(Vars* restrict vars, Str key, Arena* restrict arena);
+Var* vars_slot(Vars* restrict vars, Str key);
+
+/* vars_add_or_get
+ * Returns: the variable named key, adding it when it isn't in the table yet (the value is V_EMPTY then). NULL only when
+ * key is empty. The key is copied, so it can point to temporary memory.
+ */
+[[nodiscard]]
+Var* vars_add_or_get(Vars* restrict vars, Str key);
 
 /* vars_set_str
- * Set the variable named key to a copy of value (both copied into the shell arena).
+ * Set the variable named key to a copy of value: element 0 when it's an array.
  * Variables that are in the environment (like PATH) are updated there too, so commands see the new value.
- * Returns: false when the table is full.
+ * Returns: false when it's readonly (the error was printed).
  */
 bool vars_set_str(Shell* restrict shell, Str key, Str value);
+
+/* vars_append_str
+ * NAME+=value: append to the string, or to element 0 of an array. The string has room to grow, so appending in a loop
+ * doesn't copy it each time. value must not be the variable's own.
+ * from_env: when the variable isn't set, start from the environment's value.
+ * Returns: false when it's readonly (the error was printed).
+ */
+bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env);
 
 /* Arrays (bash's indexed arrays) */
 
@@ -48,9 +86,9 @@ Str* array_get(Array* restrict a, int64_t idx);
 int64_t array_max(Array* restrict a);
 
 /* array_set
- * Set the element at idx to a copy of value (in arena).
+ * Set the element at idx to a copy of value.
  */
-void array_set(Array* restrict a, int64_t idx, Str value, Arena* restrict arena);
+void array_set(Array* restrict a, int64_t idx, Str value);
 
 void array_unset(Array* restrict a, int64_t idx);
 
@@ -63,7 +101,7 @@ Array* vars_array_get(Vars* restrict vars, Str key);
 /* vars_array
  * The array named key, to change: a scalar becomes an array with its value at 0, an unset variable an empty array.
  * clear: a new empty array replaces whatever was there (NAME=(...)).
- * Returns: NULL when the variable is readonly (the error was printed) or the table is full.
+ * Returns: NULL when the variable is readonly (the error was printed).
  */
 [[nodiscard]]
 Array* vars_array(Shell* restrict shell, Str key, bool clear);
@@ -73,9 +111,9 @@ Array* vars_array(Shell* restrict shell, Str key, bool clear);
 [[nodiscard]]
 Str* assoc_get(Assoc* restrict m, Str key);
 
-void assoc_set(Assoc* restrict m, Str key, Str value, Arena* restrict arena);
+void assoc_set(Assoc* restrict m, Str key, Str value);
 
-void assoc_unset(Assoc* restrict m, Str key, Arena* restrict arena);
+void assoc_unset(Assoc* restrict m, Str key);
 
 /* vars_assoc_get
  * Returns: the associative array named key, NULL when it isn't one.
