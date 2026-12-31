@@ -467,7 +467,8 @@ same 'a=(1 2 3); a=(${a[2]} $((a[0]=5)) ${a[0]}); declare -p a; a=(1 2); a+=($((
 same 'i=0; a[i++]=v; echo $i; declare -p a; a=(1 2 3); a[-1]=z; a[-1]+=y; declare -p a; x=q; x=(1 $x 2); declare -p x'
 same 'x="1 2"; a=($x [5]=foo $x [1]=q); declare -p a; a=(1 2); a=([0]+=5); a+=([0]+=5); declare -p a; i=0; a=([i++]=$i [i++]=$i); declare -p a'
 same 'declare -A m=([0]=a); m+=b; echo "${m[0]}"; a=(); echo "[${a[@]:0}]" "[${!a[@]}]"'
-same 'a=([-1]=x y) 2>/dev/null; echo $?; declare -p a; a[-5]=x; echo not reached'
+# (not a=([-1]=x y): newer bash versions stop there, 5.2.21 skips the element)
+same 'a=(y); a[-5]=x; echo not reached'
 
 # local and NAME=value cmd restore exactly what was there, and a local starts from nothing
 same 'a=(1); f(){ local a+=(9); declare -p a; }; f; declare -p a; b=(1 2); g(){ local b[1]=z; declare -p b; }; g; declare -p b'
