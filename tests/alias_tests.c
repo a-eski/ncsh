@@ -19,7 +19,7 @@ void alias_check_no_alias_test()
 void alias_add_then_check_alias_found_test()
 {
     Str alias = Str_Lit("n=nvim");
-    alias_add(alias, ar);
+    alias_add(alias);
 
     Str result = alias_check(Str_Lit("n"));
 
@@ -31,8 +31,8 @@ void alias_add_then_check_alias_found_test()
 // found by fuzz_conf: 'ALIAS ll' in ncshrc stored a NULL alias, alias_check crashed on the next command
 void alias_add_without_equals_ignored_test()
 {
-    alias_add(Str_Lit("ll"), ar);
-    alias_add(Str_Lit("=ls"), ar);
+    alias_add(Str_Lit("ll"));
+    alias_add(Str_Lit("=ls"));
 
     Str result = alias_check(Str_Lit("ll"));
     eassert(!result.value);
@@ -43,7 +43,7 @@ void alias_add_without_equals_ignored_test()
 void alias_add_new_then_check_alias_found_test()
 {
     Str alias = Str_Lit("n");
-    alias_add_new(alias, Str_Lit("nvim"), ar);
+    alias_set(alias, Str_Lit("nvim"));
 
     Str result = alias_check(alias);
 
@@ -55,7 +55,7 @@ void alias_add_new_then_check_alias_found_test()
 void alias_add_then_check_alias_found_multiple_chars_test()
 {
     Str alias = Str_Lit("fd=fdfind");
-    alias_add(alias, ar);
+    alias_add(alias);
 
     Str result = alias_check(Str_Lit("fd"));
 
@@ -67,7 +67,7 @@ void alias_add_then_check_alias_found_multiple_chars_test()
 void alias_add_new_then_check_alias_found_multiple_chars_test()
 {
     Str alias = Str_Lit("fd");
-    alias_add_new(alias, Str_Lit("fdfind"), ar);
+    alias_set(alias, Str_Lit("fdfind"));
 
     Str result = alias_check(alias);
 
@@ -79,7 +79,7 @@ void alias_add_new_then_check_alias_found_multiple_chars_test()
 void alias_add_then_remove_test()
 {
     Str alias = Str_Lit("n=nvim");
-    alias_add(alias, ar);
+    alias_add(alias);
 
     Str buffer = Str_Lit("nvim");
     alias_remove(buffer);
@@ -92,7 +92,7 @@ void alias_add_then_remove_test()
 void alias_add_then_delete_test()
 {
     Str alias = Str_Lit("n=nvim");
-    alias_add(alias, ar);
+    alias_add(alias);
 
     alias_delete();
 
@@ -130,8 +130,8 @@ static void print_all(int fd, [[maybe_unused]] void* arg)
 void alias_set_replaces_test()
 {
     alias_delete();
-    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), ar);
-    alias_set(Str_Lit("ll"), Str_Lit("ls -la"), ar);
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"));
+    alias_set(Str_Lit("ll"), Str_Lit("ls -la"));
     Str result = alias_check(Str_Lit("ll"));
     eassert(result.value && !strcmp(result.value, "ls -la"));
 }
@@ -139,7 +139,7 @@ void alias_set_replaces_test()
 void alias_remove_by_name_test()
 {
     alias_delete();
-    alias_set(Str_Lit("g"), Str_Lit("git"), ar);
+    alias_set(Str_Lit("g"), Str_Lit("git"));
     eassert(!alias_remove(Str_Lit("git"))); // the value isn't a name
     eassert(alias_check(Str_Lit("g")).value);
     eassert(alias_remove(Str_Lit("g")));
@@ -150,7 +150,7 @@ void alias_remove_by_name_test()
 void alias_print_one_quotes_test()
 {
     alias_delete();
-    alias_set(Str_Lit("q"), Str_Lit("echo it's"), ar);
+    alias_set(Str_Lit("q"), Str_Lit("echo it's"));
     Str name = Str_Lit("q");
     eassert(!strcmp(captured(print_one, &name), "alias q='echo it'\\''s'\n"));
     Str missing = Str_Lit("nosuch");
@@ -160,8 +160,8 @@ void alias_print_one_quotes_test()
 void alias_print_all_test()
 {
     alias_delete();
-    alias_set(Str_Lit("a"), Str_Lit("echo a"), ar);
-    alias_set(Str_Lit("b"), Str_Lit("echo b"), ar);
+    alias_set(Str_Lit("a"), Str_Lit("echo a"));
+    alias_set(Str_Lit("b"), Str_Lit("echo b"));
     eassert(!strcmp(captured(print_all, NULL), "alias a='echo a'\nalias b='echo b'\n"));
 }
 

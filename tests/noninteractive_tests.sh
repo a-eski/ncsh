@@ -255,5 +255,16 @@ check_stderr "z message" "only available in interactive mode" "$NCSH" -c 'z'
 check "history needs interactive mode" "" 1 "$NCSH" -c 'history'
 check "prompt without options" "1" 0 "$NCSH" -c "prompt | grep -c \"please pass in at least one option\""
 
+# nested deeper than the stack allows: an error, not a crash
+nested() { printf "%0.s$1" {1..60000}; printf '%s' "$2"; printf "%0.s$3" {1..60000}; printf '%s\n' "$4"; }
+for shape in '{ |:;| }|' '[[ ( |a| )| ]]' 'if |:;|then :; fi;|' '( |:| )|'; do
+    IFS='|' read -r open middle close end <<<"$shape"
+    [[ $open == '[[ ( ' ]] && { printf '[[ '; open='( '; } > nested.sh || : > nested.sh
+    nested "$open" "$middle" "$close" "$end" >> nested.sh
+    "$NCSH" nested.sh > /dev/null 2> nested.err
+    status=$?
+    check "nested too deeply: $open" "1" 0 bash -c "[ $status -le 2 ] && ! grep -q Sanitizer nested.err && echo 1"
+done
+
 echo "noninteractive tests: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

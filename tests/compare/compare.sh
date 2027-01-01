@@ -27,9 +27,10 @@ run_in() {
     (
         cd "$dir" || exit 1
         touch a.txt b.txt c.md
-        env -i HOME="$dir/home" PATH="$PATH" TERM=dumb "$1" -c "$2" 2>/dev/null
+        # SIGINT and SIGQUIT are ignored when the tests run in the background, and a shell can't change that
+        env -i --default-signal=INT,QUIT HOME="$dir/home" PATH="$PATH" TERM=dumb "$1" -c "$2" 2>/dev/null
         echo "[status $?]"
-    )
+    ) 2>/dev/null # bash prints which signal ended a shell
 }
 
 # compare SNIPPET: sets out_ncsh and out_bash, returns 0 when they match

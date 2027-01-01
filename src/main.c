@@ -15,6 +15,9 @@
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
+#include "interpreter/jobs.h"
+#include "interpreter/lex.h"
+#include "interpreter/parse.h"
 #include "interpreter/builtins.h"
 #include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
@@ -191,21 +194,97 @@ void ac_add_when_history_expanded(const char *in, int n) {
     ac_add((char *)in, (size_t)n, input_->autocompletions_tree, arena_);
 }
 
-/* init
- * Called on startup to allocate memory related to the shells lifetime.
- * Returns: exit result, EXIT_SUCCESS or EXIT_FAILURE
+/* Join
+ * The state of history_join_lines: what's open, for what a newline means there.
  */
+typedef struct {
+    char* out;
+    size_t n;
+    char parens[64];   // c: commands, a: the values of an array, p: other parentheses
+    size_t depth;
+    bool case_word;    // after case, until its in
+    bool pattern;      // where a pattern of case can start
+    bool after_pattern; // right after the ) of a pattern
+} Join;
+
+/* join_word_is
+ * Whether what was written so far ends with the word.
+ */
+[[nodiscard]]
+static bool join_word_is(const Join* restrict j, const char* restrict word)
+{
+    size_t len = strlen(word);
+    return j->n >= len && !memcmp(j->out + j->n - len, word, len) &&
+           (j->n == len || strchr(" \t;&|()", j->out[j->n - len - 1]));
+}
+
+/* join_newline
+ * Write what a newline is on one line: "; ", or a space after something that takes a command next.
+ */
+static void join_newline(Join* restrict j)
+{
+    while (j->n && (j->out[j->n - 1] == ' ' || j->out[j->n - 1] == '\t')) {
+        --j->n;
+    }
+    if (!j->n) {
+        return;
+    }
+    static const char* continues[] = {"then", "do", "else", "elif", "if", "while", "until", "{", "!"};
+    char last = j->out[j->n - 1];
+    bool space = j->pattern || j->after_pattern || strchr("|&;(", last) || (j->depth && j->parens[j->depth - 1] == 'a') ||
+                 (j->n > 2 && last == ')' && j->out[j->n - 2] == '('); // f()
+    for (size_t i = 0; !space && i < sizeof(continues) / sizeof(continues[0]); ++i) {
+        space = join_word_is(j, continues[i]);
+    }
+    if (!space) {
+        j->out[j->n++] = ';';
+    }
+    j->out[j->n++] = ' ';
+}
+
+/* join_same_command
+ * Whether the line is the same command as the text it was made from. The text of their syntax trees is compared
+ * without blanks and ;, $( ) has them in different places.
+ */
+[[nodiscard]]
+static bool join_same_command(const char* restrict text, char* restrict line, Arena scratch)
+{
+    char* trees[2];
+    const char* sources[] = {text, line};
+    for (size_t i = 0; i < 2; ++i) {
+        Str source = Str_Get((char*)sources[i]);
+        Lexemes lexemes = {0};
+        lex(*estrdup(&source, &scratch), &lexemes, &scratch);
+        if (lexemes.too_long) {
+            return false;
+        }
+        Parser_Output parsed = parse(&lexemes, &scratch);
+        if (parsed.parser_errno) {
+            return i == 0 && parsed.parser_errno != PE_INCOMPLETE; // it was an error before too: kept as one line
+        }
+        trees[i] = ast_text(parsed.root, &scratch);
+        size_t n = 0;
+        bool comment = false;
+        for (const char* c = trees[i]; *c; ++c) {
+            comment = *c == '#' && c != trees[i] && strchr(" \n", c[-1]) ? true : comment && *c != '\n';
+            if (!comment && !strchr(" \t\n;", *c)) {
+                trees[i][n++] = *c;
+            }
+        }
+        trees[i][n] = 0;
+    }
+    return !strcmp(trees[0], trees[1]);
+}
+
 /* history_join_lines
- * A command typed over several lines as one line: a newline becomes "; ", or a space after a word or operator that
- * takes a command next (then, do, {, |, && ...). Newlines in quotes or here-documents can't be joined: then the text
- * is kept as typed and joinable is false.
+ * A command typed over several lines as one line, without its comments. Newlines in quotes or here-documents can't be
+ * joined: then the text is kept as typed and joinable is false.
  */
 [[nodiscard]]
 static char* history_join_lines(const char* restrict text, bool* restrict joinable, Arena* restrict scratch)
 {
     size_t len = strlen(text);
-    char* out = arena_malloc(scratch, len * 2 + 1, char);
-    size_t n = 0;
+    Join j = {.out = arena_malloc(scratch, len * 2 + 1, char)};
     char quote = 0;
     *joinable = !strstr(text, "<<");
     for (size_t i = 0; i < len && *joinable; ++i) {
@@ -215,73 +294,79 @@ static char* history_join_lines(const char* restrict text, bool* restrict joinab
                 *joinable = false;
             }
             if (c == '\\' && quote != '\'' && i + 1 < len) {
-                out[n++] = c;
+                j.out[j.n++] = c;
                 c = text[++i];
             }
             else if (c == quote) {
                 quote = 0;
             }
-            out[n++] = c;
+            j.out[j.n++] = c;
             continue;
         }
-        if (c == '\'' || c == '"' || c == '`') {
-            quote = c;
-            out[n++] = c;
+        if (c == '#' && (!j.n || strchr(" \t;&|(", j.out[j.n - 1]))) { // a comment: up to the newline
+            while (i + 1 < len && text[i + 1] != '\n') {
+                ++i;
+            }
             continue;
         }
         if (c == '\\' && i + 1 < len) {
-            out[n++] = c;
-            out[n++] = text[++i];
+            if (text[++i] != '\n') { // a line continuation is nothing
+                j.out[j.n++] = c;
+                j.out[j.n++] = text[i];
+            }
             continue;
         }
-        if (c != '\n') {
-            out[n++] = c;
-            continue;
-        }
-        while (n && (out[n - 1] == ' ' || out[n - 1] == '\t')) {
-            --n;
-        }
-        if (!n) {
-            continue;
-        }
-        size_t w = n;
-        while (w && out[w - 1] != ' ' && out[w - 1] != '\t' && out[w - 1] != ';') {
-            --w;
-        }
-        const char* last = out + w;
-        size_t last_len = n - w;
-        static const char* continues[] = {"then", "do", "else", "elif", "{", "(", "|", "&&", "||", ";", "&", "in"};
-        bool space = false;
-        for (size_t k = 0; k < sizeof(continues) / sizeof(continues[0]); ++k) {
-            size_t klen = strlen(continues[k]);
-            if ((last_len == klen && !memcmp(last, continues[k], klen)) ||
-                (klen <= 2 && strchr("|&;({", continues[k][0]) && n && out[n - 1] == continues[k][klen - 1] &&
-                 klen == 1)) {
-                space = true;
+        if (strchr(" \t;\n", c)) { // the end of a word
+            if (join_word_is(&j, "case")) {
+                j.case_word = true;
+            }
+            else if (j.case_word && join_word_is(&j, "in")) {
+                j.case_word = false;
+                j.pattern = true;
             }
         }
-        if (n >= 2 && (!memcmp(out + n - 2, "&&", 2) || !memcmp(out + n - 2, "||", 2))) {
-            space = true;
+        else if (j.pattern && join_word_is(&j, "esac")) {
+            j.pattern = false;
         }
-        if (space) {
-            out[n++] = ' ';
+        if (c == '\n') {
+            join_newline(&j);
+            while (i + 1 < len && (text[i + 1] == ' ' || text[i + 1] == '\t')) { // the next line's indentation
+                ++i;
+            }
+            continue;
         }
-        else {
-            out[n++] = ';';
-            out[n++] = ' ';
+        bool pattern_end = false;
+        if (c == '(' && !(j.pattern && (!j.n || j.out[j.n - 1] != '$'))) {
+            if (j.depth == sizeof(j.parens)) {
+                *joinable = false;
+                break;
+            }
+            j.parens[j.depth++] = j.n && j.out[j.n - 1] == '=' ? 'a' : 'c';
         }
-        while (i + 1 < len && (text[i + 1] == ' ' || text[i + 1] == '\t')) { // the next line's indentation
-            ++i;
+        else if (c == ')' && j.pattern) {
+            j.pattern = false;
+            pattern_end = true;
         }
+        else if (c == ')' && j.depth) {
+            --j.depth;
+        }
+        else if (c == ';' && j.n && j.out[j.n - 1] == ';') { // ;; in a case: a pattern is next, or esac
+            j.pattern = true;
+        }
+        else if (c == '\'' || c == '"' || c == '`') {
+            quote = c;
+        }
+        j.out[j.n++] = c;
+        j.after_pattern = pattern_end || (j.after_pattern && (c == ' ' || c == '\t'));
     }
-    if (!*joinable) {
-        return (char*)text;
+    while (j.n && (j.out[j.n - 1] == ' ' || j.out[j.n - 1] == ';')) {
+        --j.n;
     }
-    while (n && (out[n - 1] == ' ' || out[n - 1] == ';')) {
-        --n;
+    j.out[j.n] = 0;
+    if (*joinable && !join_same_command(text, j.out, *scratch)) {
+        *joinable = false; // rather a command that can't be recalled than another one
     }
-    out[n] = 0;
-    return out;
+    return *joinable ? j.out : (char*)text;
 }
 
 /* history_save
@@ -466,6 +551,10 @@ static void params_init(Shell* restrict shell, const Options* restrict options)
 
 static pid_t terminal_pgrp = -1; // the process group that had the terminal before the shell, given back at the end
 
+/* init
+ * Called on startup to allocate memory related to the shells lifetime.
+ * Returns: false when the shell can't start (printed).
+ */
 [[nodiscard]]
 static bool init(Shell* restrict shell, const Options* restrict options, char** restrict envp)
 {
@@ -517,6 +606,7 @@ static bool init(Shell* restrict shell, const Options* restrict options, char** 
     input_->scratch = &shell->scratch;
     arena_ = &shell->arena;
     conf_ = &shell->config;
+    bestlineSetStopFlag(&shell_terminating);
     bestlineSetHintsCallback(hints);
     bestlineSetCompletionCallback(completion);
     bestlineSetOnHistoryLoadedCallback(ac_add_when_history_expanded);
@@ -543,6 +633,8 @@ static void cleanup(Shell* restrict shell)
         z_exit(&shell->z_db);
     }
     vars_free(shell);
+    exec_free(shell);
+    alias_delete();
 }
 
 static clock_t start;
@@ -902,12 +994,20 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
     Str prompt;
     while ((prompt = prompt_get(&shell->input, &shell->scratch)).value) {
         bestlineTabAcceptsMode(tab_accepts(shell));
+        errno = 0; // EINTR from something before would make a Ctrl-D look like a Ctrl-C
         shell->input.buffer = bestline(prompt.value);
         if (!shell->input.buffer) {
+            if (shell_terminating) {
+                break;
+            }
             // Check if bestline returned NULL due to interrupt (Ctrl+C)
             if (errno == EINTR) {
                 errno = 0;
                 continue;  // Continue to next iteration with fresh prompt
+            }
+            if (isatty(STDIN_FILENO) && jobs_warn_stopped(shell)) {
+                shell->exit_warned = 1; // Ctrl-D isn't a command: for the next one
+                continue;
             }
             break;  // EOF or other error, exit loop
         }
@@ -917,6 +1017,7 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
         shell->before_run = history_save;
         int command_result = interpreter_run(shell, shell->scratch);
         while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
+            errno = 0;
             char* more = bestline("> ");
             if (!more) { // Ctrl-D or Ctrl-C: the command is dropped
                 if (errno != EINTR) {
@@ -943,6 +1044,9 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
             shell->input.buffer = joined;
             shell->input.pos = len + more_len + 2;
             command_result = interpreter_run(shell, shell->scratch);
+        }
+        if (shell->exit_warned) {
+            --shell->exit_warned;
         }
         if (shell->before_run) { // nothing ran: a syntax error
             shell->before_run = NULL;
@@ -1003,5 +1107,6 @@ int main(int argc, char** argv, char** envp)
         (void)tcsetpgrp(STDIN_FILENO, terminal_pgrp);
     }
     tty_deinit_caps();
+    exec_end_by_signal();
     return rv;
 }

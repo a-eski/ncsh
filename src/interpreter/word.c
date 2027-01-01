@@ -245,6 +245,10 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
         *value = word_str_num(rand() % 32768, ctx->scratch);
         return true;
     }
+    if (n == 7 && !memcmp(name, "BASHPID", 7)) { // in a subshell: its own pid, $$ is the shell's
+        *value = word_str_num(getpid(), ctx->scratch);
+        return true;
+    }
     if (n == 7 && !memcmp(name, "SECONDS", 7)) {
         long now = (long)time(NULL);
         *value = word_str_num(sh->start_time ? now - sh->start_time : 0, ctx->scratch);

@@ -9,15 +9,29 @@
 #include "../types.h"
 
 /* jobs_add
- * A new job. Returns: NULL when the table is full (the job runs but isn't tracked).
+ * A new job.
  */
 Job* jobs_add(Processes* restrict pcs, pid_t pgid, pid_t* restrict pids, size_t count, const char* restrict text,
               Job_State state);
 
+/* jobs_remove, jobs_finish
+ * Forget a job. jobs_finish remembers the statuses of its processes for wait.
+ */
 void jobs_remove(Processes* restrict pcs, Job* restrict job);
 
+void jobs_finish(Processes* restrict pcs, Job* restrict job);
+
+/* jobs_remember, jobs_recall
+ * The wait status of a process that isn't in a job (anymore). jobs_recall gives its exit status.
+ * Returns: false when it isn't known.
+ */
+void jobs_remember(Processes* restrict pcs, pid_t pid, int status);
+
+[[nodiscard]]
+bool jobs_recall(Processes* restrict pcs, pid_t pid, int* restrict status);
+
 /* jobs_clear
- * Forget every job: in a subshell, the parent's jobs aren't its own.
+ * Forget every job and finished process: in a subshell, the parent's aren't its own.
  */
 void jobs_clear(Processes* restrict pcs);
 
@@ -40,6 +54,12 @@ Job* jobs_update(Processes* restrict pcs, pid_t pid, int status);
  */
 void jobs_poll(Processes* restrict pcs);
 
+/* jobs_exit_status
+ * The exit status for a wait status: 128 + the signal number when a signal killed it.
+ */
+[[nodiscard]]
+int jobs_exit_status(int status);
+
 /* jobs_status
  * The exit status of a finished job: its last process's, 128 + the signal number when a signal killed it.
  */
@@ -50,6 +70,13 @@ int jobs_status(Job* restrict job);
  * A line like jobs prints: [1]+  Running                 sleep 10 &. long_format adds the pids.
  */
 void jobs_print(Processes* restrict pcs, Job* restrict job, FILE* restrict out, bool long_format);
+
+/* jobs_warn_stopped
+ * The shell is about to exit: print that there are stopped jobs, the first time.
+ * Returns: whether it did, and the shell should go on.
+ */
+[[nodiscard]]
+bool jobs_warn_stopped(Shell* restrict shell);
 
 /* jobs_notify
  * Print and forget the jobs that finished (at the prompt, and before jobs lists them).

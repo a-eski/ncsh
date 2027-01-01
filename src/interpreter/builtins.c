@@ -26,6 +26,7 @@
 
 #include "builtins.h"
 #include "exec.h"
+#include "jobs.h"
 #include "printf.h"
 #include "word.h"
 #include "../alias.h"
@@ -333,7 +334,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
 
     // ncsh's own forms: alias add NAME COMMAND, alias rm NAME, alias delete
     if (estrcmp(*args, Str_Lit(NCSH_ALIAS_ADD)) && args[1].value && args[2].value) {
-        alias_set(args[1], args[2], arena);
+        alias_set(args[1], args[2]);
         return EXIT_SUCCESS;
     }
     if ((estrcmp(*args, Str_Lit(NCSH_ALIAS_RM)) || estrcmp(*args, Str_Lit(NCSH_ALIAS_REMOVE))) && args[1].value) {
@@ -365,7 +366,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
         char* name = arena_malloc(arena, name_len + 1, char);
         memcpy(name, args->value, name_len);
         Str value = {.value = eq + 1, .length = args->length - name_len - 1};
-        alias_set((Str){.value = name, .length = name_len + 1}, value, arena);
+        alias_set((Str){.value = name, .length = name_len + 1}, value);
     }
     return status;
 }
@@ -1296,6 +1297,10 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (builtins_is_exit(argv[0])) {
+        if (jobs_warn_stopped(shell)) {
+            *status = EXIT_FAILURE;
+            return true;
+        }
         *status = builtins_exit_status(argv, argc, shell);
         shell->status = *status;
         shell->exit_requested = true;
@@ -1328,7 +1333,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (estrcmp(argv[0], Str_Lit(NCSH_ALIAS))) {
-        *status = builtins_alias(argv, &shell->arena);
+        *status = builtins_alias(argv, scratch);
         return true;
     }
 

@@ -37,6 +37,9 @@ typedef struct {
     bool cmd_pos;       // the next word starts a command
     bool redir_target;  // the next word is a redirection's target
     bool next_is_alias; // the last replacement ended in a blank
+    bool case_word;     // after case, until its in
+    bool case_pattern;  // where a pattern of case is, until its )
+    int case_depth;     // case commands that haven't ended
 } Alias_State;
 
 static void alias_push(Alias_State* restrict st, enum Token tok, Str s, uint32_t line)
@@ -113,6 +116,19 @@ static void alias_expand_tokens(Alias_State* restrict st, Lexemes* restrict in, 
 
 static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_t line, Str* active, size_t nactive)
 {
+    if (st->case_pattern) { // a) b | c) (d): words that aren't commands
+        alias_push(st, tok, s, line);
+        if (tok == T_C_PARAN) {
+            st->case_pattern = false;
+            st->cmd_pos = true;
+        }
+        else if (alias_is_word(tok) && !strcmp(s.value, "esac")) {
+            st->case_pattern = false;
+            st->cmd_pos = false;
+            --st->case_depth;
+        }
+        return;
+    }
     if (!alias_is_word(tok)) {
         alias_push(st, tok, s, line);
         st->next_is_alias = false;
@@ -136,6 +152,11 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
         case T_ARITH:
             st->cmd_pos = false;
             break;
+        case T_DSEMI:
+        case T_SEMI_AND:
+            st->case_pattern = st->case_depth > 0;
+            st->cmd_pos = true;
+            break;
         default:
             st->cmd_pos = true;
             break;
@@ -147,6 +168,20 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
         st->redir_target = false;
         alias_push(st, tok, s, line);
         return;
+    }
+
+    if (st->case_word && !st->cmd_pos && !strcmp(s.value, "in")) {
+        st->case_word = false;
+        st->case_pattern = true;
+        ++st->case_depth;
+        alias_push(st, tok, s, line);
+        return;
+    }
+    if (st->cmd_pos && !strcmp(s.value, "case")) {
+        st->case_word = true;
+    }
+    else if (st->cmd_pos && st->case_depth && !strcmp(s.value, "esac")) {
+        --st->case_depth;
     }
 
     bool candidate = (st->cmd_pos || st->next_is_alias) && tok != T_WORD && tok != T_ASSIGNMENT;
@@ -303,7 +338,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
     fflush(stdout);
     fflush(stderr);
 
-    pid_t pid = fork();
+    pid_t pid = exec_fork_shell(shell, false);
     if (pid < 0) {
         shell_perror("ncsh: command substitution: fork");
         close(fds[0]);
@@ -320,11 +355,6 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         // a subshell: no job control, no background jobs of the parent to report
         shell->interactive = false;
         jobs_clear(&shell->pcs);
-        for (size_t t = 0; t < sizeof(shell->traps) / sizeof(shell->traps[0]); ++t) {
-            if (shell->traps[t].length > 1) { // traps aren't inherited, ignored signals stay ignored
-                shell->traps[t] = (Str){0};
-            }
-        }
         shell->exit_requested = false;
         shell->opt.errexit = false; // like bash: $( ) doesn't inherit set -e
         Arena child_scratch = *scratch;
@@ -335,6 +365,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         fflush(stdout);
         fflush(stderr);
         coverage_dump();
+        exec_end_by_signal();
         _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
     }
 
@@ -348,7 +379,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
             capacity *= 2;
         }
         ssize_t n = read(fds[0], buf + len, capacity - len - 1);
-        if (n < 0 && errno == EINTR) {
+        if (n < 0 && errno == EINTR && !shell_terminating) {
             continue;
         }
         if (n <= 0) {
@@ -364,7 +395,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
     close(fds[0]);
 
     int wstatus = 0;
-    while (waitpid(pid, &wstatus, 0) == -1 && errno == EINTR)
+    while (waitpid(pid, &wstatus, 0) == -1 && errno == EINTR && !shell_terminating)
         ;
     if (WIFEXITED(wstatus)) {
         *status = WEXITSTATUS(wstatus);
@@ -393,7 +424,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
     }
     fflush(stdout);
     fflush(stderr);
-    pid_t pid = fork();
+    pid_t pid = exec_fork_shell(shell, false);
     if (pid < 0) {
         shell_perror("ncsh: process substitution: fork");
         close(fds[0]);
@@ -419,11 +450,6 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
         shell->interactive = false;
         shell->exit_requested = false;
         jobs_clear(&shell->pcs);
-        for (size_t t = 0; t < sizeof(shell->traps) / sizeof(shell->traps[0]); ++t) {
-            if (shell->traps[t].length > 1) {
-                shell->traps[t] = (Str){0};
-            }
-        }
         Arena child_scratch = *scratch;
         Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
         (void)interpreter_run_source(shell, source, child_scratch);
@@ -431,6 +457,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
         fflush(stdout);
         fflush(stderr);
         coverage_dump();
+        exec_end_by_signal();
         _exit(shell->status & 0xFF);
     }
     close(child_end);
@@ -454,7 +481,9 @@ void interpreter_process_substitutions_end(Shell* restrict shell, size_t mark)
     // reap the ones that finished (usually all of them by now): like bash, the shell doesn't wait for the others
     for (size_t i = mark; i < shell->procsub_count; ++i) {
         int st;
-        (void)waitpid(shell->procsub_pids[i], &st, WNOHANG);
+        if (waitpid(shell->procsub_pids[i], &st, WNOHANG) > 0) {
+            jobs_remember(&shell->pcs, shell->procsub_pids[i], st); // for wait $!
+        }
     }
     shell->procsub_count = mark;
 }

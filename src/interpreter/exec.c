@@ -7,6 +7,9 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE // syscall
+#endif
 
 #include <assert.h>
 #include <errno.h>
@@ -20,7 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -40,6 +48,7 @@
 #include "jobs.h"
 #include "lex.h"
 #include "printf.h"
+#include "stack.h"
 #include "test.h"
 #include "word.h"
 
@@ -59,6 +68,26 @@ static volatile sig_atomic_t trap_any;
 volatile sig_atomic_t shell_interrupted;
 #define EXIT_INTERRUPTED (128 + SIGINT)
 
+/* Signals that end the shell
+ * With a trap for EXIT, these signals have to run it first. The handler stops what's running the way Ctrl-C does
+ * (shell_interrupted), the shell then runs the trap, and ends with the signal (exec_end_by_signal).
+ */
+volatile sig_atomic_t shell_terminating;
+static volatile sig_atomic_t sigint_during_job;
+static const int terminating_signals[] = {SIGHUP,  SIGINT,  SIGQUIT, SIGPIPE, SIGALRM,   SIGTERM,
+                                          SIGUSR1, SIGUSR2, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF};
+constexpr size_t terminating_signals_count = sizeof(terminating_signals) / sizeof(terminating_signals[0]);
+
+static void exec_terminate_handler(int sig)
+{
+    if (sig == SIGINT && vm_child_pid) {
+        sigint_during_job = 1; // Ctrl-C while a program runs: it's for the program, and the shell only if that ends by it
+        return;
+    }
+    shell_terminating = sig;
+    shell_interrupted = 1;
+}
+
 static void exec_trap_handler(int sig)
 {
     if (sig > 0 && sig < 65) {
@@ -67,15 +96,35 @@ static void exec_trap_handler(int sig)
     }
 }
 
+/* Interrupt watch
+ * Ctrl-C goes to the process group of the foreground job. When the program is just exiting, the system drops the signal,
+ * and a loop of short programs goes on. So in a loop that started some programs, another process is moved into the
+ * group of each job: it does nothing but note the SIGINT. Ends with the command line. Only on Linux, /proc tells
+ * whether a program that ended normally handles SIGINT itself (an editor in a loop: then the loop goes on).
+ */
+#define WATCH_AFTER_JOBS 8
+static struct {
+    pid_t pid; // 0 when it doesn't run
+    int jobs;  // jobs in loops in this command line
+    volatile sig_atomic_t* interrupted; // memory shared with it
+} watch;
+
 /* vm_output_fd: where builtins write their output. Pipes and redirections are on file descriptor 1 itself. */
 int vm_output_fd = STDOUT_FILENO;
 
 /* Func_Table
- * The shell's functions. Bodies are copied into the shell arena, they outlive the line that defined them.
+ * The shell's functions. Each one is a block on the heap with its name and a copy of its body, freed when it's defined
+ * again or unset. Not while it runs: a function can do that to itself.
  */
+typedef struct {
+    Str name;
+    Node* body;
+    int running;
+    bool removed; // freed when running gets to 0
+} Func;
+
 typedef struct Func_Table {
-    Str* names;
-    Node** bodies;
+    Func** items;
     size_t count;
     size_t capacity;
 } Func_Table;
@@ -130,6 +179,7 @@ static void sigint_restart(bool restart)
 
 static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch);
 static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Arena scratch);
+static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool no_fork);
 
 /* exec_trap_run
  * Run a trap's command. $? is the same afterwards, like bash.
@@ -168,21 +218,56 @@ static void exec_traps_pending(Exec* restrict ex, Arena scratch)
     }
 }
 
-/* exec_traps_child
- * In a forked child: traps aren't inherited, signals that were ignored stay ignored (like other shells).
+/* trap_forget
+ * Remove the trap for index from the table. "" isn't allocated.
  */
-static void exec_traps_child(Shell* restrict sh)
+static void trap_forget(Shell* restrict sh, int index)
 {
-    for (int sig = 1; sig < 65; ++sig) {
-        if (sh->traps[sig].value) {
-            if (sh->traps[sig].length < 2) {
-                signal(sig, SIG_IGN);
-            }
-            sh->traps[sig] = (Str){0};
+    if (sh->traps[index].length > 1) {
+        free(sh->traps[index].value);
+    }
+    sh->traps[index] = (Str){0};
+}
+
+void exec_traps_child(Shell* restrict sh)
+{
+    for (size_t i = 0; i < terminating_signals_count; ++i) {
+        struct sigaction sa;
+        if (!sigaction(terminating_signals[i], NULL, &sa) && sa.sa_handler == exec_terminate_handler) {
+            signal(terminating_signals[i], SIG_DFL);
         }
     }
-    sh->traps[TRAP_EXIT] = (Str){0};
-    sh->traps[TRAP_ERR] = (Str){0};
+    for (int sig = 1; sig < 65; ++sig) {
+        trap_pending[sig] = 0;
+        if (sh->traps[sig].length > 1) {
+            signal(sig, SIG_DFL);
+            trap_forget(sh, sig);
+        }
+        else if (sh->traps[sig].value) {
+            signal(sig, SIG_IGN);
+        }
+    }
+    trap_any = 0;
+    shell_terminating = 0;
+    watch.pid = 0; // the parent's
+    trap_forget(sh, TRAP_EXIT);
+    trap_forget(sh, TRAP_ERR);
+}
+
+pid_t exec_fork_shell(Shell* restrict sh, bool reset)
+{
+    sigset_t all, old;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &old);
+    pid_t pid = fork();
+    if (!pid) {
+        if (reset) {
+            signal_reset();
+        }
+        exec_traps_child(sh);
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    return pid;
 }
 
 /* Exit statuses */
@@ -720,18 +805,23 @@ static bool exec_assign(Shell* restrict sh, Str raw, Arena* restrict scratch, St
 /* Functions */
 
 [[nodiscard]]
-static Node* func_find(Shell* restrict sh, Str name)
+static Func* func_find(Shell* restrict sh, Str name)
 {
     Func_Table* t = sh->funcs;
-    if (!t) {
-        return NULL;
-    }
-    for (size_t i = 0; i < t->count; ++i) {
-        if (estrcmp(t->names[i], name)) {
-            return t->bodies[i];
+    for (size_t i = 0; t && i < t->count; ++i) {
+        if (estrcmp(t->items[i]->name, name)) {
+            return t->items[i];
         }
     }
     return NULL;
+}
+
+static void func_remove(Func* restrict func)
+{
+    func->removed = true;
+    if (!func->running) {
+        free(func);
+    }
 }
 
 bool exec_is_function(Shell* restrict shell, Str name)
@@ -742,47 +832,70 @@ bool exec_is_function(Shell* restrict shell, Str name)
 void exec_unset_function(Shell* restrict shell, Str name)
 {
     Func_Table* t = shell->funcs;
-    if (!t) {
-        return;
-    }
-    for (size_t i = 0; i < t->count; ++i) {
-        if (estrcmp(t->names[i], name)) {
-            t->names[i] = t->names[t->count - 1];
-            t->bodies[i] = t->bodies[t->count - 1];
-            --t->count;
+    for (size_t i = 0; t && i < t->count; ++i) {
+        if (estrcmp(t->items[i]->name, name)) {
+            func_remove(t->items[i]);
+            t->items[i] = t->items[--t->count];
             return;
         }
     }
 }
 
-static void func_define(Shell* restrict sh, Str name, Node* restrict body)
+void exec_free(Shell* restrict shell)
 {
+    for (int i = 0; i < 66; ++i) {
+        trap_forget(shell, i);
+    }
+    jobs_clear(&shell->pcs);
+    if (shell->funcs) {
+        for (size_t i = 0; i < shell->funcs->count; ++i) {
+            free(shell->funcs->items[i]);
+        }
+        free(shell->funcs->items);
+        free(shell->funcs);
+        shell->funcs = NULL;
+    }
+}
+
+static void func_define(Shell* restrict sh, Str name, Node* restrict body, Arena scratch)
+{
+    // copied twice: first in scratch, to know how much memory it takes. At the same alignment, for the same padding
+    constexpr size_t align = alignof(max_align_t);
+    scratch.start += (align - (uintptr_t)scratch.start % align) % align;
+    Arena measure = scratch;
+    (void)arena_malloc(&measure, 1, Func);
+    (void)estrdup(&name, &measure);
+    (void)ast_copy(body, &measure);
+    size_t size = (size_t)(measure.start - scratch.start);
+
+    char* block = heap_malloc(size, char);
+    Arena memory = {.start = block, .end = block + size};
+    Func* func = arena_malloc(&memory, 1, Func); // first: it's the block, for free
+    func->name = *estrdup(&name, &memory);
+    func->body = ast_copy(body, &memory);
+
     if (!sh->funcs) {
-        sh->funcs = arena_malloc(&sh->arena, 1, Func_Table);
+        sh->funcs = heap_malloc(1, Func_Table);
     }
     Func_Table* t = sh->funcs;
-    Node* copy = ast_copy(body, &sh->arena); // redefining doesn't free the old body: the arena can't free
     for (size_t i = 0; i < t->count; ++i) {
-        if (estrcmp(t->names[i], name)) {
-            t->bodies[i] = copy;
+        if (estrcmp(t->items[i]->name, name)) {
+            func_remove(t->items[i]);
+            t->items[i] = func;
             return;
         }
     }
     if (t->count == t->capacity) {
         size_t capacity = t->capacity ? t->capacity * 2 : 16;
-        Str* names = arena_malloc(&sh->arena, capacity, Str);
-        Node** bodies = arena_malloc(&sh->arena, capacity, Node*);
+        Func** items = heap_malloc(capacity, Func*);
         if (t->count) {
-            memcpy(names, t->names, t->count * sizeof(Str));
-            memcpy(bodies, t->bodies, t->count * sizeof(Node*));
+            memcpy(items, t->items, t->count * sizeof(Func*));
         }
-        t->names = names;
-        t->bodies = bodies;
+        free(t->items);
+        t->items = items;
         t->capacity = capacity;
     }
-    t->names[t->count] = *estrdup(&name, &sh->arena);
-    t->bodies[t->count] = copy;
-    ++t->count;
+    t->items[t->count++] = func;
 }
 
 /* Redirections */
@@ -1066,7 +1179,7 @@ static void fg_end(Exec* restrict ex, Fg* restrict fg)
 [[nodiscard]]
 static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
 {
-    pid_t pid = fork();
+    pid_t pid = exec_fork_shell(ex->sh, true);
     if (pid < 0) {
         shell_perror("ncsh: Error when forking process");
         return pid;
@@ -1074,10 +1187,8 @@ static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
     if (pid == 0) {
         if (fg && fg->active) {
             setpgid(0, pgid);
-            sigprocmask(SIG_SETMASK, &fg->old_mask, NULL);
+            sigprocmask(SIG_SETMASK, &fg->old_mask, NULL); // after the handlers are reset: a Ctrl-C until now ends it
         }
-        signal_reset();
-        exec_traps_child(ex->sh);
         ex->forked = true;
         return 0;
     }
@@ -1085,6 +1196,121 @@ static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
         setpgid(pid, pgid ? pgid : pid);
     }
     return pid;
+}
+
+#ifdef __linux__
+static void watch_handler([[maybe_unused]] int sig)
+{
+    *watch.interrupted = 1;
+}
+
+static void watch_start()
+{
+    if (!watch.interrupted) {
+        void* shared = mmap(NULL, sizeof(*watch.interrupted), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared == MAP_FAILED) {
+            return;
+        }
+        watch.interrupted = shared;
+    }
+    *watch.interrupted = 0;
+    pid_t shell = getpid();
+    sigset_t all, old;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &old);
+    pid_t pid = fork();
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL); // ends with the shell
+        if (getppid() != shell) {
+            _exit(0);
+        }
+        // the pipes and files the shell has open aren't kept open by it
+        if (syscall(SYS_close_range, 0U, ~0U, 0U)) {
+            for (int fd = 0; fd < 1024; ++fd) {
+                close(fd);
+            }
+        }
+        for (int sig = 1; sig < 65; ++sig) {
+            signal(sig, sig == SIGINT ? watch_handler : SIG_IGN);
+        }
+        sigdelset(&all, SIGINT);
+        while (true) {
+            sigsuspend(&all);
+        }
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    watch.pid = pid > 0 ? pid : 0;
+}
+
+/* watch_handles_sigint
+ * Whether a process that ended, but wasn't waited for, catches or ignores SIGINT.
+ */
+[[nodiscard]]
+static bool watch_handles_sigint(pid_t pid)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE* file = fopen(path, "r");
+    if (!file) {
+        return false;
+    }
+    char line[256];
+    unsigned long long handled = 0, mask;
+    while (fgets(line, sizeof(line), file)) {
+        if (sscanf(line, "SigIgn: %llx", &mask) == 1 || sscanf(line, "SigCgt: %llx", &mask) == 1) {
+            handled |= mask;
+        }
+    }
+    fclose(file);
+    return handled & (1ULL << (SIGINT - 1));
+}
+#endif
+
+static void watch_stop()
+{
+    watch.jobs = 0;
+    if (watch.pid) {
+        kill(watch.pid, SIGKILL);
+        while (waitpid(watch.pid, NULL, 0) == -1 && errno == EINTR)
+            ;
+        watch.pid = 0;
+    }
+}
+
+/* watch_job
+ * A foreground job with the process group pgid starts.
+ */
+static void watch_job([[maybe_unused]] Exec* restrict ex, [[maybe_unused]] pid_t pgid)
+{
+#ifdef __linux__
+    if (ex->loop_depth && ++watch.jobs > WATCH_AFTER_JOBS && !watch.pid) {
+        watch_start();
+    }
+    if (watch.pid) {
+        (void)setpgid(watch.pid, pgid);
+    }
+#endif
+}
+
+/* watch_interrupted
+ * Wait until pid ended or stopped, without reaping it. Returns: whether Ctrl-C was pressed while it ran, and it didn't
+ * handle that.
+ */
+[[nodiscard]]
+static bool watch_interrupted([[maybe_unused]] pid_t pid)
+{
+#ifdef __linux__
+    if (watch.pid) {
+        siginfo_t info;
+        while (waitid(P_PID, (id_t)pid, &info, WEXITED | WSTOPPED | WNOWAIT) == -1 && errno == EINTR)
+            ;
+        if (*watch.interrupted) {
+            *watch.interrupted = 0;
+            return !watch_handles_sigint(pid);
+        }
+    }
+#endif
+    return false;
 }
 
 /* Job_Source
@@ -1120,6 +1346,7 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
                          Job_Source* restrict src, Job* restrict resumed, Arena scratch)
 {
     if (fg->active) {
+        watch_job(ex, resumed && resumed->pgid ? resumed->pgid : pids[0]);
         tcsetpgrp(STDIN_FILENO, resumed && resumed->pgid ? resumed->pgid : pids[0]);
         vm_child_pid = -(resumed && resumed->pgid ? resumed->pgid : pids[0]);
     }
@@ -1127,6 +1354,7 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
         vm_child_pid = pids[count - 1];
     }
 
+    sigint_during_job = 0;
     count = count < JOB_MAX_PROCS ? count : JOB_MAX_PROCS;
     int raw[JOB_MAX_PROCS] = {0};
     bool done[JOB_MAX_PROCS] = {0};
@@ -1141,11 +1369,17 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
         if (done[i] || pids[i] <= 0) {
             continue;
         }
+        if (fg->active && watch_interrupted(pids[i]) && ex->loop_depth) {
+            shell_interrupted = 1;
+        }
         while (true) {
             int st = 0;
             pid_t r = waitpid(pids[i], &st, WUNTRACED);
             if (r == -1) {
                 if (errno == EINTR) {
+                    if (shell_terminating) { // the shell doesn't wait for the job, like bash
+                        return 128 + shell_terminating;
+                    }
                     continue;
                 }
                 done[i] = true;
@@ -1208,6 +1442,10 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
             (!ex->sh->traps[SIGINT].value || ex->loop_depth)) {
             shell_interrupted = 1;
         }
+        else if (sigint_during_job && WIFSIGNALED(raw[i]) && WTERMSIG(raw[i]) == SIGINT) {
+            shell_terminating = SIGINT;
+            shell_interrupted = 1;
+        }
         if (i < max) {
             ex->sh->pipestatus[i] = s; // $PIPESTATUS
         }
@@ -1230,7 +1468,30 @@ static void exec_child_exit(int status)
     fflush(stdout);
     fflush(stderr);
     coverage_dump();
+    exec_end_by_signal();
     _exit(exec_status_normalize(status));
+}
+
+/* exec_child_run
+ * Run a command in a forked child, and end it: a part of a pipeline, a subshell, or a background job.
+ */
+[[noreturn]]
+static void exec_child_run(Exec* restrict ex, Node* restrict n, Arena scratch)
+{
+    if (n->type == N_SUBSHELL) { // the child is already the subshell: $! and signals are for what runs
+        if (!redirs_apply(ex, n->redirs, &scratch, NULL)) {
+            exec_child_exit(EXIT_FAILURE);
+        }
+        ex->loop_depth = 0;
+        n = n->one.child;
+    }
+    int status = n->type == N_CMD ? exec_simple(ex, n, scratch, true) : exec_node(ex, n, scratch);
+    Shell* sh = ex->sh;
+    if (!sh->exit_requested) {
+        sh->status = exec_status_normalize(status);
+    }
+    exec_exit_trap(sh, scratch); // (trap ... EXIT; ...): when the subshell ends
+    exec_child_exit(sh->status);
 }
 
 /* exec_argv
@@ -1239,6 +1500,7 @@ static void exec_child_exit(int status)
 [[noreturn]]
 static void exec_argv(Str* restrict argv, size_t argc, Arena* restrict scratch)
 {
+    watch_stop(); // exec: the program would have it as a child
     char** args = estrtoarr(argv, argc, scratch);
     if (!args || !*args) {
         _exit(EXIT_FAILURE);
@@ -1468,7 +1730,7 @@ const char* exec_name(Shell* restrict shell, size_t i)
         return exec_own_builtins[i];
     }
     i -= builtin_count;
-    return shell->funcs && i < shell->funcs->count ? shell->funcs->names[i].value : NULL;
+    return shell->funcs && i < shell->funcs->count ? shell->funcs->items[i]->name.value : NULL;
 }
 
 [[nodiscard]]
@@ -1501,7 +1763,7 @@ static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc,
         }
         else if (func_find(ex->sh, name)) {
             tty_println("%s is a function", name.value);
-            Node* body = func_find(ex->sh, name);
+            Node* body = func_find(ex->sh, name)->body;
             tty_println("%s () %s", name.value, ast_text(body, scratch));
         }
         else if (exec_is_own_builtin(name) || builtins_is(name)) {
@@ -1527,30 +1789,72 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
                         bool skip_functions);
 
 /* exec_wait_background
- * Wait for a background job to finish (wait, not job control: a stopped job keeps it waiting). Returns: its status.
+ * Wait for a background job to finish (wait, not job control: a stopped job keeps it waiting). Returns: its status, or
+ * 128 + the signal that interrupted it.
+ */
+static void exec_child_handler([[maybe_unused]] int sig)
+{
+}
+
+/* trap_signal_pending
+ * A signal with a trap that hasn't run yet. Not SIGCHLD: every job that ends would end wait.
  */
 [[nodiscard]]
-static int exec_wait_background(Processes* restrict pcs, Job* restrict job)
+static int trap_signal_pending()
 {
-    for (size_t i = 0; i < job->count; ++i) {
-        while (!job->done[i]) {
-            if (shell_interrupted) { // Ctrl-C ends the wait, the job goes on
-                return EXIT_INTERRUPTED;
-            }
-            int st;
-            pid_t r = waitpid(job->pids[i], &st, 0);
-            if (r == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                job->done[i] = true; // reaped elsewhere
-                break;
-            }
-            (void)jobs_update(pcs, r, st);
+    for (int sig = 1; trap_any && sig < 65; ++sig) {
+        if (trap_pending[sig] && sig != SIGCHLD) {
+            return sig;
         }
     }
-    int status = jobs_status(job);
-    jobs_remove(pcs, job);
+    return 0;
+}
+
+[[nodiscard]]
+static int exec_wait_background(Processes* restrict pcs, Job* restrict job, bool* restrict interrupted)
+{
+    // signals are blocked, except in sigsuspend: one that arrives before it isn't missed
+    sigset_t all, old;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &old);
+    struct sigaction chld = {.sa_handler = exec_child_handler}, old_chld;
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, NULL, &old_chld);
+    bool default_chld = !(old_chld.sa_flags & SA_SIGINFO) && old_chld.sa_handler == SIG_DFL;
+    if (default_chld) { // without a handler it doesn't end sigsuspend
+        sigaction(SIGCHLD, &chld, NULL);
+    }
+
+    int status = 0;
+    for (size_t i = 0; i < job->count && !*interrupted;) {
+        int st;
+        pid_t r = job->done[i] ? 0 : waitpid(job->pids[i], &st, WNOHANG);
+        if (r > 0) {
+            (void)jobs_update(pcs, r, st);
+        }
+        if (job->done[i] || r == -1) { // -1: reaped elsewhere
+            job->done[i] = true;
+            ++i;
+            continue;
+        }
+        int sig = shell_interrupted ? SIGINT : trap_signal_pending();
+        if (sig) { // Ctrl-C or a signal with a trap ends the wait, the job goes on
+            *interrupted = true;
+            status = 128 + sig;
+            continue;
+        }
+        sigsuspend(&old);
+    }
+
+    if (default_chld) {
+        sigaction(SIGCHLD, &old_chld, NULL);
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    if (*interrupted) {
+        return status;
+    }
+    status = jobs_status(job);
+    jobs_finish(pcs, job);
     return status;
 }
 
@@ -1561,16 +1865,18 @@ static int exec_wait_background(Processes* restrict pcs, Job* restrict job)
 static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
 {
     Processes* pcs = &ex->sh->pcs;
+    bool interrupted = false;
     if (argc < 2) {
-        for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-            if (pcs->jobs[i].number) {
-                (void)exec_wait_background(pcs, &pcs->jobs[i]);
+        while (jobs_count(pcs)) {
+            int rv = exec_wait_background(pcs, pcs->jobs[0], &interrupted);
+            if (interrupted) {
+                return rv;
             }
         }
-        return shell_interrupted ? EXIT_INTERRUPTED : EXIT_SUCCESS;
+        return EXIT_SUCCESS;
     }
     int status = EXIT_SUCCESS;
-    for (size_t i = 1; i < argc; ++i) {
+    for (size_t i = 1; i < argc && !interrupted; ++i) {
         const char* arg = argv[i].value;
         Job* job = NULL;
         if (arg[0] == '%') {
@@ -1589,13 +1895,27 @@ static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
                 continue;
             }
             job = jobs_find_pid(pcs, (pid_t)pid);
+            if (!job && jobs_recall(pcs, (pid_t)pid, &status)) {
+                continue;
+            }
+            int st;
+            pid_t child = job ? 0 : waitpid((pid_t)pid, &st, WNOHANG);
+            if (child > 0) { // a process substitution that ended
+                jobs_remember(pcs, child, st);
+                status = jobs_exit_status(st);
+                continue;
+            }
+            if (!job && !child) { // one that runs
+                pid_t pids[] = {(pid_t)pid};
+                job = jobs_add(pcs, 0, pids, 1, "", JOB_RUNNING);
+            }
             if (!job) {
                 tty_fprintln(stderr, "ncsh: wait: pid %ld is not a child of this shell", pid);
                 status = 127;
                 continue;
             }
         }
-        status = exec_wait_background(pcs, job);
+        status = exec_wait_background(pcs, job, &interrupted);
     }
     return status;
 }
@@ -1626,16 +1946,8 @@ static int exec_builtin_jobs(Exec* restrict ex, Str* restrict argv, size_t argc)
     fflush(stdout);
     jobs_poll(pcs);
     int status = EXIT_SUCCESS;
-    for (int number = 1; number <= 1000; ++number) { // in order
-        Job* job = NULL;
-        for (size_t k = 0; k < NCSH_MAX_PROCESSES; ++k) {
-            if (pcs->jobs[k].number == number) {
-                job = &pcs->jobs[k];
-            }
-        }
-        if (!job) {
-            continue;
-        }
+    for (size_t k = 0; k < pcs->count; ++k) {
+        Job* job = pcs->jobs[k];
         if (i < argc) {
             bool listed = false;
             for (size_t a = i; a < argc; ++a) {
@@ -1711,7 +2023,9 @@ static int exec_builtin_fg(Exec* restrict ex, Str* restrict argv, size_t argc, A
     }
     (void)job_signal(job, SIGCONT);
     Job_Source src = {0};
-    int status = exec_wait_job(ex, &fg, job->pids, job->count, &src, job, scratch);
+    pid_t pids[JOB_MAX_PROCS]; // copied: the job is freed when it ends
+    memcpy(pids, job->pids, sizeof(pids));
+    int status = exec_wait_job(ex, &fg, pids, job->count, &src, job, scratch);
     fg_end(ex, &fg);
     return status;
 }
@@ -1819,12 +2133,25 @@ static void trap_set(Exec* restrict ex, int index, const char* restrict cmd)
     if (index > 0 && index < 64 && (sh->trap_locked & ((uint64_t)1 << index))) {
         return; // ignored when the script started: like bash, it can't be trapped or reset
     }
-    if (!cmd) {
-        sh->traps[index] = (Str){0};
+    trap_forget(sh, index);
+    if (cmd && *cmd) {
+        size_t size = strlen(cmd) + 1;
+        sh->traps[index] = (Str){.value = heap_malloc(size, char), .length = size};
+        memcpy(sh->traps[index].value, cmd, size);
     }
-    else {
-        Str value = Str_Get((char*)cmd);
-        sh->traps[index] = *estrdup(&value, &sh->arena);
+    else if (cmd) {
+        sh->traps[index] = Str_Lit("");
+    }
+    if (index == TRAP_EXIT && cmd && *cmd) {
+        struct sigaction sa = {.sa_handler = exec_terminate_handler}; // not SA_RESTART: what waits ends
+        sigemptyset(&sa.sa_mask);
+        for (size_t i = 0; i < terminating_signals_count; ++i) {
+            struct sigaction current;
+            if (!sigaction(terminating_signals[i], NULL, &current) && !(current.sa_flags & SA_SIGINFO) &&
+                current.sa_handler == SIG_DFL) {
+                sigaction(terminating_signals[i], &sa, NULL);
+            }
+        }
     }
     if (index == TRAP_EXIT || index == TRAP_ERR) {
         return;
@@ -1841,6 +2168,11 @@ static void trap_set(Exec* restrict ex, int index, const char* restrict cmd)
         }
         else {
             sa.sa_handler = shell_ignores ? SIG_IGN : SIG_DFL;
+            for (size_t i = 0; i < terminating_signals_count; ++i) {
+                if (terminating_signals[i] == index && sh->traps[TRAP_EXIT].length > 1) {
+                    sa.sa_handler = exec_terminate_handler;
+                }
+            }
         }
     }
     else if (!*cmd) {
@@ -2178,12 +2510,15 @@ static int print_functions(Shell* restrict sh, Str* restrict names, size_t count
     if (all && sh->funcs && sh->funcs->count) {
         count = sh->funcs->count;
         names = arena_malloc(scratch, count, Str);
-        memcpy(names, sh->funcs->names, count * sizeof(Str));
+        for (size_t i = 0; i < count; ++i) {
+            names[i] = sh->funcs->items[i]->name;
+        }
         qsort(names, count, sizeof(Str), compare_names);
     }
     int status = EXIT_SUCCESS;
     for (size_t i = 0; i < count; ++i) {
-        Node* body = func_find(sh, names[i]);
+        Func* func = func_find(sh, names[i]);
+        Node* body = func ? func->body : NULL;
         if (!body) {
             status = EXIT_FAILURE;
         }
@@ -3101,7 +3436,7 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
  * Run a function: its arguments are the positional parameters while it runs.
  */
 [[nodiscard]]
-static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv, size_t argc, Arena scratch)
+static int exec_call(Exec* restrict ex, Func* restrict func, Str* restrict argv, size_t argc, Arena scratch)
 {
     if (ex->func_depth >= EXEC_MAX_FUNC_DEPTH) {
         tty_fprintln(stderr, "ncsh: %s: maximum function nesting level exceeded (%d)", argv[0].value,
@@ -3120,7 +3455,11 @@ static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv,
     ex->loop_depth = 0; // break in a function doesn't reach the caller's loops
 
     ++ex->func_depth;
-    int status = exec_node(ex, body, scratch);
+    ++func->running;
+    int status = exec_node(ex, func->body, scratch);
+    if (!--func->running && func->removed) {
+        free(func);
+    }
     --ex->func_depth;
     if (ex->returning) {
         ex->returning = false;
@@ -3176,7 +3515,7 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
                         bool skip_functions)
 {
     Shell* sh = ex->sh;
-    Node* func = skip_functions ? NULL : func_find(sh, argv[0]);
+    Func* func = skip_functions ? NULL : func_find(sh, argv[0]);
     bool own = exec_is_own_builtin(argv[0]);
     bool builtin = !func && !own && builtins_is(argv[0]);
     if (!func && !own && !builtin) {
@@ -3448,9 +3787,7 @@ static int exec_pipeline(Exec* restrict ex, Node* restrict n, Arena scratch)
                 close(fds[1]);
                 close(fds[0]);
             }
-            Node* item = n->list.items[i];
-            int status = item->type == N_CMD ? exec_simple(ex, item, scratch, true) : exec_node(ex, item, scratch);
-            exec_child_exit(status);
+            exec_child_run(ex, n->list.items[i], scratch);
         }
         if (!pgid) {
             pgid = pid;
@@ -3480,7 +3817,7 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
     fflush(stdout);
     fflush(stderr);
     bool job_control = exec_job_control(ex);
-    pid_t pid = fork();
+    pid_t pid = exec_fork_shell(ex->sh, true);
     if (pid < 0) {
         shell_perror("ncsh: Error when forking process");
         return EXIT_FAILURE;
@@ -3489,19 +3826,19 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
         if (job_control) {
             setpgid(0, 0);
         }
-        else { // no job control: an asynchronous command doesn't read the shell's stdin, like POSIX says
+        else { // no job control: an asynchronous command doesn't read the shell's stdin, and Ctrl-C isn't for it
+            signal(SIGINT, SIG_IGN);
+            signal(SIGQUIT, SIG_IGN);
+            ex->sh->traps[SIGINT] = ex->sh->traps[SIGQUIT] = Str_Lit(""); // also in what it runs
             int null_fd = open("/dev/null", O_RDONLY);
             if (null_fd >= 0) {
                 dup2(null_fd, STDIN_FILENO);
                 close(null_fd);
             }
         }
-        signal_reset();
-        exec_traps_child(ex->sh);
         ex->forked = true;
-        Node* child = n->one.child;
-        int status = child->type == N_CMD ? exec_simple(ex, child, scratch, true) : exec_node(ex, child, scratch);
-        exec_child_exit(status);
+        jobs_clear(&ex->sh->pcs);
+        exec_child_run(ex, n->one.child, scratch);
     }
 
     if (job_control) {
@@ -3509,7 +3846,7 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
     }
     Processes* pcs = &ex->sh->pcs;
     Job* job = jobs_add(pcs, job_control ? pid : 0, &pid, 1, ast_text(n->one.child, &scratch), JOB_RUNNING);
-    if (job && ex->sh->interactive && !ex->forked) {
+    if (ex->sh->interactive && !ex->forked) {
         tty_println("[%d] %d", job->number, pid); // like bash
     }
     ex->sh->last_bg_pid = pid;
@@ -3527,13 +3864,7 @@ static int exec_subshell(Exec* restrict ex, Node* restrict n, Arena scratch)
         return EXIT_FAILURE;
     }
     if (pid == 0) {
-        if (!redirs_apply(ex, n->redirs, &scratch, NULL)) {
-            exec_child_exit(EXIT_FAILURE);
-        }
-        ex->loop_depth = 0;
-        int status = exec_node(ex, n->one.child, scratch);
-        exec_exit_trap(ex->sh, scratch); // (trap ... EXIT; ...): when the subshell ends
-        exec_child_exit(ex->sh->exit_requested ? ex->sh->status : status);
+        exec_child_run(ex, n, scratch);
     }
     Job_Source src = {.node = n};
     int status = exec_wait_job(ex, &fg, &pid, 1, &src, NULL, scratch);
@@ -3874,6 +4205,11 @@ static int cond_primary(Cond* restrict c, bool eval)
 [[nodiscard]]
 static int cond_not(Cond* restrict c, bool eval)
 {
+    if (stack_is_low()) {
+        tty_fprintln(stderr, "ncsh: [[: nested too deeply");
+        c->error = true;
+        return 2;
+    }
     if (cond_at(c, "!")) {
         ++c->pos;
         int r = cond_not(c, eval);
@@ -4002,7 +4338,7 @@ static int exec_node_inner(Exec* restrict ex, Node* restrict n, Arena scratch)
     case N_COND:
         return exec_cond(ex, n, scratch);
     case N_FUNC:
-        func_define(ex->sh, n->func.name, n->func.body);
+        func_define(ex->sh, n->func.name, n->func.body, scratch);
         return EXIT_SUCCESS;
     }
     return EXIT_FAILURE;
@@ -4015,6 +4351,10 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     }
     if (shell_interrupted) {
         return EXIT_INTERRUPTED;
+    }
+    if (stack_is_low()) {
+        tty_fprintln(stderr, "ncsh: commands are nested too deeply");
+        return exec_expansion_failed(ex); // nothing else runs, in a script it's the end
     }
     // redirections on compound commands apply to everything inside them (a subshell applies its own)
     bool redirected = n->redirs && n->type != N_CMD && n->type != N_SUBSHELL && n->type != N_FUNC;
@@ -4092,17 +4432,29 @@ static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Are
     return exec_node(ex, parsed.root, scratch);
 }
 
+void exec_end_by_signal()
+{
+    int sig = shell_terminating;
+    if (sig) {
+        fflush(stdout);
+        fflush(stderr);
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+
 void exec_exit_trap(Shell* restrict shell, Arena scratch)
 {
     if (!shell->traps[TRAP_EXIT].value) {
         return;
     }
+    shell_interrupted = 0; // a signal that ends the shell set it
     // the shell's status stays, unless the trap runs exit N
     Exec ex = {.sh = shell};
     bool exiting = shell->exit_requested;
     shell->exit_requested = false;
     exec_trap_run(&ex, TRAP_EXIT, scratch);
-    shell->traps[TRAP_EXIT] = (Str){0}; // once
+    trap_forget(shell, TRAP_EXIT); // once
     shell->exit_requested = exiting || shell->exit_requested;
 }
 
@@ -4175,8 +4527,13 @@ int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch)
     }
 
     Exec ex = {.sh = shell};
-    shell_interrupted = 0;
+    shell_interrupted = shell_terminating != 0;
     (void)exec_node(&ex, root, scratch);
+    watch_stop();
+    if (shell_terminating) {
+        shell->exit_requested = true;
+        return EXIT_SUCCESS_END;
+    }
     if (shell_interrupted) {
         shell_interrupted = 0;
         shell->status = EXIT_INTERRUPTED;

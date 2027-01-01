@@ -12,19 +12,22 @@ Fix these before using ncsh as a login shell.
 - [x] More than about 128 environment variables hang `ncsh` and `ncsh-bash` at startup, and `unset` of many names hangs a
   running shell. The table in `env.c` had 128 slots, and looking for a slot in a full table never ended.
 - [x] Ctrl-C doesn't stop loops, the rest of a `;`, `&&` or `||` list, `wait`, `read` or `mapfile`.
-- [ ] Ctrl-C sometimes needs a second press in a loop of very short programs (`while true; do /bin/true; done`). It goes to
-  the program's process group, and is lost when that program is already exiting. Measured: 25% of the first presses, 18%
-  in bash, which has the same race.
+- [x] Ctrl-C sometimes needs a second press in a loop of very short programs (`while true; do /bin/true; done`). It goes to
+  the program's process group, and is lost when that program is already exiting. Measured: 22 to 25% of the first
+  presses, 18% in bash, which has the same race. Now 0 of 150: a process in the same group notes it (`watch` in `exec.c`).
+  On Linux only.
 - [x] Long loops ended with "ran out of memory" and killed the shell: `i=0; while ((i<3000000)); do ((i++)); done`. Each
   assignment copied its value into the 16 MB shell arena, old values were never freed. `set --` in a loop did the same.
   See [VARIABLE_MEMORY_DESIGN.md](VARIABLE_MEMORY_DESIGN.md).
 - [x] A single large value did the same: `x=$(head -c 20000000 /dev/zero | tr '\0' a)`.
 - [x] More than 512 variables: the script stopped with status 1 and no message.
-- [ ] Defining a function, trap or alias again still leaves the old one in the shell arena (256 MB). Only a loop that
-  does nothing else would notice.
+- [x] Defining a function, trap or alias again left the old one in the shell arena. They're on the heap now.
 - [x] A builtin in ncshrc that can't write its output crashes ncsh before the first prompt: `help > /dev/full`. The
   `longjmp` for it is gone, the builtin fails with status 1.
 - [x] `-l`, `-i`, `-s`, `-lc`, `-ic`, `-ec` and `-x` were rejected as invalid options.
+
+- [x] `[[ ( ( ( ...` nested very deeply crashed, other commands had a limit of 200 levels that bash doesn't have. The limit
+  is the size of the stack now (`stack.h`).
 
 ## 2. Wrong results without an error
 
@@ -58,13 +61,14 @@ Fix these before using ncsh as a login shell.
 
 ## 4. Jobs and traps
 
-- [ ] `wait $pid` returns 127 when the job finished before an earlier command ran: `jobs_notify` in `exec_run` forgets it.
-- [ ] `wait` returns early with more than 100 background jobs: `jobs_add` fails and `exec_background` ignores it.
-- [ ] `( ... ) & kill $!` leaves the commands running, `$!` is a process that only waits for the subshell.
-- [ ] `trap ... EXIT` doesn't run when a signal ends a script (Ctrl-C, `SIGTERM`, `SIGHUP`).
-- [ ] A signal with a trap doesn't interrupt `wait`: bash returns 128+N at once. (from the code review, not rerun)
-- [ ] Background jobs ignore a signal that the parent shell has a trap for (`exec_traps_child`).
-- [ ] `exit` with stopped jobs exits without the "There are stopped jobs." warning.
+- [x] `wait $pid` returns 127 when the job finished before an earlier command ran: `jobs_notify` in `exec_run` forgets it.
+- [x] `wait` returns early with more than 100 background jobs: `jobs_add` fails and `exec_background` ignores it.
+- [x] `( ... ) & kill $!` leaves the commands running, `$!` is a process that only waits for the subshell.
+- [x] `trap ... EXIT` doesn't run when a signal ends a script (Ctrl-C, `SIGTERM`, `SIGHUP`).
+- [x] A signal with a trap doesn't interrupt `wait`: bash returns 128+N at once. (from the code review, not rerun)
+- [x] Background jobs ignore a signal that the parent shell has a trap for (`exec_traps_child`).
+- [x] In scripts, Ctrl-C ended background jobs. Like in bash, they ignore `SIGINT` and `SIGQUIT` without job control.
+- [x] `exit` with stopped jobs exits without the "There are stopped jobs." warning.
 
 ## 5. History and ncshrc
 
@@ -72,10 +76,10 @@ Fix these before using ncsh as a login shell.
   `ncsh` and `ncsh-bash` sessions added. Commands are appended as they're run now, `history clean` and `history rm`
   change the lines that are in the file (`src/io/history.c`).
 - [x] Nothing was saved when the terminal was closed (`SIGHUP`).
-- [ ] `history_join_lines` saves commands that don't run: a newline after `f()` or a `case` pattern becomes `;`, and lines
+- [x] `history_join_lines` saves commands that don't run: a newline after `f()` or a `case` pattern becomes `;`, and lines
   after a `#` comment are joined to it. (from the code review, not rerun)
 - [x] `PATH+=":$HOME/bin"` in ncshrc added a broken entry: `rc_translate_line` quoted everything after `PATH+=`.
-- [ ] Aliases are expanded in `case` patterns: with an alias for `ls`, a function with the pattern `ls)` is a syntax error.
+- [x] Aliases are expanded in `case` patterns: with an alias for `ls`, a function with the pattern `ls)` is a syntax error.
   (from the code review, not rerun)
 
 ## 6. ncsh-bash
@@ -94,6 +98,8 @@ Fix these before using ncsh as a login shell.
 - [x] Several completions were only shown one by one. They're in a list below the line now (`bestlineCompleteLine`).
 - [x] The list had one column when one of the names is very long: when the list has to scroll because of a few long
   names, those are cut (`ListColumns`).
+- [x] A stopped job that `kill` ended sometimes had no `Terminated` line: it runs again for a moment, and the loop then
+  forgot that it was stopped (`__ncsh_bash_report_jobs`).
 - [x] `$_` was the last argument of the loop's own commands. It's saved in the same `eval` as the command
   (`__ncsh_bash_save`).
 - [x] A job that ended before the next prompt had no `Done` line (`__ncsh_bash_report_jobs`). Bash 5.1 and newer only

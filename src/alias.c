@@ -5,6 +5,7 @@
 #endif /* ifndef _POXIC_C_SOURCE */
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "alias.h"
@@ -13,11 +14,18 @@
 #include "eskilib/str.h"
 #include "ttyio/ttyio.h"
 
-#define NCSH_DEFAULT_ALIASES 10
-#define NCSH_MAX_ALIASES 100
+// on the heap: aliases are replaced and removed while the shell runs
 static size_t aliases_count;
 static size_t aliases_cap;
 static Alias* aliases;
+
+[[nodiscard]]
+static Str alias_copy(const char* restrict text, size_t len)
+{
+    Str s = {.value = heap_malloc(len + 1, char), .length = len + 1};
+    memcpy(s.value, text, len);
+    return s;
+}
 
 /* alias_check
  * Checks if the input matches to any of the user defined aliases for commands.
@@ -26,90 +34,42 @@ static Alias* aliases;
 [[nodiscard]]
 Str alias_check(Str alias)
 {
-    if (!alias.value || alias.length < 2 || !aliases_count) {
+    if (!alias.value || alias.length < 2) {
         return Str_Empty;
     }
-
     for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(*aliases[i].alias, alias)) {
-            return *aliases[i].actual_command;
+        if (estrcmp(aliases[i].alias, alias)) {
+            return aliases[i].actual_command;
         }
     }
-
     return Str_Empty;
 }
 
 const char* alias_name(size_t i)
 {
-    return i < aliases_count ? aliases[i].alias->value : NULL;
+    return i < aliases_count ? aliases[i].alias.value : NULL;
 }
 
-void alias_add(Str alias, Arena* restrict arena)
+void alias_add(Str alias)
 {
-    assert(alias.value); assert(alias.length > 0); assert(*alias.value); assert(strlen(alias.value) + 1 == alias.length);
-
-    if (!alias.length) {
-        return;
-    }
-
+    assert(alias.value); assert(strlen(alias.value) + 1 == alias.length);
     debugf("trying to add alias: %s\n", alias.value);
 
-    if (!aliases) {
-        aliases_count = 0;
-        aliases = arena_malloc(arena, NCSH_DEFAULT_ALIASES, Alias);
-        aliases_cap = NCSH_DEFAULT_ALIASES;
-    }
-
-    if (aliases_count == aliases_cap) {
-        if (aliases_cap * 2 > NCSH_MAX_ALIASES)
-            return;
-        size_t new_cap = aliases_cap * 2;
-        aliases = arena_realloc(arena, new_cap, Alias, aliases, aliases_cap);
-        aliases_cap = new_cap;
-    }
-
-    Str* vals = estrsplit(alias, '=', arena);
-    if (!vals) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
+    const char* equals = strchr(alias.value, '=');
+    if (!equals || equals == alias.value) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
         return;
     }
-    aliases[aliases_count].alias = &vals[0];
-    aliases[aliases_count].actual_command = &vals[1];
-    ++aliases_count;
-
-    debugf("added alias %s with actual command %s\n", aliases[aliases_count - 1].alias->value,
-           aliases[aliases_count - 1].actual_command->value);
-}
-
-void alias_add_new(Str alias, Str command, Arena* restrict arena)
-{
-    if (!aliases) {
-        aliases_count = 0;
-        aliases = arena_malloc(arena, NCSH_DEFAULT_ALIASES, Alias);
-        aliases_cap = NCSH_DEFAULT_ALIASES;
-    }
-
-    if (aliases_count == aliases_cap) {
-        if (aliases_cap * 2 > NCSH_MAX_ALIASES)
-            return;
-        size_t new_cap = aliases_cap * 2;
-        aliases = arena_realloc(arena, new_cap, Alias, aliases, aliases_cap);
-        aliases_cap = new_cap;
-    }
-
-    aliases[aliases_count].alias = estrdup(&alias, arena);
-    aliases[aliases_count].actual_command = estrdup(&command, arena);
-
-    debugf("added alias %s with actual command %s\n", aliases[aliases_count].alias->value,
-            aliases[aliases_count].actual_command->value);
-
-    ++aliases_count;
+    Str name = alias_copy(alias.value, (size_t)(equals - alias.value));
+    alias_set(name, Str_Get((char*)equals + 1));
+    free(name.value);
 }
 
 bool alias_remove(Str alias)
 {
-    debugf("removing alias %s %zu\n", alias.value, alias.length);
     for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(alias, *aliases[i].alias)) { // by name, not by its command
+        if (estrcmp(alias, aliases[i].alias)) { // by name, not by its command
+            free(aliases[i].alias.value);
+            free(aliases[i].actual_command.value);
             memmove(aliases + i, aliases + i + 1, (aliases_count - i - 1) * sizeof(Alias));
             --aliases_count;
             return true;
@@ -118,28 +78,36 @@ bool alias_remove(Str alias)
     return false;
 }
 
-void alias_set(Str name, Str value, Arena* restrict arena)
+void alias_set(Str name, Str value)
 {
+    Str command = alias_copy(value.value, value.length ? value.length - 1 : 0); // before freeing: it can be the old one
     for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(name, *aliases[i].alias)) {
-            aliases[i].actual_command = estrdup(&value, arena);
+        if (estrcmp(name, aliases[i].alias)) {
+            free(aliases[i].actual_command.value);
+            aliases[i].actual_command = command;
             return;
         }
     }
-    alias_add_new(name, value, arena);
+    if (aliases_count == aliases_cap) {
+        size_t capacity = aliases_cap ? aliases_cap * 2 : 16;
+        Alias* grown = heap_malloc(capacity, Alias);
+        if (aliases_count) {
+            memcpy(grown, aliases, aliases_count * sizeof(Alias));
+        }
+        free(aliases);
+        aliases = grown;
+        aliases_cap = capacity;
+    }
+    aliases[aliases_count++] = (Alias){.alias = alias_copy(name.value, name.length - 1), .actual_command = command};
 }
 
 void alias_delete()
 {
     for (size_t i = 0; i < aliases_count; ++i) {
-        aliases[i].alias = NULL;
-        aliases[i].actual_command = NULL;
+        free(aliases[i].alias.value);
+        free(aliases[i].actual_command.value);
     }
-    aliases_count = 0;
-}
-
-void alias_reset()
-{
+    free(aliases);
     aliases = NULL;
     aliases_count = 0;
     aliases_cap = 0;
@@ -148,7 +116,7 @@ void alias_reset()
 void alias_print(int fd)
 {
     for (size_t i = 0; i < aliases_count; ++i) {
-        alias_print_one(fd, *aliases[i].alias);
+        alias_print_one(fd, aliases[i].alias);
     }
 }
 

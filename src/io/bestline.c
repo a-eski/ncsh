@@ -2197,13 +2197,22 @@ int bestlineWriteChars(int fd, const char *p) {
     return bestlineWrite(fd, p, strlen(p));
 }
 
+static const volatile sig_atomic_t *stopflag;
+
+/**
+ * Makes reading a line end, like with Ctrl-C, when a signal handler sets *flag.
+ */
+void bestlineSetStopFlag(const volatile sig_atomic_t *flag) {
+    stopflag = flag;
+}
+
 static ssize_t bestlineRead(int fd, char *buf, size_t size, struct bestlineState *l) {
     size_t got;
     ssize_t rc;
     int refreshme;
     do {
         refreshme = 0;
-        if (gotint) {
+        if (gotint || (stopflag && *stopflag)) {
             errno = EINTR;
             return -1;
         }

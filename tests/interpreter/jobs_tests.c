@@ -29,7 +29,7 @@ static Processes pcs;
 
 static void reset()
 {
-    memset(&pcs, 0, sizeof(pcs));
+    jobs_clear(&pcs);
 }
 
 static Job* add(pid_t pid, const char* text)
@@ -83,13 +83,35 @@ void jobs_clear_test()
     eassert(add(300, "c")->number == 1);
 }
 
-void jobs_full_table_test()
+void jobs_many_test()
 {
     reset();
-    for (int i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        eassert(add(1000 + i, "x"));
+    Job* first = add(1000, "x");
+    for (int i = 1; i < 500; ++i) {
+        eassert(add(1000 + i, "x")->number == i + 1);
     }
-    eassert(!add(5000, "too many"));
+    eassert(jobs_count(&pcs) == 500);
+    eassert(jobs_find_spec(&pcs, "%1", "fg") == first); // stays where it is when the table grows
+    jobs_remove(&pcs, jobs_find_pid(&pcs, 1250));
+    eassert(jobs_count(&pcs) == 499 && !jobs_find_pid(&pcs, 1250) && jobs_find_pid(&pcs, 1251)->number == 252);
+}
+
+void jobs_finished_test()
+{
+    reset();
+    int status;
+    eassert(!jobs_recall(&pcs, 100, &status));
+    Job* job = add(100, "x");
+    jobs_update(&pcs, 100, EXITED(3));
+    jobs_finish(&pcs, job);
+    eassert(!jobs_count(&pcs) && jobs_recall(&pcs, 100, &status) && status == 3);
+    jobs_remember(&pcs, 100, SIGNALED(SIGTERM)); // the pid was used again
+    eassert(jobs_recall(&pcs, 100, &status) && status == 128 + SIGTERM);
+    for (int i = 0; i < JOBS_MAX_FINISHED; ++i) {
+        jobs_remember(&pcs, 200 + i, EXITED(1));
+    }
+    eassert(!jobs_recall(&pcs, 100, &status)); // only the last ones are kept
+    eassert(jobs_recall(&pcs, 200, &status) && status == 1);
 }
 
 void jobs_find_spec_test()
@@ -212,7 +234,8 @@ void jobs_tests()
     etest_run(jobs_add_numbers_and_current_test);
     etest_run(jobs_remove_moves_current_test);
     etest_run(jobs_clear_test);
-    etest_run(jobs_full_table_test);
+    etest_run(jobs_many_test);
+    etest_run(jobs_finished_test);
     etest_run(jobs_find_spec_test);
     etest_run(jobs_find_spec_errors_test);
     etest_run(jobs_update_states_test);

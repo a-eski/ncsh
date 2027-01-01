@@ -103,6 +103,8 @@ class Shell:
         return self.read_until(lambda t: wait_for in t, timeout)
 
     def close(self):
+        if getattr(self, "ended", False):  # its pid isn't its own anymore
+            return
         try:
             os.write(self.fd, b"exit\r")
             time.sleep(0.2)
@@ -606,6 +608,103 @@ def terminal_tests():
     check("read -s in a script that's interrupted", f"{bool(during)} {bool(after)} {os.WTERMSIG(status)}", "False True 2")
 
 
+def job_tests():
+    """Jobs, traps and history of what's typed over several lines, at a terminal."""
+    home = tempfile.mkdtemp(prefix="ncsh-jobs-")
+    history = os.path.join(home, ".config", "ncsh", "ncsh_history")
+
+    def typed(*lines):
+        for line in lines[:-1]:
+            sh.send(line, wait_for=CONTINUATION)
+        out = sh.send(lines[-1])
+        with open(history) as f:
+            return out, f.read().splitlines()[-1]
+
+    def stopped(command):
+        sh.drain()
+        os.write(sh.fd, command + b"\r")
+        time.sleep(0.4)
+        sh.key(26)
+
+    def ended():
+        end = time.time() + 3
+        while time.time() < end:
+            if os.waitpid(sh.pid, os.WNOHANG)[0]:
+                sh.ended = True
+                return "ended"
+            sh._read(0.05)
+        return "running"
+
+    sh = Shell(home)
+    try:
+        for name, lines, joined, output in (
+            ("a function", ("f()", "{", "echo in f", "}; f"), "f() { echo in f; }; f", "in f"),
+            ("case", ("case b in", "a)", "echo A;;", "(b|c)", "echo B", ";;", "esac"),
+             "case b in a) echo A;; (b|c) echo B; ;; esac", "B"),
+            ("comments", ("for i in 1 2 # two", "do # body", "# nothing", "echo \"i#$i\" # last", "done"),
+             'for i in 1 2; do echo "i#$i"; done', "i#2"),
+            ("an array", ("a=(1", "2 # two", "3); echo ${#a[@]}"), "a=(1 2 3); echo ${#a[@]}", "3"),
+            ("a command substitution", ("echo $(echo x", "echo y)"), "echo $(echo x; echo y)", "x y"),
+            ("a subshell", ("(echo p", "echo q", ")"), "(echo p; echo q; )", "q"),
+        ):
+            out, last = typed(*lines)
+            check(f"{name} over several lines runs", out, "\n" + output + "\n")
+            check(f"{name} over several lines in the history", repr(last), repr(joined))
+            check(f"{name} from the history runs", sh.send(last), "\n" + output + "\n", absent=("syntax error",))
+
+        sh.send("alias ls='ls -d /' b='echo no'")
+        check("aliases aren't for case patterns", sh.send("case ls in b) ls;; ls) ls;; esac; case b in (x|b) echo yes; esac"),
+              "\n/\n", "\nyes\n")
+        check("aliases after a case", sh.send("case x in x) case y in y) :;; esac;; esac; ls"), "\n/\n")
+
+        check("a trap interrupts wait", sh.send("trap 'echo usr' USR1; sleep 1 & (sleep 0.1; kill -USR1 $$) & wait; echo $?"),
+              "usr\n138\n")
+        sh.send("trap - USR1; wait")
+
+        lost = []
+        for i in range(25):
+            sh.drain(0.05)
+            os.write(sh.fd, b"while true; do /bin/true; done\r")
+            time.sleep(0.12 + i * 0.003)
+            os.write(sh.fd, b"\x03")
+            if PROMPT not in sh.read_until(lambda t: t.endswith(PROMPT), 0.6, quiet=0.05)[-4:]:
+                lost.append(i)
+                sh.key(3)
+                sh.key(3)
+        check("one Ctrl-C ends a loop of short programs", str(lost), "[]")
+        check("a program that handles Ctrl-C doesn't end the loop", sh.send(
+            "for i in 1 2; do sh -c 'trap \"exit 0\" INT; kill -INT 0; sleep 1'; echo loop $i; done"), "loop 1", "loop 2")
+
+        stopped(b"sleep 30")
+        check("exit with a stopped job", sh.send("exit"), "There are stopped jobs.", PROMPT)
+        check("the shell goes on", sh.send("echo on"), "\non\n")
+        check("it's said again after another command", sh.send("exit"), "There are stopped jobs.")
+        check("Ctrl-D after it", sh.key(4, wait_for="exit") + ended(), "ended")
+    finally:
+        sh.close()
+
+    sh = Shell(home)
+    stopped(b"sleep 30")
+    check("Ctrl-D with a stopped job", sh.key(4), "There are stopped jobs.", PROMPT)
+    sh.drain()
+    os.write(sh.fd, b"exit\r")
+    check("exit after it", ended(), "ended")
+
+    for name, end in (("SIGHUP", lambda: os.kill(sh.pid, signal.SIGHUP)), ("closing the terminal", lambda: os.close(sh.fd))):
+        sh = Shell(home)
+        sh.send(f"trap 'echo bye > {home}/bye' EXIT")
+        end()
+        time.sleep(0.4)
+        check(f"EXIT trap after {name}", str(os.path.exists(f"{home}/bye")), "True")
+        shutil.rmtree(f"{home}/bye", ignore_errors=True)
+        if os.path.exists(f"{home}/bye"):
+            os.remove(f"{home}/bye")
+        if name != "SIGHUP":
+            sh.fd = os.open("/dev/null", os.O_RDWR)
+        sh.close()
+    shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -712,7 +811,7 @@ def main():
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
         for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests,
-                                               terminal_tests)]:
+                                               terminal_tests, job_tests)]:
             result.result()
     ctrl_c_tests()
 

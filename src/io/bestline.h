@@ -1,4 +1,5 @@
 #pragma once
+#include <signal.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +59,7 @@ void bestlineMaskModeDisable(void);
 void bestlineMaskModeEnable(void);
 void bestlineNoSuspendMode(char);
 void bestlineTabAcceptsMode(char);
+void bestlineSetStopFlag(const volatile sig_atomic_t *);
 
 void bestlineUserIO(int (*)(int, void *, int), int (*)(int, const void *, int),
                     int (*)(int, int, int));

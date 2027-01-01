@@ -10,6 +10,7 @@
 
 #include "../../src/alias.h"
 #include "../../src/defines.h"
+#include "../../src/interpreter/exec.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/interpreter.h"
 #include "../../src/ttyio/ttyio.h"
@@ -32,6 +33,7 @@ extern char** environ;
 
 #define EXEC_TEST_TEARDOWN                                                                                             \
     vars_free(&shell);                                                                                                 \
+    exec_free(&shell);                                                                                                 \
     SCRATCH_ARENA_TEST_TEARDOWN;                                                                                       \
     ARENA_TEST_TEARDOWN
 
@@ -389,11 +391,11 @@ void exec_aliases_test()
 {
     EXEC_TEST_SETUP;
 
-    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), &shell.arena);
-    alias_set(Str_Lit("l"), Str_Lit("ls | less"), &shell.arena);
-    alias_set(Str_Lit("ls"), Str_Lit("ls --color"), &shell.arena);
-    alias_set(Str_Lit("sudo"), Str_Lit("sudo "), &shell.arena);
-    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"), &shell.arena);
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"));
+    alias_set(Str_Lit("l"), Str_Lit("ls | less"));
+    alias_set(Str_Lit("ls"), Str_Lit("ls --color"));
+    alias_set(Str_Lit("sudo"), Str_Lit("sudo "));
+    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"));
 
     eassert(aliases_give("ll /tmp", "ls --color -l /tmp", s)); // an alias in an alias, not itself again
     eassert(aliases_give("l", "ls --color | less", s));
@@ -405,7 +407,7 @@ void exec_aliases_test()
     eassert(aliases_give("if ll; then g; fi", "if ls --color -l ; then git status ; echo done ; fi", s));
     eassert(aliases_give("cat > ll", "cat > ll", s));          // a file name
 
-    alias_reset();
+    alias_delete();
     EXEC_TEST_TEARDOWN;
 }
 

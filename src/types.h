@@ -8,8 +8,6 @@
 #include "z/z.h"
 #include "io/ac.h"
 
-#define NCSH_MAX_PROCESSES 100
-
 /* Job
  * A background job, or a stopped one (job control).
  */
@@ -21,7 +19,7 @@ typedef enum : uint8_t {
 } Job_State;
 
 typedef struct {
-    int number;     // %1, %2 ...; 0 when the slot is free
+    int number;     // %1, %2 ...
     __pid_t pgid;   // the process group signals go to (the first process with job control)
     __pid_t pids[JOB_MAX_PROCS];
     int status[JOB_MAX_PROCS]; // the wait status of each process
@@ -34,13 +32,27 @@ typedef struct {
     char text[256];  // the command, for jobs and the notices
 } Job;
 
-/* struct Processes
- * The shell's jobs. current and previous are the job numbers %+ and %- refer to.
+/* Finished
+ * The wait status of a process whose job is gone: wait PID still has to tell it.
  */
 typedef struct {
-    Job jobs[NCSH_MAX_PROCESSES];
+    __pid_t pid;
+    int status;
+} Finished;
+#define JOBS_MAX_FINISHED 4096
+
+/* struct Processes
+ * The shell's jobs, in the order of their numbers. Each is allocated on its own: a Job* stays valid when others are
+ * added. current and previous are the job numbers %+ and %- refer to. See jobs.h.
+ */
+typedef struct {
+    Job** jobs;
+    size_t count;
+    size_t capacity;
     int current;
     int previous;
+    Finished* finished; // the last JOBS_MAX_FINISHED, a ring
+    size_t finished_count; // ever added
 } Processes;
 
 /* Env
@@ -161,6 +173,7 @@ typedef struct Shell {
     char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
+    int exit_warned;     // exit printed that there are stopped jobs: > 0 until the command after that one
     // called once, when the command that was read at the prompt is complete and about to run. NULL otherwise
     void (*before_run)(struct Shell* restrict shell, Arena scratch);
 
@@ -184,7 +197,8 @@ typedef struct Shell {
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
     long start_time;     // when the shell started, for $SECONDS
-    Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. "" ignores the signal
+    Str traps[66];       // trap: the command for each signal, [0] for EXIT, [65] for ERR. On the heap. "" (not
+                         // allocated) ignores the signal
     bool in_trap;        // a trap is running: no other trap runs inside it
     uint64_t trap_locked; // signals ignored when a script started: they stay ignored (bit N for signal N), like bash
     int procsub_fds[32]; // <(cmd) and >(cmd): the shell's ends of their pipes, closed when the command finishes

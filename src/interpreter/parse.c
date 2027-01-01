@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "parse.h"
+#include "stack.h"
 
 /* Parser
  * State while parsing one input.
@@ -28,10 +29,8 @@ typedef struct {
     const char* err; // the first error
     bool incomplete; // the error is the end of the input: more lines would complete it
     size_t heredoc;  // the next here-document body to use
-    int depth;       // nesting, limited so deeply nested input is an error, not a stack overflow
 } Parser;
 
-#define PARSE_MAX_DEPTH 200
 
 static Node* parse_list(Parser* restrict p);
 static Node* parse_command(Parser* restrict p);
@@ -810,7 +809,7 @@ static Node* parse_compound(Parser* restrict p)
 [[nodiscard]]
 static Node* parse_command(Parser* restrict p)
 {
-    if (++p->depth > PARSE_MAX_DEPTH) {
+    if (stack_is_low()) {
         p->err = "syntax error: nested too deeply";
         return NULL;
     }
@@ -858,7 +857,6 @@ static Node* parse_command(Parser* restrict p)
         }
     }
 
-    --p->depth;
     return p->err ? NULL : n;
 }
 
