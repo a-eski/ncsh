@@ -203,6 +203,13 @@ def finished_jobs(sh, _):
     lines("sleep 2.2", "[1]+  Done  sleep 2.5")
     stop(b"sleep 9")
     lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 9")
+    # runs again without bg or fg. kill of a stopped job does that for a moment too, before the job ends
+    sh.drain()
+    os.write(sh.fd, b"sleep 8\r")
+    time.sleep(0.4)
+    sh.key(26)
+    sh.output("kill -CONT %1")
+    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 8")
     stop(b"sleep 9")
     sh.drain()
     os.write(sh.fd, b"fg\r")

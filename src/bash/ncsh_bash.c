@@ -47,6 +47,7 @@
 #include "../io/bestline.h"
 #include "../io/complete.h"
 #include "../io/history.h"
+#include "../perror.h"
 #include "../ttyio/ttyio.h"
 #include "../z/z.h"
 #include "ncsh_bash_init.h" // generated from src/bash/ncsh.bash by the makefile
@@ -237,7 +238,7 @@ static int nb_z(int argc, char** argv, char** envp)
     else if (argc <= 1) {
         char cwd[PATH_MAX] = {0};
         if (!getcwd(cwd, sizeof(cwd))) {
-            tty_perror("ncsh-bash z: could not load cwd information");
+            shell_perror("ncsh-bash z: could not load cwd information");
             return NB_EXIT_EOF;
         }
 

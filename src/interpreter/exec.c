@@ -30,6 +30,7 @@
 #include "../coverage.h"
 #include "../defines.h"
 #include "../signals.h"
+#include "../perror.h"
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
@@ -923,7 +924,7 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
             }
             int fd = redir_content(target);
             if (fd < 0) {
-                tty_perror("ncsh: here-document");
+                shell_perror("ncsh: here-document");
                 return false;
             }
             redir_move(fd, r->fd, save);
@@ -942,7 +943,7 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
             with_newline.value[target.length - 1] = '\n';
             int fd = redir_content(with_newline);
             if (fd < 0) {
-                tty_perror("ncsh: here-string");
+                shell_perror("ncsh: here-string");
                 return false;
             }
             redir_move(fd, r->fd, save);
@@ -1067,7 +1068,7 @@ static pid_t exec_fork(Exec* restrict ex, Fg* restrict fg, pid_t pgid)
 {
     pid_t pid = fork();
     if (pid < 0) {
-        tty_perror("ncsh: Error when forking process");
+        shell_perror("ncsh: Error when forking process");
         return pid;
     }
     if (pid == 0) {
@@ -3426,7 +3427,7 @@ static int exec_pipeline(Exec* restrict ex, Node* restrict n, Arena scratch)
     for (size_t i = 0; i < count; ++i) {
         int fds[2] = {-1, -1};
         if (i + 1 < count && pipe(fds)) {
-            tty_perror("ncsh: Error when piping process");
+            shell_perror("ncsh: Error when piping process");
             break;
         }
         pid_t pid = exec_fork(ex, &fg, pgid);
@@ -3481,7 +3482,7 @@ static int exec_background(Exec* restrict ex, Node* restrict n, Arena scratch)
     bool job_control = exec_job_control(ex);
     pid_t pid = fork();
     if (pid < 0) {
-        tty_perror("ncsh: Error when forking process");
+        shell_perror("ncsh: Error when forking process");
         return EXIT_FAILURE;
     }
     if (pid == 0) {

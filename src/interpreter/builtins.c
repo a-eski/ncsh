@@ -32,6 +32,7 @@
 #include "../arena.h"
 #include "../defines.h"
 #include "../env.h"
+#include "../perror.h"
 #include "../ttyio/ttyio.h"
 #include "../types.h"
 #include "../vars.h"
@@ -47,7 +48,13 @@ static long unsigned int builtins_disabled_state = 0;
 
 static int builtins_writeln(int fd, char* buf, size_t len)
 {
-    return tty_dwriteln(fd, buf, len); // EOF when it fails: an error of the command, like in bash
+    // TODO: back to tty_dwriteln when ttyio returns EOF for a failed write (a full disk, a closed pipe). Its assert ends
+    // debug builds of the shell
+    if (write(fd, buf, len) == -1) {
+        return EOF; // an error of the command, like in bash
+    }
+    tty_dsend(fd, &tcaps.newline);
+    return (int)len;
 }
 
 /* Forward Declarations */
@@ -217,7 +224,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
         // z
         char cwd[PATH_MAX] = {0};
         if (!getcwd(cwd, PATH_MAX)) {
-            tty_perror("ncsh z: Could not load cwd information");
+            shell_perror("ncsh z: Could not load cwd information");
             return EXIT_FAILURE;
         }
 
@@ -508,14 +515,14 @@ static int builtins_echo(Str* restrict strs, Arena* restrict scratch)
 #define HELP_WRITE(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
     if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
-        tty_perror(NCSH_ERROR_STDOUT);                                                                           \
+        shell_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     }
 
 #define HELP_WRITELN(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
     if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
-        tty_perror(NCSH_ERROR_STDOUT);                                                                           \
+        shell_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     } \
     tty_dsend(vm_output_fd, &tcaps.newline);
@@ -526,7 +533,7 @@ static int builtins_help([[maybe_unused]] Str* restrict strs)
 {
     constexpr size_t len = sizeof(NCSH_TITLE) - 1;
     if (builtins_writeln(vm_output_fd, NCSH_TITLE, len) == -1) {
-        tty_perror(NCSH_ERROR_STDOUT);
+        shell_perror(NCSH_ERROR_STDOUT);
         return EXIT_FAILURE;
     }
 
@@ -627,7 +634,7 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
 {
     char path[PATH_MAX];
     if (!getcwd(path, sizeof(path))) {
-        tty_perror("ncsh pwd: Error when getting current directory");
+        shell_perror("ncsh pwd: Error when getting current directory");
         return EXIT_FAILURE;
     }
 

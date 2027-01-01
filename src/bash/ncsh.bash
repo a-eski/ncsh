@@ -81,7 +81,9 @@ __ncsh_bash_report_jobs() {
     for i in "${!rows[@]}"; do
         read -r number pid state known <<<"${rows[i]}"
         case $state in
-            Running) ;;
+            Running) # one that was stopped is in the background now: bg, kill -CONT, or kill, that it's about to end from
+                [[ $__ncsh_bash_known_jobs == *" $pid:stopped "* ]] && __ncsh_bash_resumed=" $pid $__ncsh_bash_resumed"
+                ;;
             Stopped)
                 text[i]=$(builtin jobs "%$number")
                 # bash 5.3 printed the one that Ctrl-Z stopped

@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../defines.h" // used for NCSH_MAX_INPUT
+#include "../perror.h"
 #include "../ttyio/ttyio.h"
 #include "fzf.h"
 #include "z.h"
@@ -164,7 +165,7 @@ enum z_Result z_write(z_Database* restrict db)
 
     FILE* file = fopen(tmp_file, "wb");
     if (!file || feof(file) || ferror(file)) {
-        tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
+        shell_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
         if (file) {
             fclose(file);
         }
@@ -172,7 +173,7 @@ enum z_Result z_write(z_Database* restrict db)
     }
 
     if (!fwrite(&db->count, sizeof(uint32_t), 1, file) || feof(file) || ferror(file)) {
-        tty_perror("Error writing number of entries to z database file, could not write to database file");
+        shell_perror("Error writing number of entries to z database file, could not write to database file");
         fclose(file);
         remove(tmp_file);
         return Z_FILE_ERROR;
@@ -188,13 +189,13 @@ enum z_Result z_write(z_Database* restrict db)
     }
 
     if (fclose(file) == EOF) {
-        tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
+        shell_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
         remove(tmp_file);
         return Z_FILE_ERROR;
     }
 
     if (rename(tmp_file, db->database_file) == -1) {
-        tty_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
+        shell_perror(Z_ERROR_WRITING_TO_DB_MESSAGE);
         remove(tmp_file);
         return Z_FILE_ERROR;
     }
@@ -261,19 +262,19 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
     FILE* file = fopen(db->database_file, "rb");
 
     if (!file || feof(file) || ferror(file)) {
-        tty_perror("z: z database file could not be found or opened");
-        tty_fwriteln(stderr, Z_CREATING_DB_FILE_MESSAGE, sizeof(Z_CREATING_DB_FILE_MESSAGE) - 1);
+        shell_perror("z: z database file could not be found or opened");
+        tty_fprintln(stderr, "%s", Z_CREATING_DB_FILE_MESSAGE);
 
         file = fopen(db->database_file, "wb");
 
         if (!file || ferror(file)) {
-            tty_perror("z: error creating z database file");
+            shell_perror("z: error creating z database file");
             if (file) {
                 fclose(file);
             }
         }
         else {
-            tty_fwriteln(stderr, Z_CREATED_DB_FILE, sizeof(Z_CREATED_DB_FILE) - 1);
+            tty_fprintln(stderr, "%s", Z_CREATED_DB_FILE);
         }
 
         if (file) {
@@ -290,12 +291,12 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
         return Z_SUCCESS;
     }
     if (!number_of_entries) {
-        tty_fwriteln(stderr, Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fprintln(stderr, "%s", Z_NO_COUNT_HEADER);
         fclose(file);
         return Z_SUCCESS;
     }
     else if (!bytes_read || ferror(file) || feof(file)) {
-        tty_fwriteln(stderr, Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fprintln(stderr, "%s", Z_NO_COUNT_HEADER);
         fclose(file);
         return Z_SUCCESS;
     }
@@ -435,7 +436,7 @@ enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd,
     struct dirent* dir;
     DIR* current_dir = opendir(cwd);
     if (!current_dir) {
-        tty_perror("z: could not open directory");
+        shell_perror("z: could not open directory");
         return Z_FAILURE;
     }
 
@@ -457,7 +458,7 @@ enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd,
             memcpy(output->value, dir->d_name, dir_len);
 
             if ((closedir(current_dir)) == EOF) {
-                tty_perror("z: could not close directory");
+                shell_perror("z: could not close directory");
                 return Z_FAILURE;
             }
 
@@ -466,7 +467,7 @@ enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd,
     }
 
     if ((closedir(current_dir)) == EOF) {
-        tty_perror("z: could not close directory");
+        shell_perror("z: could not close directory");
         return Z_FAILURE;
     }
 
@@ -505,7 +506,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
     // TODO: use env.h
     char* home = getenv("HOME");
     if (!home) {
-        tty_perror("z: couldn't get HOME from environment");
+        shell_perror("z: couldn't get HOME from environment");
     }
 
     if (!target || !target->value) {
@@ -549,7 +550,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
 
         if (!match) {
             if (!z_is_accessible_dir(subdir.value)) {
-                tty_perror("z: couldn't change directory (3)");
+                shell_perror("z: couldn't change directory (3)");
                 return Z_FAILURE;
             }
             z_database_add(&subdir, cwd, cwd_length, db, arena);
@@ -567,7 +568,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
             return Z_SUCCESS;
         }
         if (!z_is_accessible_dir(target->value)) {
-            tty_perror("z: couldn't change directory (4)");
+            shell_perror("z: couldn't change directory (4)");
             return Z_FAILURE;
         }
         z_database_add(target, cwd, cwd_length, db, arena);
@@ -576,7 +577,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
     }
 
     if (!z_is_accessible_dir(target->value)) {
-        tty_perror("z: couldn't change directory");
+        shell_perror("z: couldn't change directory");
         return Z_MATCH_NOT_FOUND;
     }
 
@@ -593,7 +594,7 @@ void z(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena*
     }
 
     if (chdir(output.value) == EOF) {
-        tty_perror("z: couldn't change directory");
+        shell_perror("z: couldn't change directory");
     }
 }
 

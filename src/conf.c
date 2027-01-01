@@ -26,7 +26,8 @@
 #include "eskilib/efile.h"
 #include "eskilib/eresult.h"
 #include "eskilib/str.h"
-// #include "ttyio/ttyio.h"
+// #include "perror.h"
+#include "ttyio/ttyio.h"
 
 [[nodiscard]]
 enum eresult conf_location_init(Shell* restrict shell)
@@ -197,7 +198,7 @@ enum eresult conf_file_load(Shell* restrict shell)
 
         char character;
         if (!read(STDIN_FILENO, &character, 1)) {
-            tty_perror(NCSH_ERROR_STDIN);
+            shell_perror(NCSH_ERROR_STDIN);
             return E_FAILURE;
         }
 
@@ -210,7 +211,7 @@ enum eresult conf_file_load(Shell* restrict shell)
 
         file = fopen(shell->config.file.value, "w");
         if (!file || ferror(file) || feof(file)) {
-            // tty_perror("ncsh: Could not load or create config file");
+            // shell_perror("ncsh: Could not load or create config file");
             if (file) {
                 fclose(file);
             }
