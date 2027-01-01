@@ -4,7 +4,9 @@
 
 #pragma once
 
+#ifndef _POSIX_C_SOURCE // with _DEFAULT_SOURCE, newer versions of glibc set a later one
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <signal.h>
 #include <sys/types.h>
