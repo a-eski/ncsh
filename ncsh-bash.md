@@ -56,7 +56,7 @@ grep -av '^#[0-9]' ~/.bash_history >> ~/.config/ncsh/ncsh_history
 | --- | --- |
 | Right, End | accept the suggestion |
 | Ctrl-Right | accept its next word |
-| Tab | complete, or open the list. In the list: next one |
+| Tab | complete, or open the list. In the list: next one ([can be changed](#tab-accepts-the-suggestion)) |
 | Arrows, Shift-Tab | move in the list |
 | Enter | keep the choice from the list, press it again to run the line |
 | Escape | close the list, back to what you typed |
@@ -68,7 +68,28 @@ grep -av '^#[0-9]' ~/.bash_history >> ~/.config/ncsh/ncsh_history
 
 ## Options
 
-* `NCSH_TAB=accept`: one Tab accepts the suggestion, like Right. Two quick ones (within half a second) complete or open the list. Put it in `~/.bashrc` to keep it, `unset NCSH_TAB` goes back.
+### Tab accepts the suggestion
+
+By default Tab completes, and Right or End accepts the suggestion. To accept it with Tab too, add this to `~/.bashrc`:
+
+``` sh
+NCSH_TAB=accept
+```
+
+Then open a new terminal.
+
+| Key | What it does with `NCSH_TAB=accept` |
+| --- | --- |
+| Tab | same as Right: accept the suggestion, or move the cursor right |
+| Tab Tab | complete what you typed, or open the list |
+| Tab in the list | next one, as before |
+
+* The second Tab has to come within half a second. It takes back what the first one accepted.
+* When the first Tab had nothing to do (no suggestion, cursor at the end of the line), the second can come at any time.
+* To try it in one shell, type the line at the prompt. `unset NCSH_TAB` goes back.
+
+### Others
+
 * `NCSH_BASH_DISABLE=1`: back to bash's own line editor in this shell. `unset NCSH_BASH_DISABLE` turns ncsh-bash on again.
 * `NCSH_BASH_NO_READLINE=1`, set above the line in `~/.bashrc`: only add `z`.
 
