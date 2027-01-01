@@ -1055,7 +1055,7 @@ static char* prompt_next(Shell* restrict shell, bool more)
         char* direct = arena_malloc(&scratch, strlen(line) + 1, char);
         bestlinePromptSplit(line, direct);
         if (*direct) {
-            fputs(direct, stdout);
+            tty_print("%s", direct);
             fflush(stdout);
         }
     }

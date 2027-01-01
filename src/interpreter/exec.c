@@ -2000,16 +2000,16 @@ static size_t type_programs(Exec* restrict ex, Str name, char style, bool all, A
         }
         ++count;
         if (style == 't') {
-            puts("file");
+            tty_println("file");
         }
         else if (style) {
-            puts(path);
+            tty_println("%s", path);
         }
         else if (hashed) {
-            printf("%s is hashed (%s)\n", name.value, path);
+            tty_println("%s is hashed (%s)", name.value, path);
         }
         else {
-            printf("%s is %s\n", name.value, path);
+            tty_println("%s is %s", name.value, path);
         }
         if (!all || !rest) {
             return count;
@@ -2062,19 +2062,19 @@ static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc,
             }
             ++found;
             if (style == 't') {
-                puts(kinds[k]);
+                tty_println("%s", kinds[k]);
             }
             else if (style == 'p') {
                 continue;
             }
             else if (k == 0) {
-                printf("%s is aliased to `%s'\n", name.value, alias.value);
+                tty_println("%s is aliased to `%s'", name.value, alias.value);
             }
             else if (k == 2) {
-                printf("%s is a function\n%s () %s\n", name.value, name.value, ast_source(func->body, scratch));
+                tty_println("%s is a function\n%s () %s", name.value, name.value, ast_source(func->body, scratch));
             }
             else {
-                printf("%s is a shell %s\n", name.value, kinds[k]);
+                tty_println("%s is a shell %s", name.value, kinds[k]);
             }
         }
         if (all || !found) {
@@ -2875,10 +2875,10 @@ static int print_functions(Shell* restrict sh, Str* restrict names, size_t count
             status = EXIT_FAILURE;
         }
         else if (names_only) {
-            printf("%s%s\n", !all ? "" : func->exported ? "declare -fx " : "declare -f ", names[i].value);
+            tty_println("%s%s", !all ? "" : func->exported ? "declare -fx " : "declare -f ", names[i].value);
         }
         else {
-            printf("%s () %s\n", names[i].value, ast_source(body, scratch));
+            tty_println("%s () %s", names[i].value, ast_source(body, scratch));
         }
     }
     fflush(stdout);
@@ -2895,7 +2895,7 @@ static int export_functions(Shell* restrict sh, Str* restrict names, size_t coun
     for (size_t i = 0; !count && sh->funcs && i < sh->funcs->count; ++i) {
         Func* func = sh->funcs->items[i];
         if (func->exported) {
-            printf("%s () %s\ndeclare -fx %s\n", func->name.value, ast_source(func->body, scratch), func->name.value);
+            tty_println("%s () %s\ndeclare -fx %s", func->name.value, ast_source(func->body, scratch), func->name.value);
         }
     }
     int status = EXIT_SUCCESS;
@@ -3068,7 +3068,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
             if (kind == DECL_READONLY && !v->readonly) {
                 continue;
             }
-            puts(word_declaration(entry->name, v, sh, scratch).value);
+            tty_println("%s", word_declaration(entry->name, v, sh, scratch).value);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
@@ -3084,7 +3084,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
                 status = EXIT_FAILURE;
                 continue;
             }
-            puts(word_declaration(argv[i], v, sh, scratch).value);
+            tty_println("%s", word_declaration(argv[i], v, sh, scratch).value);
         }
         fflush(stdout);
         return status;
@@ -4445,15 +4445,15 @@ static int exec_time(Exec* restrict ex, Node* restrict n, Arena scratch)
     static const char* const names[] = {"real", "user", "sys"};
     fflush(stdout);
     if (!n->time.posix) {
-        fputc('\n', stderr);
+        tty_fprint(stderr, "\n");
     }
     for (size_t i = 0; i < 3; ++i) {
         long long ms = us[i] / 1000;
         if (n->time.posix) {
-            fprintf(stderr, "%s %lld.%02lld\n", names[i], ms / 1000, ms % 1000 / 10);
+            tty_fprintln(stderr, "%s %lld.%02lld", names[i], ms / 1000, ms % 1000 / 10);
         }
         else {
-            fprintf(stderr, "%s\t%lldm%lld.%03llds\n", names[i], ms / 60000, ms / 1000 % 60, ms % 1000);
+            tty_fprintln(stderr, "%s\t%lldm%lld.%03llds", names[i], ms / 60000, ms / 1000 % 60, ms % 1000);
         }
     }
     fflush(stderr);
@@ -4507,18 +4507,18 @@ static void select_menu(Shell* restrict sh, Fields* restrict words)
         size_t start = 0;
         for (size_t i = row; i < count; i += rows, start += column) {
             size_t number_width = i == row ? first_digits : digits;
-            fprintf(stderr, "%*zu) %s", (int)number_width, i + 1, words->strs[i].value);
+            tty_fprint(stderr, "%*zu) %s", (int)number_width, i + 1, words->strs[i].value);
             if (i + rows >= count) {
                 break;
             }
             size_t at = start + number_width + 2 + select_width(words->strs[i], utf8);
             while (at < start + column) { // tabs where they fit
                 bool tab = (start + column) / 8 > at / 8;
-                fputc(tab ? '\t' : ' ', stderr);
+                tty_fputc(stderr, tab ? '\t' : ' ');
                 at = tab ? (at / 8 + 1) * 8 : at + 1;
             }
         }
-        fputc('\n', stderr);
+        tty_fprint(stderr, "\n");
     }
 }
 
@@ -4553,7 +4553,7 @@ static int exec_select(Exec* restrict ex, Node* restrict n, Arena scratch)
         }
         Var* ps3 = vars_get(sh->vars, Str_Lit("PS3"));
         const char* env = ps3 ? NULL : vars_env_get(sh->vars, Str_Lit("PS3"));
-        fputs(ps3 && ps3->type == V_STR ? ps3->val.s.value : env ? env : "#? ", stderr);
+        tty_fprint(stderr, "%s", ps3 && ps3->type == V_STR ? ps3->val.s.value : env ? env : "#? ");
         fflush(stderr);
 
         Arena read_scratch = scratch;
@@ -4566,7 +4566,7 @@ static int exec_select(Exec* restrict ex, Node* restrict n, Arena scratch)
             break;
         }
         if (ended) { // Ctrl-D
-            puts("");
+            tty_print("\n");
             fflush(stdout);
             status = EXIT_FAILURE;
             break;

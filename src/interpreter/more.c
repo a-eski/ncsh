@@ -123,18 +123,18 @@ static int more_umask(Str* restrict argv, size_t argc)
     }
 
     if (as_command && i >= argc) {
-        fputs(symbolic ? "umask -S " : "umask ", stdout);
+        tty_print("%s", symbolic ? "umask -S " : "umask ");
     }
     if (symbolic) {
         for (int shift = 6; shift >= 0; shift -= 3) {
             mode_t allowed = ~mask >> shift;
-            printf("%s%c=%s%s%s", shift < 6 ? "," : "", shift == 6 ? 'u' : shift ? 'g' : 'o', allowed & 4 ? "r" : "",
+            tty_print("%s%c=%s%s%s", shift < 6 ? "," : "", shift == 6 ? 'u' : shift ? 'g' : 'o', allowed & 4 ? "r" : "",
                    allowed & 2 ? "w" : "", allowed & 1 ? "x" : "");
         }
-        fputc('\n', stdout);
+        tty_print("\n");
     }
     else {
-        printf("%04o\n", (unsigned)mask);
+        tty_println("%04o", (unsigned)mask);
     }
     return EXIT_SUCCESS;
 }
@@ -200,14 +200,14 @@ static int limit_print(size_t k, bool hard, bool label)
         char unit[48];
         snprintf(unit, sizeof(unit), "(%s%s-%c) ", limits[k].unit_name ? limits[k].unit_name : "",
                  limits[k].unit_name ? ", " : "", limits[k].letter);
-        printf("%-20s %20s", limits[k].name, unit);
+        tty_print("%-20s %20s", limits[k].name, unit);
     }
     rlim_t v = hard ? r.rlim_max : r.rlim_cur;
     if (v == RLIM_INFINITY) {
-        puts("unlimited");
+        tty_println("unlimited");
     }
     else {
-        printf("%llu\n", (unsigned long long)(v / limits[k].unit));
+        tty_println("%llu", (unsigned long long)(v / limits[k].unit));
     }
     return EXIT_SUCCESS;
 }
@@ -340,7 +340,7 @@ static int more_times()
     const clock_t shown[] = {t.tms_utime, t.tms_stime, t.tms_cutime, t.tms_cstime};
     for (size_t i = 0; i < 4; ++i) {
         long ms = (long)shown[i] * 1000 / ticks;
-        printf("%ldm%ld.%03lds%c", ms / 60000, ms / 1000 % 60, ms % 1000, i % 2 ? '\n' : ' ');
+        tty_print("%ldm%ld.%03lds%c", ms / 60000, ms / 1000 % 60, ms % 1000, i % 2 ? '\n' : ' ');
     }
     return EXIT_SUCCESS;
 }
@@ -677,18 +677,18 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
             return EXIT_FAILURE;
         }
         if (!t->count) {
-            puts("hash: hash table empty");
+            tty_println("hash: hash table empty");
             return EXIT_SUCCESS;
         }
         if (!list) {
-            puts("hits\tcommand");
+            tty_println("hits\tcommand");
         }
         for (size_t k = 0; k < t->count; ++k) {
             if (list) {
-                printf("builtin hash -p %s %s\n", t->items[k].path, t->items[k].name);
+                tty_println("builtin hash -p %s %s", t->items[k].path, t->items[k].name);
             }
             else {
-                printf("%4u\t%s\n", t->items[k].hits, t->items[k].path);
+                tty_println("%4u\t%s", t->items[k].hits, t->items[k].path);
             }
         }
         return EXIT_SUCCESS;
@@ -715,10 +715,10 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
                 hash_remove(t, (size_t)(h - t->items));
             }
             else if (list) {
-                printf("builtin hash -p %s %s\n", h->path, name);
+                tty_println("builtin hash -p %s %s", h->path, name);
             }
             else {
-                printf("%s%s%s\n", several ? name : "", several ? "\t" : "", h->path);
+                tty_println("%s%s%s", several ? name : "", several ? "\t" : "", h->path);
             }
             continue;
         }
@@ -796,20 +796,20 @@ static void dirs_print_one(Str dir, bool full)
     const char* home = getenv("HOME");
     size_t n = home ? strlen(home) : 0;
     if (!full && n > 1 && !strncmp(dir.value, home, n) && (!dir.value[n] || dir.value[n] == '/')) {
-        printf("~%s", dir.value + n);
+        tty_print("~%s", dir.value + n);
         return;
     }
-    fputs(dir.value, stdout);
+    tty_print("%s", dir.value);
 }
 
 static void dirs_print(Shell* restrict shell, bool full, bool lines, bool numbers, Arena* restrict scratch)
 {
     for (size_t i = 0; i <= shell->dirs_count; ++i) {
         if (numbers) {
-            printf("%2zu  ", i);
+            tty_print("%2zu  ", i);
         }
         dirs_print_one(dirs_get(shell, (long)i, scratch), full);
-        fputc(lines || i == shell->dirs_count ? '\n' : ' ', stdout);
+        tty_print("%c", lines || i == shell->dirs_count ? '\n' : ' ');
     }
 }
 
@@ -850,10 +850,10 @@ static int more_dirs(Str* restrict argv, size_t argc, Shell* restrict shell, Are
     }
     else if (only >= 0) {
         if (numbers) {
-            printf("%2ld  ", only);
+            tty_print("%2ld  ", only);
         }
         dirs_print_one(dirs_get(shell, only, scratch), full);
-        fputc('\n', stdout);
+        tty_print("\n");
     }
     else {
         dirs_print(shell, full, lines, numbers, scratch);

@@ -59,10 +59,10 @@ void shopt_init(Shell* restrict shell, bool login)
 static void shopt_print(const char* restrict name, bool on, bool as_command, bool set_o)
 {
     if (as_command) {
-        set_o ? printf("set %co %s\n", on ? '-' : '+', name) : printf("shopt -%c %s\n", on ? 's' : 'u', name);
+        set_o ? tty_println("set %co %s", on ? '-' : '+', name) : tty_println("shopt -%c %s", on ? 's' : 'u', name);
     }
     else {
-        printf("%-15s\t%s\n", name, on ? "on" : "off");
+        tty_println("%-15s\t%s", name, on ? "on" : "off");
     }
 }
 

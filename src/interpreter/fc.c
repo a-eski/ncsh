@@ -81,9 +81,9 @@ static int fc_rerun(const char* restrict text, FILE* restrict shown, Shell* rest
         tty_fprintln(stderr, "ncsh: fc: the command runs fc again");
         return EXIT_FAILURE;
     }
-    fputs(text, shown);
+    tty_fprint(shown, "%s", text);
     if (!*text || text[strlen(text) - 1] != '\n') {
-        fputc('\n', shown);
+        tty_fprint(shown, "\n");
     }
     fflush(shown);
     Str command = {.value = arena_malloc(&scratch, strlen(text) + 1, char), .length = strlen(text) + 1};
@@ -233,9 +233,9 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
     long step = reverse ? -1 : 1;
     for (long k = reverse ? last : first; k >= first && k <= last; k += step) {
         if (numbers) {
-            printf("%ld", k + 1);
+            tty_print("%ld", k + 1);
         }
-        printf("\t %s\n", bestlineHistory()[k]);
+        tty_println("\t %s", bestlineHistory()[k]);
     }
     fflush(stdout);
     return EXIT_SUCCESS;
