@@ -33,6 +33,21 @@ static bool str_is(Str* s, const char* expected)
     return s && s->value && !strcmp(s->value, expected);
 }
 
+// a name in an expression, like in $((--name)), isn't followed by a null terminator: nothing may read one
+void vars_key_without_terminator_test()
+{
+    VARS_TEST_SETUP;
+    char* key = malloc(6);
+    memcpy(key, "OPTIND", 6);
+    shell.getopts_pos = 2;
+    eassert(vars_set_str(&shell, (Str){.value = key, .length = 7}, Str_Lit("1")));
+    eassert(!shell.getopts_pos);
+    memcpy(key, "then__", 6);
+    eassert(vars_set_str(&shell, (Str){.value = key, .length = 7}, Str_Lit("1")));
+    free(key);
+    VARS_TEST_TEARDOWN;
+}
+
 void vars_set_get_unset_test()
 {
     VARS_TEST_SETUP;
@@ -296,6 +311,7 @@ void vars_tests()
     etest_run(array_from_scalar_test);
     etest_run(assoc_insertion_order_test);
     etest_run(assoc_many_keys_test);
+    etest_run(vars_key_without_terminator_test);
     etest_run(assoc_from_scalar_and_array_test);
 
     etest_finish();

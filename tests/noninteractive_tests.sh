@@ -141,6 +141,8 @@ check "background jobs read /dev/null" "" 0 bash -c "echo input | \"$NCSH\" -c '
 # like bash 5.3: a job that ended before wait -n counts
 check "wait -n for jobs that ended" $'5\n6\n6\n127' 0 "$NCSH" -c \
     '(exit 5) & sleep 0.1; wait -n; echo $?; (exit 6) & p=$!; sleep 0.1; wait -n $p; echo $?; wait $p; echo $?; wait -n; echo $?'
+check "umask with the permissions of another class" $'0022\n0022\n0002' 0 "$NCSH" -c \
+    'umask 023; umask o=g; umask; umask g-o; umask g=u; umask 027; umask g=u,o+g; umask 022; umask; umask g=u; umask' # bash 5.3
 check "the name of the shell in a prompt" "ncsh" 0 "$NCSH" -c 'x="\s"; echo "${x@P}"'
 check "PWD without an environment" "$PWD" 0 env -i "$NCSH" -c 'echo $PWD'
 check "a broken exported function" "ok" 0 env 'BASH_FUNC_f%%=() { echo a; }; echo injected' "$NCSH" -c 'f 2>/dev/null; echo ok'

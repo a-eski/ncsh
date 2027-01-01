@@ -56,6 +56,11 @@ static bool umask_symbolic(const char* restrict text, mode_t* restrict mask)
         for (++c; *c && strchr("rwxX", *c); ++c) {
             bits |= *c == 'r' ? 0444 : *c == 'w' ? 0222 : *c == 'x' || (allowed & 0111) ? 0111 : 0;
         }
+        if (!bits && *c && strchr("ugo", *c)) { // o=g: what the group can do
+            bits = allowed >> (*c == 'u' ? 6 : *c == 'g' ? 3 : 0) & 7;
+            bits = bits << 6 | bits << 3 | bits;
+            ++c;
+        }
         bits &= who;
         allowed = op == '+' ? allowed | bits : op == '-' ? allowed & ~bits : (allowed & ~who) | bits;
         if (*c == ',') {
