@@ -167,15 +167,15 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   trailing `|`, `&&` or `||`, an open quote, a here-document)
 - [x] `cd -`, `PWD`/`OLDPWD`, a failing `cd` returns 1; `command not found` messages like bash
 - [x] `$PIPESTATUS` (with arrays)
-- [ ] `type` printing a function's body
+- [x] `type` with a function's body, and `-a -f -p -P -t`
 
 ## Step 4: ported pieces
 
-- [ ] pattern matching (`strmatch`): `case`, `${x#p}`, `[[ == ]]`, extglob later
+- [x] pattern matching: `case`, `${x#p}`, `[[ == ]]`, extglob
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
 - [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`, quoted parts of a `[[ =~ ]]` regex are literal
 - [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
-  escapes, the format reused for the remaining arguments
+  escapes, `%(FORMAT)T`, the format reused for the remaining arguments
 - [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions
 
 ## Arrays (bash's indexed arrays)

@@ -83,7 +83,7 @@ static int builtins_unalias(Str* restrict strs);
 static int builtins_exit(Str* restrict strs);
 
 #define NCSH_ECHO "echo"
-static int builtins_echo(Str* restrict strs, Arena* restrict scratch);
+static int builtins_echo(Str* restrict strs, bool escapes, Arena* restrict scratch);
 
 #define NCSH_HELP "help"
 static int builtins_help(Str* restrict strs);
@@ -415,14 +415,15 @@ static bool echo_option(const char* restrict arg, bool* restrict newline, bool* 
 }
 
 /* builtins_echo
- * echo [-neE] [ARGS...]: -n leaves out the newline, -e expands backslash escapes, -E doesn't (the default).
+ * echo [-neE] [ARGS...]: -n leaves out the newline, -e expands backslash escapes, -E doesn't. escapes: the default
+ * (shopt xpg_echo).
  */
 [[nodiscard]]
-static int builtins_echo(Str* restrict strs, Arena* restrict scratch)
+static int builtins_echo(Str* restrict strs, bool escapes, Arena* restrict scratch)
 {
     assert(strs && *strs->value);
     Str* args = strs + 1;
-    bool newline = true, escapes = false;
+    bool newline = true;
     while (args->value && echo_option(args->value, &newline, &escapes)) {
         ++args;
     }
@@ -574,13 +575,30 @@ static void cwd_changed(const char* restrict old)
     setenv("PWD", cwd, 1);
 }
 
+int builtins_cd_dir(const char* restrict dir)
+{
+    Str argv[] = {Str_Lit(NCSH_CD), Str_Lit("--"), Str_Get((char*)dir), {0}};
+    return builtins_cd(argv);
+}
+
 [[nodiscard]]
 static int builtins_cd(Str* restrict strs)
 {
     assert(strs && strs->value);
 
     // cd: $HOME, cd -: $OLDPWD (and print it), cd DIR. PWD and OLDPWD are updated, like other shells.
+    // -P and -L are accepted: PWD is always the physical directory, like with -P
     Str* args = strs + 1;
+    while (args->value && args->value[0] == '-' && args->value[1] && !args->value[1 + strspn(args->value + 1, "PLe")]) {
+        ++args;
+    }
+    if (args->value && !strcmp(args->value, "--")) {
+        ++args;
+    }
+    else if (args->value && args->value[0] == '-' && args->value[1]) {
+        tty_fprintln(stderr, "ncsh: cd: %s: invalid option", args->value);
+        return 2;
+    }
     const char* dir = args->value;
     bool print = false;
     if (!dir) {
@@ -1089,6 +1107,22 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
     }
 }
 
+const char* builtins_option_name(size_t i)
+{
+    return i < sizeof(set_options) / sizeof(set_options[0]) ? set_options[i].name : NULL;
+}
+
+bool builtins_get_option(Shell* restrict shell, const char* restrict name, bool* restrict on)
+{
+    for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+        if (!strcmp(name, set_options[k].name)) {
+            *on = *set_option_flag(shell, &set_options[k]);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool builtins_set_option(Shell* restrict shell, const char* restrict name, bool on)
 {
     for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
@@ -1231,6 +1265,9 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
         n = (size_t)strtoul(argv[1].value, NULL, 10);
     }
     if (n > shell->params_count) {
+        if (shell->shopt[SHOPT_SHIFT_VERBOSE]) {
+            tty_fprintln(stderr, "ncsh: shift: %zu: shift count out of range", n);
+        }
         return EXIT_FAILURE;
     }
     shell->params += n;
@@ -1341,7 +1378,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (estrcmp(argv[0], Str_Lit(NCSH_ECHO))) {
-        *status = builtins_echo(argv, scratch);
+        *status = builtins_echo(argv, shell->shopt[SHOPT_XPG_ECHO], scratch);
         return true;
     }
 

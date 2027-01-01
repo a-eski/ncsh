@@ -27,6 +27,7 @@ struct Redir {
     enum Redir_Type type;
     bool quoted; // a here-document whose delimiter was quoted: the body isn't expanded
     int fd;      // the file descriptor redirected
+    Str var;     // {name}>file: the variable fd is stored in, a free one is picked. NULL otherwise
     Str target;  // a word, expanded when the redirection is applied (the body for a here-document)
     Redir* next;
 };
@@ -37,12 +38,14 @@ enum Node_Type : uint8_t {
     N_AND,       // a && b
     N_OR,        // a || b
     N_NOT,       // ! pipeline
+    N_TIME,      // time pipeline
     N_LIST,      // a; b; c (also separated by newlines)
     N_BG,        // a & : run without waiting
     N_IF,        // if cond; then ...; elif ...; else ...; fi (elif is an N_IF in els)
     N_WHILE,     // while cond; do ...; done
     N_UNTIL,     // until cond; do ...; done
     N_FOR,       // for NAME in words; do ...; done
+    N_SELECT,    // select NAME in words; do ...; done (in for_)
     N_FOR_ARITH, // for ((init; cond; step)); do ...; done
     N_CASE,      // case word in pattern) ...;; esac
     N_GROUP,     // { ...; }
@@ -89,6 +92,10 @@ struct Node {
         struct {
             Node* child;
         } one; // N_NOT, N_BG, N_GROUP, N_SUBSHELL
+        struct {
+            Node* child; // NULL for time alone
+            bool posix;  // -p
+        } time; // N_TIME
         struct {
             Node* cond;
             Node* then;
@@ -159,3 +166,10 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena);
  */
 [[nodiscard]]
 char* ast_text(Node* restrict node, Arena* restrict arena);
+
+/* ast_source
+ * Like ast_text, but complete: with the bodies of here-documents, so it has several lines then. For export -f and
+ * declare -f. It can be read by bash too.
+ */
+[[nodiscard]]
+char* ast_source(Node* restrict node, Arena* restrict arena);

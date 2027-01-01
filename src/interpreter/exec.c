@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -43,10 +45,14 @@
 #include "arith.h"
 #include "builtins.h"
 #include "exec.h"
+#include "fc.h"
+#include "glob.h"
 #include "interpreter.h"
 #include "jobs.h"
 #include "lex.h"
+#include "more.h"
 #include "printf.h"
+#include "shopt.h"
 #include "stack.h"
 #include "test.h"
 #include "word.h"
@@ -119,7 +125,8 @@ typedef struct {
     Str name;
     Node* body;
     int running;
-    bool removed; // freed when running gets to 0
+    bool removed;  // freed when running gets to 0
+    bool exported; // export -f: in the environment of programs, for shells that they start
 } Func;
 
 typedef struct Func_Table {
@@ -149,7 +156,6 @@ typedef struct {
     bool returning;   // return: unwinding to the function call
     int return_status;
     int func_depth;
-    int no_errexit;   // > 0 in conditions (if, while, && ...): set -e doesn't apply to failures there
     bool aborted;     // an expansion error in interactive mode: the rest of the line doesn't run
     Saved_Var* locals; // local variables of the functions running, innermost first
 } Exec;
@@ -364,12 +370,13 @@ static void exec_fields_push(Fields* restrict f, Str s, Arena* restrict scratch)
 static int exec_expansion_failed(Exec* restrict ex)
 {
     int status = ex->sh->status ? ex->sh->status : EXIT_FAILURE;
-    if (!ex->sh->interactive) {
+    if (!ex->sh->interactive && !ex->sh->line_discarded) {
         ex->sh->exit_requested = true;
     }
     else {
         ex->aborted = true;
     }
+    ex->sh->line_discarded = false;
     return status;
 }
 
@@ -803,6 +810,39 @@ static bool exec_assign(Shell* restrict sh, Str raw, Arena* restrict scratch, St
 
 /* Functions */
 
+// the environment variable of an exported function f is BASH_FUNC_f%%, like bash's
+#define FUNC_ENV_PREFIX "BASH_FUNC_"
+#define FUNC_ENV_SUFFIX "%%"
+
+static void func_unexport(Func* restrict func)
+{
+    if (!func->exported) {
+        return;
+    }
+    func->exported = false;
+    char* key = heap_malloc(func->name.length + sizeof(FUNC_ENV_PREFIX FUNC_ENV_SUFFIX), char);
+    sprintf(key, "%s%s%s", FUNC_ENV_PREFIX, func->name.value, FUNC_ENV_SUFFIX);
+    unsetenv(key);
+    free(key);
+}
+
+/* func_export
+ * export -f: bash only takes a value that starts with () {.
+ */
+static void func_export(Func* restrict func, Arena scratch)
+{
+    bool group = func->body->type == N_GROUP;
+    const char* source = ast_source(func->body, &scratch);
+    size_t key_size = func->name.length + sizeof(FUNC_ENV_PREFIX FUNC_ENV_SUFFIX);
+    char* key = arena_malloc(&scratch, key_size, char);
+    snprintf(key, key_size, "%s%s%s", FUNC_ENV_PREFIX, func->name.value, FUNC_ENV_SUFFIX);
+    size_t size = strlen(source) + sizeof("() { \n}");
+    char* value = arena_malloc(&scratch, size, char);
+    snprintf(value, size, "() %s%s%s", group ? "" : "{ ", source, group ? "" : "\n}");
+    setenv(key, value, 1);
+    func->exported = true;
+}
+
 [[nodiscard]]
 static Func* func_find(Shell* restrict sh, Str name)
 {
@@ -817,6 +857,7 @@ static Func* func_find(Shell* restrict sh, Str name)
 
 static void func_remove(Func* restrict func)
 {
+    func_unexport(func);
     func->removed = true;
     if (!func->running) {
         free(func);
@@ -846,6 +887,10 @@ void exec_free(Shell* restrict shell)
         trap_forget(shell, i);
     }
     jobs_clear(&shell->pcs);
+    more_free(shell);
+    free(shell->frames);
+    shell->frames = NULL;
+    shell->frames_count = shell->frames_capacity = 0;
     if (shell->funcs) {
         for (size_t i = 0; i < shell->funcs->count; ++i) {
             free(shell->funcs->items[i]);
@@ -879,8 +924,12 @@ static void func_define(Shell* restrict sh, Str name, Node* restrict body, Arena
     Func_Table* t = sh->funcs;
     for (size_t i = 0; i < t->count; ++i) {
         if (estrcmp(t->items[i]->name, name)) {
+            bool exported = t->items[i]->exported;
             func_remove(t->items[i]);
             t->items[i] = func;
+            if (exported) {
+                func_export(func, scratch);
+            }
             return;
         }
     }
@@ -895,6 +944,66 @@ static void func_define(Shell* restrict sh, Str name, Node* restrict body, Arena
         t->capacity = capacity;
     }
     t->items[t->count++] = func;
+}
+
+void exec_functions_import(Shell* restrict shell, Arena scratch)
+{
+    constexpr size_t prefix = sizeof(FUNC_ENV_PREFIX) - 1;
+    constexpr size_t suffix = sizeof(FUNC_ENV_SUFFIX) - 1;
+    for (char** e = environ; *e; ++e) { // func_define doesn't change the environment: none is exported yet
+        const char* eq = strchr(*e, '=');
+        size_t key = eq ? (size_t)(eq - *e) : 0;
+        if (key <= prefix + suffix || memcmp(*e, FUNC_ENV_PREFIX, prefix) || memcmp(eq - suffix, FUNC_ENV_SUFFIX, suffix) ||
+            strncmp(eq + 1, "() {", 4)) {
+            continue;
+        }
+        Arena memory = scratch;
+        size_t name_len = key - prefix - suffix;
+        size_t len = name_len + 1 + strlen(eq + 1);
+        char* text = arena_malloc(&memory, len + 1, char);
+        snprintf(text, len + 1, "%.*s %s", (int)name_len, *e + prefix, eq + 1);
+        Lexemes lexemes = {0};
+        lex((Str){.value = text, .length = len + 1}, &lexemes, &memory);
+        Parser_Output parsed = parse(&lexemes, &memory);
+        // only a definition: nothing in the value runs now
+        if (parsed.parser_errno || lexemes.too_long || parsed.root->type != N_FUNC ||
+            parsed.root->func.name.length != name_len + 1) {
+            tty_fprintln(stderr, "ncsh: error importing function definition for `%.*s'", (int)name_len, *e + prefix);
+            continue;
+        }
+        func_define(shell, parsed.root->func.name, parsed.root->func.body, memory);
+        func_find(shell, parsed.root->func.name)->exported = true;
+    }
+}
+
+/* frames_push, frames_pop
+ * A function or a sourced file that runs, for $FUNCNAME.
+ */
+static void frames_push(Shell* restrict sh, const char* restrict name, bool function)
+{
+    if (sh->frames_count == sh->frames_capacity) {
+        size_t capacity = sh->frames_capacity ? sh->frames_capacity * 2 : 16;
+        const char** frames = heap_malloc(capacity, const char*);
+        if (sh->frames_count) {
+            memcpy(frames, sh->frames, sh->frames_count * sizeof(const char*));
+        }
+        free(sh->frames);
+        sh->frames = frames;
+        sh->frames_capacity = capacity;
+    }
+    sh->frames[sh->frames_count++] = name;
+    sh->frames_funcs += function;
+}
+
+static void frames_pop(Shell* restrict sh, bool function)
+{
+    --sh->frames_count;
+    sh->frames_funcs -= function;
+}
+
+void exec_script_frame(Shell* restrict shell)
+{
+    frames_push(shell, "main", false);
 }
 
 /* Redirections */
@@ -1001,6 +1110,46 @@ static bool redir_is_fd_number(const char* restrict s, int* restrict fd)
     return true;
 }
 
+/* redir_store
+ * {NAME}>file: put the open file descriptor fd on a free one, and its number in NAME. It stays open after the command.
+ * Returns: false on an error (printed).
+ */
+[[nodiscard]]
+static bool redir_store(Exec* restrict ex, Str name, int fd, Redir_Save* restrict save)
+{
+    int high = fcntl(fd, F_DUPFD, 10);
+    close(fd);
+    if (high < 0) {
+        tty_perror("ncsh: redirection");
+        return false;
+    }
+    char number[16];
+    int n = snprintf(number, sizeof(number), "%d", high);
+    if (!vars_set_str(ex->sh, name, (Str){.value = number, .length = (size_t)n + 1})) {
+        tty_fprintln(stderr, "ncsh: %s: cannot assign fd to variable", name.value);
+        close(high);
+        return false;
+    }
+    if (save && ex->sh->shopt[SHOPT_VARREDIR_CLOSE] && save->count < sizeof(save->fds) / sizeof(save->fds[0])) {
+        save->fds[save->count].fd = high; // closed when the command is done
+        save->fds[save->count++].saved = -1;
+    }
+    return true;
+}
+
+/* redir_place
+ * Put the open file descriptor fd where the redirection wants it.
+ */
+[[nodiscard]]
+static bool redir_place(Exec* restrict ex, Redir* restrict r, int fd, Redir_Save* restrict save)
+{
+    if (r->var.value) {
+        return redir_store(ex, r->var, fd, save);
+    }
+    redir_move(fd, r->fd, save);
+    return true;
+}
+
 /* redirs_apply
  * Apply the redirections in order. save (NULL in a child that's about to exec) gets what's needed to undo them.
  * Returns: false on an error (printed).
@@ -1025,7 +1174,9 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
                 tty_perror("ncsh: here-document");
                 return false;
             }
-            redir_move(fd, r->fd, save);
+            if (!redir_place(ex, r, fd, save)) {
+                return false;
+            }
             continue;
         }
 
@@ -1044,12 +1195,23 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
                 tty_perror("ncsh: here-string");
                 return false;
             }
-            redir_move(fd, r->fd, save);
+            if (!redir_place(ex, r, fd, save)) {
+                return false;
+            }
             continue;
         }
 
         if (r->type == R_DUP_IN || r->type == R_DUP_OUT) {
             int from;
+            if (!strcmp(target.value, "-") && r->var.value) { // {NAME}>&- closes $NAME
+                Var* var = vars_get(ex->sh->vars, r->var);
+                if (!var || var->type != V_STR || !redir_is_fd_number(var->val.s.value, &from)) {
+                    tty_fprintln(stderr, "ncsh: %s: not a file descriptor", r->var.value);
+                    return false;
+                }
+                close(from);
+                continue;
+            }
             if (!strcmp(target.value, "-")) { // n>&- closes n
                 redir_save_fd(save, r->fd);
                 close(r->fd);
@@ -1060,7 +1222,13 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
                     tty_fprintln(stderr, "ncsh: %s: bad file descriptor", target.value);
                     return false;
                 }
-                if (from != r->fd) {
+                if (r->var.value) {
+                    int copy = dup(from);
+                    if (copy < 0 || !redir_store(ex, r->var, copy, save)) {
+                        return false;
+                    }
+                }
+                else if (from != r->fd) {
                     redir_save_fd(save, r->fd);
                     dup2(from, r->fd);
                 }
@@ -1099,8 +1267,8 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
             dup2(fd, STDERR_FILENO);
             redir_move(fd, STDOUT_FILENO, save);
         }
-        else {
-            redir_move(fd, r->fd, save);
+        else if (!redir_place(ex, r, fd, save)) {
+            return false;
         }
     }
     return true;
@@ -1479,22 +1647,24 @@ static void exec_child_run(Exec* restrict ex, Node* restrict n, Arena scratch)
     exec_child_exit(sh->status);
 }
 
-/* exec_argv
- * Replace the process with the command. 127 when it can't be found, 126 when it can't be run, like other shells.
+/* exec_replace
+ * Replace the process with the command. path is where the program is, NULL to look for argv[0].
+ * Returns: only when that failed (printed). 127 when it can't be found, 126 when it can't be run, like other shells.
  */
-[[noreturn]]
-static void exec_argv(Str* restrict argv, size_t argc, Arena* restrict scratch)
+[[nodiscard]]
+static int exec_replace(Str* restrict argv, size_t argc, const char* restrict path, Arena* restrict scratch)
 {
     watch_stop(); // exec: the program would have it as a child
     char** args = estrtoarr(argv, argc, scratch);
     if (!args || !*args) {
-        _exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
 #ifdef NCSH_FUZZ_NO_EXEC
-    _exit(127); // fuzzers run their input: never as commands on the machine
+    (void)path;
+    return 127; // fuzzers run their input: never as commands on the machine
 #else
     coverage_dump();
-    execvp(*args, args);
+    execvp(path ? path : *args, args);
     int exec_errno = errno;
     // not found in PATH (an entry that isn't a directory gives ENOTDIR), like bash
     bool not_found = exec_errno == ENOENT || (exec_errno == ENOTDIR && !strchr(*args, '/'));
@@ -1504,8 +1674,107 @@ static void exec_argv(Str* restrict argv, size_t argc, Arena* restrict scratch)
     else {
         tty_fprintln(stderr, "ncsh: %s: %s", *args, strerror(exec_errno));
     }
-    _exit(not_found ? 127 : 126);
+    return not_found ? 127 : 126;
 #endif /* NCSH_FUZZ_NO_EXEC */
+}
+
+/* exec_builtin_exec
+ * exec [-cl] [-a NAME] COMMAND [ARGS]: the program replaces the shell. -a: its $0, -l: with a - before it like a login
+ * shell, -c: without an environment. When it can't run, a script ends and the interactive shell goes on.
+ */
+[[nodiscard]]
+static int exec_builtin_exec(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
+{
+    bool clear = false, login = false;
+    Str name = {0};
+    size_t i = 1;
+    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
+        if (!strcmp(argv[i].value, "--")) {
+            ++i;
+            break;
+        }
+        for (const char* c = argv[i].value + 1; *c; ++c) {
+            if (*c == 'c') {
+                clear = true;
+            }
+            else if (*c == 'l') {
+                login = true;
+            }
+            else if (*c == 'a' && (c[1] || i + 1 < argc)) {
+                name = c[1] ? Str_Get((char*)c + 1) : argv[++i];
+                break;
+            }
+            else {
+                tty_fprintln(stderr, "ncsh: exec: -%c: %s", *c, *c == 'a' ? "option requires an argument" : "invalid option");
+                return 2;
+            }
+        }
+    }
+    if (i >= argc) { // only redirections: they stay, handled by exec_command
+        return EXIT_SUCCESS;
+    }
+
+    Str* args = arena_malloc(scratch, argc - i + 1, Str);
+    memcpy(args, argv + i, (argc - i) * sizeof(Str));
+    const char* path = find_in_path(args[0].value, scratch);
+    path = path ? path : args[0].value;
+    if (name.value) {
+        args[0] = name;
+    }
+    if (login) {
+        args[0] = *estrcat(&Str_Lit("-"), &args[0], scratch);
+    }
+
+    // the program takes the shell's place: it isn't one level deeper. Undone when it can't run
+    const char* level = ex->forked ? NULL : getenv("SHLVL"); // a subshell counts
+    char* old_level = level ? estrdup(&Str_Get((char*)level), scratch)->value : NULL;
+    if (old_level) {
+        char number[32];
+        snprintf(number, sizeof(number), "%ld", strtol(old_level, NULL, 10) - 1);
+        setenv("SHLVL", number, 1);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    char** old_environ = environ;
+    char* empty[] = {NULL};
+    if (clear) {
+        environ = empty;
+    }
+    int status = exec_replace(args, argc - i, path, scratch);
+    environ = old_environ;
+    if (old_level) {
+        setenv("SHLVL", old_level, 1);
+    }
+    if (!ex->sh->interactive && !ex->sh->shopt[SHOPT_EXECFAIL]) {
+        ex->sh->status = status;
+        ex->sh->exit_requested = true;
+    }
+    return status;
+}
+
+/* exec_builtin_suspend
+ * suspend [-f]: stop the shell, until the one that started it continues it. -f also when it's a login shell.
+ */
+[[nodiscard]]
+static int exec_builtin_suspend(Exec* restrict ex, Str* restrict argv, size_t argc)
+{
+    Shell* sh = ex->sh;
+    bool force = argc > 1 && !strcmp(argv[1].value, "-f");
+    if (argc > 1 && !force) {
+        tty_fprintln(stderr, "ncsh: suspend: %s: invalid option", argv[1].value);
+        return 2;
+    }
+    if (!sh->interactive || sh->no_job_control || ex->forked) {
+        tty_fprintln(stderr, "ncsh: suspend: cannot suspend: no job control");
+        return EXIT_FAILURE;
+    }
+    if (sh->shopt[SHOPT_LOGIN_SHELL] && !force) {
+        tty_fprintln(stderr, "ncsh: suspend: cannot suspend a login shell");
+        return EXIT_FAILURE;
+    }
+    kill(0, SIGSTOP);
+    tcsetpgrp(STDIN_FILENO, sh->pgid); // continued: with the terminal, it's the other shell's until now
+    return EXIT_SUCCESS;
 }
 
 
@@ -1600,7 +1869,7 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
     }
     const char* path = argv[1].value;
     char* found = NULL;
-    if (!strchr(path, '/')) { // like bash: search PATH, then the current directory
+    if (!strchr(path, '/') && ex->sh->shopt[SHOPT_SOURCEPATH]) { // like bash: search PATH, then the current directory
         const char* env_path = getenv("PATH");
         if (env_path) {
             size_t plen = strlen(path);
@@ -1645,7 +1914,9 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
         saved = params_replace(ex->sh, argv + 2, argc - 2);
     }
     ++ex->func_depth; // return works in a sourced file
+    frames_push(ex->sh, "source", false);
     int status = exec_source_text(ex, (Str){.value = buf, .length = len + 1}, 1, *scratch);
+    frames_pop(ex->sh, false);
     --ex->func_depth;
     if (ex->returning) {
         ex->returning = false;
@@ -1662,37 +1933,6 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
     return status;
 }
 
-[[nodiscard]]
-static char* exec_find_in_path(const char* restrict name, Arena* restrict scratch)
-{
-    if (strchr(name, '/')) {
-        return access(name, X_OK) ? NULL : (char*)name;
-    }
-    const char* env_path = getenv("PATH");
-    if (!env_path) {
-        return NULL;
-    }
-    size_t nlen = strlen(name);
-    const char* p = env_path;
-    while (*p) {
-        const char* colon = strchr(p, ':');
-        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
-        char* candidate = arena_malloc(scratch, dlen + nlen + 2, char);
-        memcpy(candidate, dlen ? p : ".", dlen ? dlen : 1);
-        size_t base = dlen ? dlen : 1;
-        candidate[base] = '/';
-        memcpy(candidate + base + 1, name, nlen + 1);
-        if (!access(candidate, X_OK)) {
-            return candidate;
-        }
-        if (!colon) {
-            break;
-        }
-        p = colon + 1;
-    }
-    return NULL;
-}
-
 static const char* exec_reserved_words[] = {"if",   "then",  "else", "elif",     "fi", "do", "done", "while", "until",
                                             "for",  "in",    "case", "esac",     "{",  "}",  "!",    "[[",    "]]",
                                             "function", "select", "time", "coproc"};
@@ -1701,7 +1941,7 @@ static const char* exec_own_builtins[] = {"break", "continue", "return", "local"
                                           "exec",  "command",  "type",   ":",     "test",   "[",    "wait",
                                           "export", "read",    "readonly", "printf", "declare", "typeset",
                                           "jobs",   "fg",      "bg",       "kill",   "disown",  "trap",
-                                          "mapfile", "readarray"};
+                                          "mapfile", "readarray", "builtin", "shopt", "fc",  "logout", "suspend"};
 
 const char* exec_name(Shell* restrict shell, size_t i)
 {
@@ -1715,6 +1955,14 @@ const char* exec_name(Shell* restrict shell, size_t i)
         return exec_own_builtins[i];
     }
     i -= builtin_count;
+    size_t more_count = 0;
+    while (more_name(more_count)) {
+        ++more_count;
+    }
+    if (i < more_count) {
+        return more_name(i);
+    }
+    i -= more_count;
     return shell->funcs && i < shell->funcs->count ? shell->funcs->items[i]->name.value : NULL;
 }
 
@@ -1726,43 +1974,117 @@ static bool exec_is_own_builtin(Str name)
             return true;
         }
     }
+    const char* more;
+    for (size_t i = 0; (more = more_name(i)); ++i) {
+        if (!strcmp(name.value, more)) {
+            return true;
+        }
+    }
     return false;
 }
 
+/* type_programs
+ * The programs named name in $PATH: the first, or all of them. style: as type prints it, see exec_builtin_type.
+ * Returns: how many.
+ */
+[[nodiscard]]
+static size_t type_programs(Exec* restrict ex, Str name, char style, bool all, Arena* restrict scratch)
+{
+    const char* hashed = all ? NULL : hash_path(ex->sh, name.value);
+    size_t count = 0;
+    const char* rest = strchr(name.value, '/') ? NULL : getenv("PATH");
+    while (true) {
+        const char* path = hashed ? hashed : find_in_path_list(name.value, &rest, scratch);
+        if (!path) {
+            return count;
+        }
+        ++count;
+        if (style == 't') {
+            puts("file");
+        }
+        else if (style) {
+            puts(path);
+        }
+        else if (hashed) {
+            printf("%s is hashed (%s)\n", name.value, path);
+        }
+        else {
+            printf("%s is %s\n", name.value, path);
+        }
+        if (!all || !rest) {
+            return count;
+        }
+    }
+}
+
+/* exec_builtin_type
+ * type [-afptP] NAME...: what NAME is as a command. -t: only alias, keyword, function, builtin or file. -p: only the
+ * path, when it's a program. -P: the path, also when it's something else too. -a: all it is, -f: without functions.
+ */
 [[nodiscard]]
 static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc, Arena* restrict scratch)
 {
+    bool all = false, functions = true;
+    char style = 0;
+    size_t i = 1;
+    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
+        if (!strcmp(argv[i].value, "--")) {
+            ++i;
+            break;
+        }
+        for (const char* c = argv[i].value + 1; *c; ++c) {
+            if (!strchr("afptP", *c)) {
+                tty_fprintln(stderr, "ncsh: type: -%c: invalid option", *c);
+                return 2;
+            }
+            all |= *c == 'a';
+            functions &= *c != 'f';
+            style = *c == 't' || *c == 'p' || *c == 'P' ? *c : style;
+        }
+    }
+
     int status = EXIT_SUCCESS;
-    for (size_t i = 1; i < argc; ++i) {
+    for (; i < argc; ++i) {
         Str name = argv[i];
         bool reserved = false;
         for (size_t k = 0; k < sizeof(exec_reserved_words) / sizeof(exec_reserved_words[0]); ++k) {
             reserved |= !strcmp(name.value, exec_reserved_words[k]);
         }
-        Str alias = alias_check(name);
-        if (alias.length) {
-            tty_println("%s is aliased to `%s'", name.value, alias.value);
-        }
-        else if (reserved) {
-            tty_println("%s is a shell keyword", name.value);
-        }
-        else if (func_find(ex->sh, name)) {
-            tty_println("%s is a function", name.value);
-            Node* body = func_find(ex->sh, name)->body;
-            tty_println("%s () %s", name.value, ast_text(body, scratch));
-        }
-        else if (exec_is_own_builtin(name) || builtins_is(name)) {
-            tty_println("%s is a shell builtin", name.value);
-        }
-        else {
-            char* path = exec_find_in_path(name.value, scratch);
-            if (path) {
-                tty_println("%s is %s", name.value, path);
+        Str alias = ex->sh->shopt[SHOPT_EXPAND_ALIASES] ? alias_check(name) : (Str){0};
+        Func* func = functions ? func_find(ex->sh, name) : NULL;
+        bool builtin = exec_is_own_builtin(name) || builtins_is(name);
+        const char* kinds[] = {alias.length ? "alias" : NULL, reserved ? "keyword" : NULL, func ? "function" : NULL,
+                               builtin ? "builtin" : NULL};
+        size_t found = 0;
+        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]) && style != 'P' && (all || !found); ++k) {
+            if (!kinds[k]) {
+                continue;
+            }
+            ++found;
+            if (style == 't') {
+                puts(kinds[k]);
+            }
+            else if (style == 'p') {
+                continue;
+            }
+            else if (k == 0) {
+                printf("%s is aliased to `%s'\n", name.value, alias.value);
+            }
+            else if (k == 2) {
+                printf("%s is a function\n%s () %s\n", name.value, name.value, ast_source(func->body, scratch));
             }
             else {
-                tty_fprintln(stderr, "ncsh: type: %s: not found", name.value);
-                status = EXIT_FAILURE;
+                printf("%s is a shell %s\n", name.value, kinds[k]);
             }
+        }
+        if (all || !found) {
+            found += type_programs(ex, name, style, all, scratch);
+        }
+        if (!found) {
+            if (!style) {
+                tty_fprintln(stderr, "ncsh: type: %s: not found", name.value);
+            }
+            status = EXIT_FAILURE;
         }
     }
     fflush(stdout);
@@ -1796,20 +2118,56 @@ static int trap_signal_pending()
 }
 
 [[nodiscard]]
-static int exec_wait_background(Processes* restrict pcs, Job* restrict job, bool* restrict interrupted)
+static bool exec_is_name(Str name)
 {
-    // signals are blocked, except in sigsuspend: one that arrives before it isn't missed
-    sigset_t all, old;
+    if (name.length < 2 || (name.value[0] >= '0' && name.value[0] <= '9')) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < name.length; ++i) {
+        char c = name.value[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Wait_Signals
+ * While a builtin waits for jobs, signals are blocked except in sigsuspend: one that arrives before it isn't missed.
+ */
+typedef struct {
+    sigset_t old_mask;
+    struct sigaction old_chld;
+    bool default_chld;
+} Wait_Signals;
+
+static void wait_signals_begin(Wait_Signals* restrict w)
+{
+    sigset_t all;
     sigfillset(&all);
-    sigprocmask(SIG_SETMASK, &all, &old);
-    struct sigaction chld = {.sa_handler = exec_child_handler}, old_chld;
+    sigprocmask(SIG_SETMASK, &all, &w->old_mask);
+    struct sigaction chld = {.sa_handler = exec_child_handler};
     sigemptyset(&chld.sa_mask);
-    sigaction(SIGCHLD, NULL, &old_chld);
-    bool default_chld = !(old_chld.sa_flags & SA_SIGINFO) && old_chld.sa_handler == SIG_DFL;
-    if (default_chld) { // without a handler it doesn't end sigsuspend
+    sigaction(SIGCHLD, NULL, &w->old_chld);
+    w->default_chld = !(w->old_chld.sa_flags & SA_SIGINFO) && w->old_chld.sa_handler == SIG_DFL;
+    if (w->default_chld) { // without a handler it doesn't end sigsuspend
         sigaction(SIGCHLD, &chld, NULL);
     }
+}
 
+static void wait_signals_end(Wait_Signals* restrict w)
+{
+    if (w->default_chld) {
+        sigaction(SIGCHLD, &w->old_chld, NULL);
+    }
+    sigprocmask(SIG_SETMASK, &w->old_mask, NULL);
+}
+
+[[nodiscard]]
+static int exec_wait_background(Processes* restrict pcs, Job* restrict job, bool* restrict interrupted)
+{
+    Wait_Signals masked;
+    wait_signals_begin(&masked);
     int status = 0;
     for (size_t i = 0; i < job->count && !*interrupted;) {
         int st;
@@ -1828,79 +2186,181 @@ static int exec_wait_background(Processes* restrict pcs, Job* restrict job, bool
             status = 128 + sig;
             continue;
         }
-        sigsuspend(&old);
+        sigsuspend(&masked.old_mask);
     }
-
-    if (default_chld) {
-        sigaction(SIGCHLD, &old_chld, NULL);
-    }
-    sigprocmask(SIG_SETMASK, &old, NULL);
+    wait_signals_end(&masked);
     if (*interrupted) {
         return status;
     }
     status = jobs_status(job);
+    pid_t last = job->count ? job->pids[job->count - 1] : 0;
     jobs_finish(pcs, job);
+    if (last) {
+        jobs_waited(pcs, last);
+    }
     return status;
 }
 
+/* exec_wait_next
+ * wait -n: for the next one of the jobs in args to end, of all jobs without any. One that ended and that wait hasn't
+ * returned yet counts too, like in bash 5.3. id is set to its process id, 0 when there's none to wait for.
+ */
+[[nodiscard]]
+static int exec_wait_next(Exec* restrict ex, Str* restrict args, size_t count, pid_t* restrict id,
+                          bool* restrict interrupted)
+{
+    Processes* pcs = &ex->sh->pcs;
+    Wait_Signals masked;
+    wait_signals_begin(&masked);
+    int status = 127;
+    while (true) {
+        jobs_poll(pcs);
+        bool running = false;
+        Finished* ended = count ? NULL : jobs_unwaited(pcs, 0);
+        Job* done = NULL;
+        for (size_t i = 0; i < (count ? count : pcs->count) && !ended && !done; ++i) {
+            Job* job;
+            if (!count) {
+                job = pcs->jobs[i];
+            }
+            else if (args[i].value[0] == '%') {
+                job = jobs_find_spec(pcs, args[i].value, NULL);
+            }
+            else {
+                pid_t pid = (pid_t)strtol(args[i].value, NULL, 10);
+                job = jobs_find_pid(pcs, pid);
+                ended = job || pid <= 0 ? NULL : jobs_unwaited(pcs, pid);
+            }
+            if (job && job->state == JOB_DONE) {
+                done = job;
+            }
+            running |= job != NULL;
+        }
+        if (done) {
+            *id = done->pids[done->count - 1];
+            status = jobs_status(done);
+            jobs_finish(pcs, done);
+            jobs_waited(pcs, *id);
+            break;
+        }
+        if (ended) {
+            *id = ended->pid;
+            status = jobs_exit_status(ended->status);
+            ended->unwaited = false;
+            break;
+        }
+        int sig = shell_interrupted ? SIGINT : trap_signal_pending();
+        if (sig || !running) {
+            *interrupted = sig;
+            status = sig ? 128 + sig : 127;
+            break;
+        }
+        sigsuspend(&masked.old_mask);
+    }
+    wait_signals_end(&masked);
+    return status;
+}
+
+/* exec_wait_pid
+ * wait PID: for a job, or a process that ended before.
+ */
+[[nodiscard]]
+static int exec_wait_pid(Exec* restrict ex, pid_t pid, bool* restrict interrupted)
+{
+    Processes* pcs = &ex->sh->pcs;
+    int status;
+    Job* job = jobs_find_pid(pcs, pid);
+    if (!job && jobs_recall(pcs, pid, &status)) {
+        jobs_waited(pcs, pid);
+        return status;
+    }
+    int st;
+    pid_t child = job ? 0 : waitpid(pid, &st, WNOHANG);
+    if (child > 0) { // a process substitution that ended
+        jobs_remember(pcs, child, st);
+        return jobs_exit_status(st);
+    }
+    if (!job && !child) { // one that runs
+        job = jobs_add(pcs, 0, &pid, 1, "", JOB_RUNNING);
+    }
+    if (!job) {
+        tty_fprintln(stderr, "ncsh: wait: pid %ld is not a child of this shell", (long)pid);
+        return 127;
+    }
+    return exec_wait_background(pcs, job, interrupted);
+}
+
 /* exec_builtin_wait
- * wait [%JOB | PID]...: wait for background jobs, all of them without arguments. The status is the last one's.
+ * wait [-fn] [-p VAR] [%JOB | PID]...: wait for background jobs, all of them without arguments. The status is the last
+ * one's. -n: only for the next one to end. -p: store its process id in VAR.
  */
 [[nodiscard]]
 static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
 {
     Processes* pcs = &ex->sh->pcs;
-    bool interrupted = false;
-    if (argc < 2) {
+    bool interrupted = false, next = false;
+    Str var = {0};
+    size_t i = 1;
+    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
+        if (!strcmp(argv[i].value, "--")) {
+            ++i;
+            break;
+        }
+        for (const char* c = argv[i].value + 1; *c; ++c) {
+            if (*c == 'n') {
+                next = true;
+            }
+            else if (*c == 'p' && (c[1] || i + 1 < argc)) {
+                var = c[1] ? Str_Get((char*)c + 1) : argv[++i];
+                break;
+            }
+            else if (*c != 'f') { // without it, a job that changes state would also end bash's wait
+                tty_fprintln(stderr, "ncsh: wait: -%c: %s", *c, *c == 'p' ? "option requires an argument" : "invalid option");
+                return 2;
+            }
+        }
+    }
+    if (var.value && (!exec_is_name(var) || !vars_unset(ex->sh, var))) {
+        tty_fprintln(stderr, "ncsh: wait: `%s': not a valid identifier", var.value);
+        return EXIT_FAILURE;
+    }
+
+    int status = EXIT_SUCCESS;
+    pid_t id = 0;
+    if (next) {
+        status = exec_wait_next(ex, argv + i, argc - i, &id, &interrupted);
+    }
+    else if (i >= argc) {
         while (jobs_count(pcs)) {
             int rv = exec_wait_background(pcs, pcs->jobs[0], &interrupted);
             if (interrupted) {
                 return rv;
             }
         }
-        return EXIT_SUCCESS;
+        jobs_waited(pcs, 0);
     }
-    int status = EXIT_SUCCESS;
-    for (size_t i = 1; i < argc && !interrupted; ++i) {
+    for (; !next && i < argc && !interrupted; ++i) {
         const char* arg = argv[i].value;
-        Job* job = NULL;
         if (arg[0] == '%') {
-            job = jobs_find_spec(pcs, arg, "wait");
-            if (!job) {
-                status = 127;
-                continue;
-            }
+            Job* job = jobs_find_spec(pcs, arg, "wait");
+            id = job && job->count ? job->pids[job->count - 1] : 0;
+            status = job ? exec_wait_background(pcs, job, &interrupted) : 127;
+            continue;
         }
-        else {
-            char* end;
-            long pid = strtol(arg, &end, 10);
-            if (*end || pid <= 0) {
-                tty_fprintln(stderr, "ncsh: wait: `%s': not a pid or valid job spec", arg);
-                status = 2;
-                continue;
-            }
-            job = jobs_find_pid(pcs, (pid_t)pid);
-            if (!job && jobs_recall(pcs, (pid_t)pid, &status)) {
-                continue;
-            }
-            int st;
-            pid_t child = job ? 0 : waitpid((pid_t)pid, &st, WNOHANG);
-            if (child > 0) { // a process substitution that ended
-                jobs_remember(pcs, child, st);
-                status = jobs_exit_status(st);
-                continue;
-            }
-            if (!job && !child) { // one that runs
-                pid_t pids[] = {(pid_t)pid};
-                job = jobs_add(pcs, 0, pids, 1, "", JOB_RUNNING);
-            }
-            if (!job) {
-                tty_fprintln(stderr, "ncsh: wait: pid %ld is not a child of this shell", pid);
-                status = 127;
-                continue;
-            }
+        char* end;
+        long pid = strtol(arg, &end, 10);
+        if (*end || pid <= 0) {
+            tty_fprintln(stderr, "ncsh: wait: `%s': not a pid or valid job spec", arg);
+            status = 2;
+            continue;
         }
-        status = exec_wait_background(pcs, job, &interrupted);
+        id = (pid_t)pid;
+        status = exec_wait_pid(ex, id, &interrupted);
+    }
+    if (var.value && id) {
+        char number[32];
+        int n = snprintf(number, sizeof(number), "%ld", (long)id);
+        vars_set_str(ex->sh, var, (Str){.value = number, .length = (size_t)n + 1});
     }
     return status;
 }
@@ -2333,21 +2793,6 @@ static int exec_builtin_kill(Exec* restrict ex, Str* restrict argv, size_t argc)
     return status;
 }
 
-[[nodiscard]]
-static bool exec_is_name(Str name)
-{
-    if (name.length < 2 || (name.value[0] >= '0' && name.value[0] <= '9')) {
-        return false;
-    }
-    for (size_t i = 0; i + 1 < name.length; ++i) {
-        char c = name.value[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 
 
 /* exec_is_assignment_word
@@ -2401,84 +2846,6 @@ static void print_declared_value(const char* restrict v)
     fputc('"', stdout);
 }
 
-static void print_declaration(Shell* restrict sh, Str name, Var* restrict v)
-{
-    const char* env = vars_env_get(sh->vars, name);
-    bool exported = env || (v && v->attrs.exported);
-    char flags[16];
-    size_t f = 0;
-    if (v && v->type == V_ARRAY) {
-        flags[f++] = 'a';
-    }
-    if (v && v->type == V_ASSOC) {
-        flags[f++] = 'A';
-    }
-    if (v && v->attrs.integer) {
-        flags[f++] = 'i';
-    }
-    if (v && v->attrs.nameref) {
-        flags[f++] = 'n';
-    }
-    if (v && v->readonly) {
-        flags[f++] = 'r';
-    }
-    if (exported && !(v && v->attrs.nameref)) {
-        flags[f++] = 'x';
-    }
-    if (v && v->attrs.lower) {
-        flags[f++] = 'l';
-    }
-    if (v && v->attrs.upper) {
-        flags[f++] = 'u';
-    }
-    if (!f) {
-        flags[f++] = '-';
-    }
-    flags[f] = 0;
-    printf("declare -%s %s", flags, name.value);
-    if (v && v->type == V_ARRAY && v->val.a->count) { // an empty one is just declare -a name
-        fputs("=(", stdout);
-        Array* a = v->val.a;
-        for (size_t i = 0; i < a->count; ++i) {
-            printf("%s[%lld]=", i ? " " : "", (long long)a->idx[i]);
-            print_declared_value(a->vals[i].value);
-        }
-        fputc(')', stdout);
-    }
-    else if (v && v->type == V_ASSOC) { // declare -A m=([key]="value" ["a b"]="c" )
-        fputs("=(", stdout);
-        Assoc* m = v->val.m;
-        for (size_t i = 0; i < m->count; ++i) {
-            const char* k = m->keys[i].value;
-            bool plain = *k;
-            for (const char* c = k; *c && plain; ++c) {
-                plain = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
-                        *c == '_' || *c == '-' || *c == '.';
-            }
-            fputc('[', stdout);
-            if (plain) {
-                fputs(k, stdout);
-            }
-            else {
-                print_declared_value(k);
-            }
-            fputs("]=", stdout);
-            print_declared_value(m->vals[i].value);
-            fputc(' ', stdout);
-        }
-        fputc(')', stdout);
-    }
-    else if (v && v->type == V_STR) {
-        fputc('=', stdout);
-        print_declared_value(v->val.s.value);
-    }
-    else if (env) { // not assigned since the shell started
-        fputc('=', stdout);
-        print_declared_value(env);
-    }
-    fputc('\n', stdout);
-}
-
 static int compare_names(const void* a, const void* b)
 {
     return strcmp(((const Str*)a)->value, ((const Str*)b)->value);
@@ -2508,10 +2875,41 @@ static int print_functions(Shell* restrict sh, Str* restrict names, size_t count
             status = EXIT_FAILURE;
         }
         else if (names_only) {
-            printf("%s%s\n", all ? "declare -f " : "", names[i].value);
+            printf("%s%s\n", !all ? "" : func->exported ? "declare -fx " : "declare -f ", names[i].value);
         }
         else {
-            printf("%s () %s\n", names[i].value, ast_text(body, scratch));
+            printf("%s () %s\n", names[i].value, ast_source(body, scratch));
+        }
+    }
+    fflush(stdout);
+    return status;
+}
+
+/* export_functions
+ * export -f NAME..., export -nf to undo it. Without names, the definitions of the exported ones.
+ */
+[[nodiscard]]
+static int export_functions(Shell* restrict sh, Str* restrict names, size_t count, bool undo, const char* restrict cmd,
+                            Arena* restrict scratch)
+{
+    for (size_t i = 0; !count && sh->funcs && i < sh->funcs->count; ++i) {
+        Func* func = sh->funcs->items[i];
+        if (func->exported) {
+            printf("%s () %s\ndeclare -fx %s\n", func->name.value, ast_source(func->body, scratch), func->name.value);
+        }
+    }
+    int status = EXIT_SUCCESS;
+    for (size_t i = 0; i < count; ++i) {
+        Func* func = func_find(sh, names[i]);
+        if (!func) {
+            tty_fprintln(stderr, "ncsh: %s: %s: not a function", cmd, names[i].value);
+            status = EXIT_FAILURE;
+        }
+        else if (undo) {
+            func_unexport(func);
+        }
+        else {
+            func_export(func, *scratch);
         }
     }
     fflush(stdout);
@@ -2629,6 +3027,9 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
         tty_fprintln(stderr, "ncsh: local: can only be used in a function");
         return EXIT_FAILURE;
     }
+    if (opt_f && (kind == DECL_EXPORT || (kind == DECL_DECLARE && (opt_x || unexport) && i < argc))) {
+        return export_functions(sh, argv + i, argc - i, unexport, cmd, scratch);
+    }
     if (opt_f && kind == DECL_DECLARE) {
         return print_functions(sh, argv + i, argc - i, names_only, scratch);
     }
@@ -2641,7 +3042,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
     if (i >= argc && kind == DECL_EXPORT) { // export, export -p: the environment
         for (char** e = environ; *e; ++e) {
             const char* eq = strchr(*e, '=');
-            if (eq) {
+            if (eq && strncmp(*e, FUNC_ENV_PREFIX, sizeof(FUNC_ENV_PREFIX) - 1)) {
                 printf("declare -x %.*s=", (int)(eq - *e), *e);
                 print_declared_value(eq + 1);
                 fputc('\n', stdout);
@@ -2667,7 +3068,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
             if (kind == DECL_READONLY && !v->readonly) {
                 continue;
             }
-            print_declaration(sh, entry->name, v);
+            puts(word_declaration(entry->name, v, sh, scratch).value);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
@@ -2683,7 +3084,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
                 status = EXIT_FAILURE;
                 continue;
             }
-            print_declaration(sh, argv[i], v);
+            puts(word_declaration(argv[i], v, sh, scratch).value);
         }
         fflush(stdout);
         return status;
@@ -2742,6 +3143,9 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
             Var* var = vars_add_or_get(sh->vars, name);
             var->attrs.exported = ex->locals->env != NULL; // like bash, the local variable is exported too
             var->attrs.hidden = true;                      // until it has a value
+            if (!strcmp(name.value, "OPTIND")) { // exec_call restores it
+                sh->getopts_pos = 0;
+            }
         }
         if (ref > 0) {
             if (!exec_declare_ref(sh, cmd, name, assign ? &e.value : NULL)) {
@@ -3294,6 +3698,14 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     return status;
 }
 
+/* exec_fc_run
+ * For fc: run commands from the history.
+ */
+static int exec_fc_run(void* ex, Str text, Arena scratch)
+{
+    return exec_source_text(ex, text, ((Exec*)ex)->sh->lineno, scratch);
+}
+
 /* exec_own_builtin
  * The builtins that need the executor. Returns false when argv[0] isn't one of them.
  */
@@ -3350,7 +3762,7 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
                 *status = EXIT_SUCCESS;
             }
             else {
-                char* path = exec_find_in_path(name_str.value, scratch);
+                char* path = find_in_path(name_str.value, scratch);
                 if (path) {
                     tty_println("%s", path);
                 }
@@ -3400,17 +3812,42 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
         *status = exec_builtin_read(ex, argv, argc, scratch);
     }
     else if (!strcmp(name, "exec")) {
-        if (argc < 2) { // exec with only redirections: they stay, handled by the caller
+        *status = exec_builtin_exec(ex, argv, argc, scratch);
+    }
+    else if (!strcmp(name, "builtin")) { // builtin NAME ARGS: also when there's a function with that name
+        size_t skip = argc > 1 && !strcmp(argv[1].value, "--") ? 2 : 1;
+        if (skip >= argc) {
             *status = EXIT_SUCCESS;
         }
+        else if (!exec_is_own_builtin(argv[skip]) && !builtins_is(argv[skip])) {
+            tty_fprintln(stderr, "ncsh: builtin: %s: not a shell builtin", argv[skip].value);
+            *status = EXIT_FAILURE;
+        }
         else {
-            fflush(stdout);
-            fflush(stderr);
-            exec_argv(argv + 1, argc - 1, scratch);
+            *status = exec_command(ex, argv + skip, argc - skip, NULL, NULL, 0, NULL, *scratch, false, true);
         }
     }
+    else if (!strcmp(name, "shopt")) {
+        *status = shopt_builtin(argv, argc, ex->sh);
+    }
+    else if (!strcmp(name, "fc")) {
+        *status = fc_builtin(argv, argc, ex->sh, exec_fc_run, ex, scratch);
+    }
+    else if (!strcmp(name, "logout")) {
+        if (!ex->sh->shopt[SHOPT_LOGIN_SHELL]) {
+            tty_fprintln(stderr, "ncsh: logout: not login shell: use `exit'");
+            *status = EXIT_FAILURE;
+        }
+        else {
+            argv[0] = Str_Lit("exit");
+            (void)builtins_run(argv, argc, ex->sh, scratch, status);
+        }
+    }
+    else if (!strcmp(name, "suspend")) {
+        *status = exec_builtin_suspend(ex, argv, argc);
+    }
     else {
-        return false;
+        return more_run(argv, argc, ex->sh, scratch, status);
     }
     return true;
 }
@@ -3441,7 +3878,10 @@ static int exec_call(Exec* restrict ex, Func* restrict func, Str* restrict argv,
 
     ++ex->func_depth;
     ++func->running;
+    frames_push(sh, func->name.value, true);
+    size_t getopts_pos = sh->getopts_pos;
     int status = exec_node(ex, func->body, scratch);
+    frames_pop(sh, true);
     if (!--func->running && func->removed) {
         free(func);
     }
@@ -3454,6 +3894,11 @@ static int exec_call(Exec* restrict ex, Func* restrict func, Str* restrict argv,
     ex->continues = 0;
     ex->loop_depth = saved_loop_depth;
 
+    for (Saved_Var* sv = ex->locals; sv != marker; sv = sv->next) {
+        if (!strcmp(sv->name.value, "OPTIND")) { // local OPTIND: the caller's getopts goes on where it was
+            sh->getopts_pos = getopts_pos;
+        }
+    }
     vars_restore_to(ex, &ex->locals, marker);
     ex->locals = outer;
     params_restore(sh, saved);
@@ -3467,6 +3912,19 @@ static int exec_call(Exec* restrict ex, Func* restrict func, Str* restrict argv,
 static int exec_external(Exec* restrict ex, Str* restrict argv, size_t argc, Str* restrict names,
                          Str* restrict values, size_t assigns, Redir* restrict redirs, Arena scratch, bool no_fork)
 {
+    bool own_path = false; // PATH=... cmd: the program is looked for in that one
+    for (size_t i = 0; i < assigns; ++i) {
+        own_path |= !strcmp(names[i].value, "PATH");
+    }
+    const char* path = own_path ? NULL : hash_lookup(ex->sh, argv[0].value, &scratch);
+    if (!path && argc == 1 && !assigns && !redirs && ex->sh->interactive && ex->sh->shopt[SHOPT_AUTOCD]) {
+        struct stat st;
+        if (!stat(argv[0].value, &st) && S_ISDIR(st.st_mode)) {
+            tty_fprintln(stderr, "cd -- %s", argv[0].value);
+            return builtins_cd_dir(argv[0].value);
+        }
+    }
+
     Fg fg = {0};
     pid_t pid = 0;
     if (!no_fork) {
@@ -3484,7 +3942,7 @@ static int exec_external(Exec* restrict ex, Str* restrict argv, size_t argc, Str
         for (size_t i = 0; i < assigns; ++i) { // X=1 cmd: only in cmd's environment
             setenv(names[i].value, values[i].value ? values[i].value : "", 1);
         }
-        exec_argv(argv, argc, &scratch);
+        _exit(exec_replace(argv, argc, path, &scratch));
     }
     Job_Source src = {.argv = argv, .argc = argc};
     int status = exec_wait_job(ex, &fg, &pid, 1, &src, NULL, scratch);
@@ -3508,7 +3966,8 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
     }
 
     // functions and builtins run in the shell: redirections and NAME=value prefixes are undone afterwards
-    bool keep_redirs = own && !strcmp(argv[0].value, "exec") && argc == 1; // exec >file: for the rest of the shell
+    bool keep_redirs = own && !strcmp(argv[0].value, "exec") &&
+                        (argc == 1 || (argc == 2 && !strcmp(argv[1].value, "--"))); // exec >file: for the rest of the shell
     Redir_Save save = {0};
     if (!redirs_apply(ex, redirs, &scratch, keep_redirs ? NULL : &save)) {
         redirs_restore(&save);
@@ -3517,7 +3976,8 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
     // the programs that functions, eval, . and command run get them too. Other builtins run none
     bool exported = func || !strcmp(argv[0].value, "eval") || !strcmp(argv[0].value, ".") ||
                     !strcmp(argv[0].value, "source") || !strcmp(argv[0].value, "command") ||
-                    !strcmp(argv[0].value, "exec");
+                    !strcmp(argv[0].value, "exec") || !strcmp(argv[0].value, "builtin") ||
+                    !strcmp(argv[0].value, "fc");
     Saved_Var* prefixes = NULL;
     for (size_t i = 0; i < assigns; ++i) {
         Var* old = vars_slot(sh->vars, names[i]);
@@ -3746,9 +4206,10 @@ static int exec_pipeline(Exec* restrict ex, Node* restrict n, Arena scratch)
     Fg fg = {0};
     fg_begin(ex, &fg);
 
+    bool last_here = ex->sh->shopt[SHOPT_LASTPIPE] && !exec_job_control(ex); // the last command runs in the shell
     int prev_read = -1;
     pid_t pgid = 0;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < count - last_here; ++i) {
         int fds[2] = {-1, -1};
         if (i + 1 < count && pipe(fds)) {
             tty_perror("ncsh: Error when piping process");
@@ -3786,11 +4247,24 @@ static int exec_pipeline(Exec* restrict ex, Node* restrict n, Arena scratch)
         }
         prev_read = fds[0];
     }
+    Job_Source src = {.node = n};
+    if (last_here && pgid && prev_read >= 0) {
+        Redir_Save save = {0};
+        redir_move(prev_read, STDIN_FILENO, &save);
+        int last = exec_node(ex, n->list.items[count - 1], scratch);
+        redirs_restore(&save);
+        int others = exec_wait_job(ex, &fg, pids, count - 1, &src, NULL, scratch);
+        fg_end(ex, &fg);
+        if (count <= sizeof(ex->sh->pipestatus) / sizeof(ex->sh->pipestatus[0])) {
+            ex->sh->pipestatus[count - 1] = last;
+            ex->sh->pipestatus_count = count;
+        }
+        return last || !ex->sh->opt.pipefail ? last : others;
+    }
     if (prev_read >= 0) {
         close(prev_read);
     }
 
-    Job_Source src = {.node = n};
     int status = pgid ? exec_wait_job(ex, &fg, pids, count, &src, NULL, scratch) : EXIT_FAILURE;
     fg_end(ex, &fg);
     return status;
@@ -3885,9 +4359,9 @@ static int exec_while(Exec* restrict ex, Node* restrict n, Arena scratch)
     int status = EXIT_SUCCESS;
     ++ex->loop_depth;
     while (true) {
-        ++ex->no_errexit;
+        ++ex->sh->no_errexit;
         int cond = exec_node(ex, n->loop.cond, scratch);
-        --ex->no_errexit;
+        --ex->sh->no_errexit;
         if (exec_stopping(ex)) {
             if (exec_loop_stop(ex)) {
                 break;
@@ -3936,6 +4410,180 @@ static int exec_for(Exec* restrict ex, Node* restrict n, Arena scratch)
             break;
         }
         vars_set_str(sh, n->for_.name, value);
+        status = exec_node(ex, n->for_.body, scratch);
+        if (exec_stopping(ex) && exec_loop_stop(ex)) {
+            break;
+        }
+    }
+    --ex->loop_depth;
+    return status;
+}
+
+/* exec_time
+ * time [-p] PIPELINE: run it, and print how long it took and the processor time of the shell and its programs.
+ */
+[[nodiscard]]
+static int exec_time(Exec* restrict ex, Node* restrict n, Arena scratch)
+{
+    struct rusage before[2], after[2];
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    getrusage(RUSAGE_SELF, &before[0]);
+    getrusage(RUSAGE_CHILDREN, &before[1]);
+    int status = n->time.child ? exec_node(ex, n->time.child, scratch) : EXIT_SUCCESS;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    getrusage(RUSAGE_SELF, &after[0]);
+    getrusage(RUSAGE_CHILDREN, &after[1]);
+
+    long long us[3] = {(end.tv_sec - start.tv_sec) * 1000000LL + (end.tv_nsec - start.tv_nsec) / 1000}; // real user sys
+    for (size_t i = 0; i < 2; ++i) {
+        us[1] += (after[i].ru_utime.tv_sec - before[i].ru_utime.tv_sec) * 1000000LL +
+                 (after[i].ru_utime.tv_usec - before[i].ru_utime.tv_usec);
+        us[2] += (after[i].ru_stime.tv_sec - before[i].ru_stime.tv_sec) * 1000000LL +
+                 (after[i].ru_stime.tv_usec - before[i].ru_stime.tv_usec);
+    }
+    static const char* const names[] = {"real", "user", "sys"};
+    fflush(stdout);
+    if (!n->time.posix) {
+        fputc('\n', stderr);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        long long ms = us[i] / 1000;
+        if (n->time.posix) {
+            fprintf(stderr, "%s %lld.%02lld\n", names[i], ms / 1000, ms % 1000 / 10);
+        }
+        else {
+            fprintf(stderr, "%s\t%lldm%lld.%03llds\n", names[i], ms / 60000, ms / 1000 % 60, ms % 1000);
+        }
+    }
+    fflush(stderr);
+    return status;
+}
+
+/* select_width
+ * How many columns a menu entry takes: characters, not bytes.
+ */
+[[nodiscard]]
+static size_t select_width(Str word, bool utf8)
+{
+    size_t width = 0;
+    for (size_t i = 0; i + 1 < word.length; ++i) {
+        width += !utf8 || ((unsigned char)word.value[i] & 0xC0) != 0x80;
+    }
+    return width;
+}
+
+/* select_menu
+ * The numbered words in columns on stderr, laid out like bash does.
+ */
+static void select_menu(Shell* restrict sh, Fields* restrict words)
+{
+    size_t columns = 80;
+    Var* var = vars_get(sh->vars, Str_Lit("COLUMNS"));
+    const char* set = var ? (var->type == V_STR ? var->val.s.value : NULL) : vars_env_get(sh->vars, Str_Lit("COLUMNS"));
+    struct winsize size;
+    if (set && atoi(set) > 0) {
+        columns = (size_t)atoi(set);
+    }
+    else if (!ioctl(STDERR_FILENO, TIOCGWINSZ, &size) && size.ws_col) {
+        columns = size.ws_col;
+    }
+
+    bool utf8 = word_is_utf8(sh);
+    size_t count = words->count, widest = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t width = select_width(words->strs[i], utf8);
+        widest = width > widest ? width : widest;
+    }
+    size_t digits = (size_t)snprintf(NULL, 0, "%zu", count);
+    size_t column = widest + digits + 4;
+    size_t across = columns / column ? columns / column : 1;
+    size_t rows = (count + across - 1) / across;
+    if (rows == 1) { // a short list goes down, not across
+        rows = (count + rows - 1) / rows;
+    }
+    size_t first_digits = (size_t)snprintf(NULL, 0, "%zu", rows);
+    for (size_t row = 0; row < rows; ++row) {
+        size_t start = 0;
+        for (size_t i = row; i < count; i += rows, start += column) {
+            size_t number_width = i == row ? first_digits : digits;
+            fprintf(stderr, "%*zu) %s", (int)number_width, i + 1, words->strs[i].value);
+            if (i + rows >= count) {
+                break;
+            }
+            size_t at = start + number_width + 2 + select_width(words->strs[i], utf8);
+            while (at < start + column) { // tabs where they fit
+                bool tab = (start + column) / 8 > at / 8;
+                fputc(tab ? '\t' : ' ', stderr);
+                at = tab ? (at / 8 + 1) * 8 : at + 1;
+            }
+        }
+        fputc('\n', stderr);
+    }
+}
+
+/* exec_select
+ * select NAME [in WORDS]; do ...; done: show a menu, read a number, and run the body with NAME set to its word. Until
+ * break or the end of the input.
+ */
+[[nodiscard]]
+static int exec_select(Exec* restrict ex, Node* restrict n, Arena scratch)
+{
+    Shell* sh = ex->sh;
+    Fields words = {0};
+    if (!n->for_.has_in) {
+        for (size_t i = 0; i < sh->params_count; ++i) {
+            exec_fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
+        }
+    }
+    else if (!exec_expand_words(sh, n->for_.words, n->for_.count, &words, &scratch)) {
+        return exec_expansion_failed(ex);
+    }
+    if (!words.count) {
+        return EXIT_SUCCESS;
+    }
+
+    int status = EXIT_SUCCESS;
+    bool menu = true;
+    ++ex->loop_depth;
+    while (true) {
+        fflush(stdout);
+        if (menu) {
+            select_menu(sh, &words);
+        }
+        Var* ps3 = vars_get(sh->vars, Str_Lit("PS3"));
+        const char* env = ps3 ? NULL : vars_env_get(sh->vars, Str_Lit("PS3"));
+        fputs(ps3 && ps3->type == V_STR ? ps3->val.s.value : env ? env : "#? ", stderr);
+        fflush(stderr);
+
+        Arena read_scratch = scratch;
+        Str read[] = {Str_Lit("read"), {0}};
+        sigint_restart(false);
+        int ended = exec_builtin_read(ex, read, 1, &read_scratch);
+        sigint_restart(true);
+        if (shell_interrupted) {
+            status = EXIT_INTERRUPTED;
+            break;
+        }
+        if (ended) { // Ctrl-D
+            puts("");
+            fflush(stdout);
+            status = EXIT_FAILURE;
+            break;
+        }
+        Var* reply = vars_get(sh->vars, Str_Lit("REPLY"));
+        const char* answer = reply && reply->type == V_STR ? reply->val.s.value : "";
+        menu = !*answer; // again after an empty line
+        if (menu) {
+            continue;
+        }
+        char* end;
+        long choice = strtol(answer, &end, 10);
+        bool valid = end != answer && !*end && choice > 0 && (size_t)choice <= words.count;
+        if (!vars_set_str(sh, n->for_.name, valid ? words.strs[choice - 1] : Str_Lit(""))) {
+            status = EXIT_FAILURE;
+            break;
+        }
         status = exec_node(ex, n->for_.body, scratch);
         if (exec_stopping(ex) && exec_loop_stop(ex)) {
             break;
@@ -3996,7 +4644,7 @@ static int exec_case(Exec* restrict ex, Node* restrict n, Arena scratch)
             if (!pattern) {
                 return exec_expansion_failed(ex);
             }
-            match = !fnmatch(pattern->value, word->value, 0);
+            match = !fnmatch(pattern->value, word->value, glob_flags(ex->sh, false, true));
         }
         if (!match) {
             continue;
@@ -4118,7 +4766,7 @@ static int cond_primary(Cond* restrict c, bool eval)
                 return 2;
             }
             cond_trace(c, left.value, op, *pattern, false);
-            bool match = !fnmatch(pattern->value, left.value, 0);
+            bool match = !fnmatch(pattern->value, left.value, glob_flags(c->ex->sh, true, true));
             return (op[0] == '!') == match ? 1 : 0;
         }
         if (!strcmp(op, "=~")) {
@@ -4130,7 +4778,7 @@ static int cond_primary(Cond* restrict c, bool eval)
             Str re_text = *regex;
             cond_trace(c, left.value, op, re_text, false);
             regex_t re;
-            if (regcomp(&re, re_text.value, REG_EXTENDED)) {
+            if (regcomp(&re, re_text.value, REG_EXTENDED | (c->ex->sh->shopt[SHOPT_NOCASEMATCH] ? REG_ICASE : 0))) {
                 tty_fprintln(stderr, "ncsh: [[: %s: invalid regular expression", re_text.value);
                 return 2;
             }
@@ -4253,29 +4901,31 @@ static int exec_node_inner(Exec* restrict ex, Node* restrict n, Arena scratch)
     case N_PIPE:
         return exec_pipeline(ex, n, scratch);
     case N_AND: {
-        ++ex->no_errexit;
+        ++ex->sh->no_errexit;
         int status = exec_node(ex, n->bin.left, scratch);
-        --ex->no_errexit;
+        --ex->sh->no_errexit;
         if (status != EXIT_SUCCESS || exec_stopping(ex)) {
             return status;
         }
         return exec_node(ex, n->bin.right, scratch);
     }
     case N_OR: {
-        ++ex->no_errexit;
+        ++ex->sh->no_errexit;
         int status = exec_node(ex, n->bin.left, scratch);
-        --ex->no_errexit;
+        --ex->sh->no_errexit;
         if (status == EXIT_SUCCESS || exec_stopping(ex)) {
             return status;
         }
         return exec_node(ex, n->bin.right, scratch);
     }
     case N_NOT: {
-        ++ex->no_errexit;
+        ++ex->sh->no_errexit;
         int status = exec_node(ex, n->one.child, scratch);
-        --ex->no_errexit;
+        --ex->sh->no_errexit;
         return status == EXIT_SUCCESS ? EXIT_FAILURE : EXIT_SUCCESS;
     }
+    case N_TIME:
+        return exec_time(ex, n, scratch);
     case N_LIST: {
         int status = EXIT_SUCCESS;
         for (size_t i = 0; i < n->list.count && !exec_stopping(ex); ++i) {
@@ -4286,9 +4936,9 @@ static int exec_node_inner(Exec* restrict ex, Node* restrict n, Arena scratch)
     case N_BG:
         return exec_background(ex, n, scratch);
     case N_IF: {
-        ++ex->no_errexit;
+        ++ex->sh->no_errexit;
         int cond = exec_node(ex, n->if_.cond, scratch);
-        --ex->no_errexit;
+        --ex->sh->no_errexit;
         if (exec_stopping(ex)) {
             return cond;
         }
@@ -4302,6 +4952,8 @@ static int exec_node_inner(Exec* restrict ex, Node* restrict n, Arena scratch)
         return exec_while(ex, n, scratch);
     case N_FOR:
         return exec_for(ex, n, scratch);
+    case N_SELECT:
+        return exec_select(ex, n, scratch);
     case N_FOR_ARITH:
         return exec_for_arith(ex, n, scratch);
     case N_CASE:
@@ -4379,7 +5031,7 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     }
 
     // trap ... ERR, and set -e: a failing command (not a list or a compound command, whose failure came from one)
-    if (status && !ex->no_errexit && !exec_stopping(ex) &&
+    if (status && !ex->sh->no_errexit && !exec_stopping(ex) &&
         (n->type == N_CMD || n->type == N_PIPE || n->type == N_SUBSHELL || n->type == N_ARITH || n->type == N_COND)) {
         if (ex->sh->traps[TRAP_ERR].value) {
             exec_trap_run(ex, TRAP_ERR, scratch);
@@ -4402,7 +5054,7 @@ static int exec_source_text(Exec* restrict ex, Str source, size_t line_base, Are
         tty_fprintln(stderr, "ncsh: input too long, the limit is %d characters", LEX_MAX_INPUT);
         return 2;
     }
-    if (ex->sh->interactive) {
+    if (ex->sh->shopt[SHOPT_EXPAND_ALIASES]) {
         interpreter_expand_aliases(&lexemes, &scratch);
     }
     lexemes.line_base = line_base ? line_base : 1;
@@ -4453,6 +5105,9 @@ static bool exec_var_is_set(const char* name)
     Shell* sh = var_check_shell;
     if (!sh) {
         return false;
+    }
+    if (!strncmp(name, "FUNCNAME", 8) && (!name[8] || !strcmp(name + 8, "[0]"))) {
+        return sh->frames_funcs;
     }
     const char* bracket = strchr(name, '[');
     size_t len = strlen(name);

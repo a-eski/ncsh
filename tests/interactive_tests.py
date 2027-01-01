@@ -705,6 +705,104 @@ def job_tests():
     shutil.rmtree(home, ignore_errors=True)
 
 
+def login_tests():
+    """What a login shell needs at the prompt: PS1, PS2, select, fc."""
+    home = tempfile.mkdtemp(prefix="ncsh-login-")
+    os.mkdir(os.path.join(home, "sub"))
+    sh = Shell(home)
+
+    def last_line(text):
+        return text[text.rfind("\n") + 1:]
+
+    try:
+        # the prompt
+        out = sh.send("PS1='<\\w|\\$>$ '", wait_for=">$ ")
+        check("PS1", last_line(out), "<~|$>$ " if os.geteuid() else "<~|#>$ ")
+        check("the directory in PS1", last_line(sh.send("cd sub", wait_for=">$ ")), "<~/sub|")
+        sh.send("cd ..; PS1='[$?]$ '", wait_for="]$ ")
+        check("$? in PS1", last_line(sh.send("(exit 7)", wait_for="]$ ")), "[7]$ ")
+        check("$? after PS1", sh.send("echo s$?", wait_for="]$ "), "\ns7\n")
+        sh.send("PS1='[$(false; echo sub)]$ '", wait_for="]$ ")
+        check("a command in PS1", last_line(sh.send("(exit 3)", wait_for="]$ ")), "[sub]$ ")
+        check("$? after a command in PS1", sh.send("echo s$?", wait_for="]$ "), "\ns3\n")
+        out = sh.send("PS1='\\[\\e]0;title\\a\\]top \\#\\n\\[\\e[32m\\]>\\[\\e[0m\\]$ '", wait_for=">$ ")
+        check("PS1 with two lines and a title", sh.out, "\x1b]0;title\x07", "\x1b[32m>\x1b[0m$ ")
+        check("the first line of PS1", out[out.find("\n"):], "top ", absent=("\\[", "\\]"))
+        sh.drain()
+        start = len(sh.out)
+        os.write(sh.fd, b"ec")
+        time.sleep(0.2)
+        os.write(sh.fd, b"ho typed")
+        sh.drain()
+        check("the first line of PS1 isn't drawn again", sh.out[start:], "typed", absent=("top", "title"))
+        check("typing at PS1", sh.send("", wait_for=">$ "), "\ntyped\n")
+        sh.send("PS2='more \\$ '", wait_for=">$ ")
+        check("PS2", sh.send("if true", wait_for="more"), "more $ " if os.geteuid() else "more # ")
+        check("after PS2", sh.send("then echo joined; fi", wait_for=">$ "), "\njoined\n")
+        check("the built-in prompt without PS1", sh.send("unset PS1 PS2"), PROMPT)
+
+        # select
+        out = sh.send("select x in red green; do echo \"got $x\"; break; done", wait_for="#? ")
+        check("the menu of select", out, "1) red\n2) green\n#? ")
+        check("select", sh.send("2"), "got green")
+        sh.send("select x in red green; do echo no; done", wait_for="#? ")
+        check("Ctrl-C ends select", sh.key(3) + sh.send("echo $?"), "130", absent=("no\n",))
+        sh.send("select x in red green; do echo no; done", wait_for="#? ")
+        check("Ctrl-D ends select", sh.key(4) + sh.send("echo s$?"), "s1")
+
+        # fc
+        sh.send("echo first")
+        sh.send("echo second")
+        check("fc -l", sh.send("fc -l -2"), "\t echo first\n", "\t echo second\n", absent=("fc -l -2\n\n",))
+        check("fc -ln with the start of a command", sh.send("fc -ln 'echo fir' 'echo fir'"), "\n\t echo first\n",
+              absent=("\t echo second",))
+        check("fc -s", sh.send("fc -s first=third 'echo first'"), "\necho third\nthird\n")
+        check("fc -s runs the last command", sh.send("fc -s"), "\necho third\nthird\n")
+        check("fc isn't in the history", sh.send("fc -s"), "\necho third\nthird\n")
+        check("fc with an editor", sh.send("fc -e 'sed -i s/third/edited/'"), "\necho edited\nedited\n")
+        check("fc with an editor that fails", sh.send("fc -e false; echo s$?"), "\ns1\n", absent=("\nedited",))
+        with open(os.path.join(home, ".config/ncsh/ncsh_history")) as f:
+            check("the command that fc ran is in the history file", f.read(), "\necho edited\n")
+
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def shell_tests():
+    """The directory stack, autocd, logout and suspend at the prompt."""
+    home = tempfile.mkdtemp(prefix="ncsh-shells-")
+    os.mkdir(os.path.join(home, "sub"))
+    sh = Shell(home)
+    try:
+        check("pushd", sh.send("pushd sub"), "\n~/sub ~\n")
+        check("popd", sh.send("popd"), "\n~\n")
+        check("a directory isn't a command", sh.send("sub; pwd"), home + "\n", absent=("/sub\n",))
+        check("autocd", sh.send("shopt -s autocd") + sh.send("sub") + sh.send("pwd"), "cd -- sub\n", home + "/sub\n")
+        check("a command that isn't a directory", sh.send("no_such_command"), "not found")
+
+        check("exec of a program that isn't there", sh.send("exec /no/such/program") + sh.send("echo alive"), "alive")
+        check("logout of a shell that isn't a login shell", sh.send("logout"), "not login shell")
+
+        # suspend, and a login shell
+        sh.send("cd ~")
+        check("a shell in the shell", sh.send(NCSH + " -l") + sh.send("shopt login_shell"), "on\n")
+        check("a login shell isn't suspended", sh.send("suspend"), "cannot suspend")
+        check("logout", sh.send("logout") + sh.send("shopt login_shell"), "off\n")
+        sh.send(NCSH)
+        sh.send("inner=yes")
+        check("suspend", sh.send("suspend"), "Stopped")
+        check("the shell that started it", sh.send("echo \"[$inner]\""), "\n[]\n")
+        sh.send("fg", timeout=2)
+        check("fg of a suspended shell", sh.send("echo \"[$inner]\""), "\n[yes]\n")
+        check("it has the terminal", sh.send("sleep 0.1; echo ran"), "\nran\n")
+        sh.send("exit")
+        check("wait -n", sh.send("(sleep 0.1; exit 3) & sleep 5 & wait -n; echo s$?; kill %%"), "s3\n")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -811,7 +909,8 @@ def main():
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
         for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests,
-                                               terminal_tests, job_tests)]:
+                                               terminal_tests, job_tests, login_tests,
+                                               shell_tests)]:
             result.result()
     ctrl_c_tests()
 

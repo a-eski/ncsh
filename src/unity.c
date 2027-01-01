@@ -53,6 +53,11 @@
 #include "interpreter/printf.c"
 #include "interpreter/jobs.c"
 #include "interpreter/exec.c"
+#include "interpreter/fc.c"
+#include "interpreter/glob.c"
+#include "interpreter/more.c"
+#include "interpreter/ps1.c"
+#include "interpreter/shopt.c"
 
 #include "alias.c"
 #include "arena.c"

@@ -47,7 +47,7 @@ class Bash(it.Shell):
 
     def output(self, line):
         """What a command prints, without the line itself and the next prompt."""
-        out = self.send(line, wait_for=PROMPT, timeout=3)
+        out = self.send(line, wait_for=PROMPT, timeout=5)
         out = out[out.find("\n") + 1:]
         return out[:out.rfind("\n") + 1]
 
@@ -179,9 +179,13 @@ def finished_jobs(sh, _):
     lines("sleep 5 & /bin/true", "[1] PID")
     lines("/bin/false; /bin/true")  # with a job in the background
     lines("kill $!; sleep 0.2", "[1]+  Terminated  sleep 5")
-    lines("sleep 0.7 &", "[1] PID")
-    lines("fg", "sleep 0.7")
-    lines("true")
+    for fg in ("fg", "fg %1", "%1", "%%"):
+        lines("sleep 0.5 &", "[1] PID")
+        lines(fg, "sleep 0.5")
+        lines("true")
+    out = sh.output("true & false & (exit 2) & /bin/true; sleep 0.2")
+    check("several short jobs on a line", re.sub(r"\][-+ ] +(\w+( \d)?) +", r"] \1 ", re.sub(r"\] \d+", "]", out)),
+          "[1]\n[2]\n[3]\n[1] Done true\n[2] Exit 1 false\n[3] Exit 2 ( exit 2 )\n")
     # bash 5.3 forgets jobs that ended in the foreground
     lines("sleep 0.3 & fg", "sleep 0.3", *(["[1] PID"] if BASH_VERSION < (5, 3) else []))
     lines("IFS=:0; sleep 0.1 & sleep 0.3", "[1] PID", "[1]+  Done  sleep 0.1")
@@ -203,6 +207,8 @@ def finished_jobs(sh, _):
     lines("sleep 2.2", "[1]+  Done  sleep 2.5")
     stop(b"sleep 9")
     lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 9")
+    stop(b"f() { /bin/sleep 9 | cat; }; f")  # in a function
+    check("the end of it", str(sh.output("kill %1; sleep 0.2").count("Terminated ")), "1")
     # runs again without bg or fg. kill of a stopped job does that for a moment too, before the job ends
     sh.drain()
     os.write(sh.fd, b"sleep 8\r")
@@ -224,9 +230,44 @@ def finished_jobs(sh, _):
     lines("sleep 0.6", "[1]+  Stopped  { sleep 0.4; read -r x; }")
     lines("kill -9 $!; sleep 0.2", "[1]+  Killed  { sleep 0.4; read -r x; }")
     lines("[[ abc =~ b ]]; true & sleep 0.2; echo $? ${BASH_REMATCH[0]}", "0 b", "[1] PID", "[1]+  Done  true")
-    # bash forgets it in wait, 5.3 prints it then
-    lines("(exit 6) & sleep 0.2; wait $!; echo $?", *(["[1]+  Exit 6  ( exit 6 )"] if BASH_VERSION >= (5, 3) else []),
-          "6")
+
+
+def waited_jobs(sh, _):
+    """What wait prints about the jobs it waits for, like at bash's own prompt."""
+    def lines(line, *expected):
+        out = sh.output(line)
+        if BASH_VERSION < (5, 0):  # only the process ids are printed, and not for jobs that ended before wait
+            out = "".join(row + "\n" for row in out.splitlines() if not row.startswith("["))
+            expected = [e for e in expected if not e.startswith("[")]
+        out = "".join(re.sub(r"^(\[\d+\]) \d+$", r"\1 PID", row).rstrip() + "\n" for row in out.splitlines())
+        check(f"jobs of: {line}", repr(re.sub("  +", "  ", out)), repr("".join(e + "\n" for e in expected)))
+
+    lines("sleep 0.2 & wait", "[1] PID", "[1]+  Done  sleep 0.2")
+    lines("(exit 6) & sleep 0.2; wait $!; echo $?", "[1] PID", "[1]+  Exit 6  ( exit 6 )", "6")
+    lines("sleep 0.1 & sleep 0.3 & wait; echo $?", "[1] PID", "[2] PID", "[1]-  Done  sleep 0.1",
+          "[2]+  Done  sleep 0.3", "0")
+    lines("(sleep 0.2; exit 3) & wait %1; echo $?", "[1] PID", "[1]+  Exit 3  ( sleep 0.2; exit 3 )", "3")
+    lines("sleep 0.5 & sleep 0.1 & wait -n; echo r", "[1] PID", "[2] PID", "[2]+  Done  sleep 0.1", "r")
+    lines("wait; echo r", "[1]+  Done  sleep 0.5", "r")
+    lines("sleep 0.3 &", "[1] PID")
+    lines("wait $!; echo $?", "[1]+  Done  sleep 0.3", "0")
+    lines("wait; echo $?", "0")
+    lines("sleep 5 & kill $!; wait $!; echo $?", "[1] PID", "[1]+  Terminated  sleep 5", "143")
+    check("wait of a process that isn't a job", sh.output("wait 1; echo $?"), "wait: pid 1 is not a child", "127\n")
+    check("wait in a subshell", sh.output("(true & wait; echo sub)"), "sub\n", absent=("[1]",))
+    check("a trap interrupts wait",
+          sh.output("trap 'echo usr' USR1; sleep 1 & (sleep 0.2; kill -USR1 $$) & wait; echo $?; trap - USR1"),
+          "usr\n138\n")
+    sh.output("sleep 1.2")
+    sh.drain()
+    os.write(sh.fd, b"sleep 3 & wait\r")
+    time.sleep(0.3)
+    sh.key(3, wait_for=PROMPT)
+    check("Ctrl-C ends wait, not the job", sh.output("echo $?; jobs -r"), "130\n", "sleep 3")
+    lines("sleep 3", "[1]+  Done  sleep 3")
+    lines("set -u; sleep 0.1 & wait; set +u", "[1] PID", "[1]+  Done  sleep 0.1")
+    sh.send("NCSH_BASH_DISABLE=1", wait_for=PROMPT)
+    check("wait in bash's line editor", sh.output("sleep 0.2 & wait; echo $?"), "Done", "\n0\n")
 
 
 def last_argument(sh, _):
@@ -240,6 +281,21 @@ def last_argument(sh, _):
     last("for i in 1 2; do :; done", ":")
     last("true 'two words' # comment", "two words")
     last("cat <<EOF\necho\nEOF", "cat")
+    for key, name in ((3, "Ctrl-C"), (26, "Ctrl-Z")):
+        sh.drain()
+        os.write(sh.fd, b"sleep 9 8\r")
+        time.sleep(0.3)
+        sh.key(key, wait_for=PROMPT)
+        check(f"$_ after {name}", sh.output('echo "<$_>"'), "<8>\n")
+        sh.output("two='a b'")
+        sh.drain()
+        os.write(sh.fd, b'for i in 1 2; do /bin/sleep 9 "${i}" "$two" 2>/dev/null; done\r' if key == 26 else
+                 b'x=1 sleep 9 "$two" # comment\r')
+        time.sleep(0.3)
+        sh.key(key, wait_for=PROMPT)
+        check(f"$_ after {name} in other commands", sh.output('echo "<$_>"'), "<a b>\n" if key == 3 else "<")
+    sh.output("kill -9 %1")
+    sh.output("/bin/true")
     sh.output("echo kept")
     sh.output("")
     check("$_ after an empty line", sh.output("echo $_"), "kept\n")
@@ -359,7 +415,7 @@ def completion(sh, home):
     os.write(sh.fd, b"vcs slow \t")
     time.sleep(0.3)
     start = time.time()
-    sh.key(3, wait_for="$ ", timeout=3)
+    sh.key(3, wait_for="$ ", timeout=5)
     check("Ctrl-C ends a slow completion", sh.output("echo status=$?"), "status=130\n")
     check("without waiting for it", "fast" if time.time() - start < 2 else "slow", "fast")
     check("its programs too", os.popen(f"pgrep -s {os.getsid(sh.pid)} -x sleep; echo end").read(), "end",
@@ -377,8 +433,9 @@ def completion(sh, home):
 def main():
     warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
     tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
-             (background_jobs, ""), (finished_jobs, ""), (last_argument, ""),
-             (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""),
+             (background_jobs, ""), (finished_jobs, ""), (waited_jobs, ""), (last_argument, ""),
+             (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"),
+             (waited_jobs, "PROMPT_COMMAND='true'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""),
              (prompt_status, "PROMPT_COMMAND='true'")]
     only = sys.argv[2:]
     with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting

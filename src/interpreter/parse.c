@@ -65,6 +65,7 @@ static bool p_is_word(enum Token tok)
     case T_C_PARAN:
     case T_SEMIC:
     case T_PIPE:
+    case T_PIPE_AND:
     case T_AMP:
     case T_GT:
     case T_LT:
@@ -84,6 +85,7 @@ static bool p_is_word(enum Token tok)
     case T_LESSGREAT:
     case T_CLOBBER:
     case T_IO_NUMBER:
+    case T_IO_NAME:
     case T_ARITH:
         return false;
     default:
@@ -108,6 +110,7 @@ static bool p_is_redirection(enum Token tok)
     case T_LESSGREAT:
     case T_CLOBBER:
     case T_IO_NUMBER:
+    case T_IO_NAME:
         return true;
     default:
         return false;
@@ -327,10 +330,18 @@ static bool p_at_list_end(Parser* restrict p)
 static Redir* parse_redirect(Parser* restrict p)
 {
     int fd = -1;
-    if (p_peek(p) == T_IO_NUMBER) {
-        fd = atoi(p_text(p).value);
+    Str var = {0};
+    if (p_peek(p) == T_IO_NUMBER || p_peek(p) == T_IO_NAME) {
+        Str s = p_text(p);
+        if (p_peek(p) == T_IO_NUMBER) {
+            fd = atoi(s.value);
+        }
+        else { // without the { }
+            var = (Str){.value = arena_malloc(p->s, s.length - 2, char), .length = s.length - 2};
+            memcpy(var.value, s.value + 1, s.length - 3);
+        }
         ++p->i;
-        if (!p_is_redirection(p_peek(p)) || p_peek(p) == T_IO_NUMBER) {
+        if (!p_is_redirection(p_peek(p)) || p_peek(p) == T_IO_NUMBER || p_peek(p) == T_IO_NAME) {
             p_error(p, NULL);
             return NULL;
         }
@@ -379,6 +390,7 @@ static Redir* parse_redirect(Parser* restrict p)
         fd = input ? 0 : 1;
     }
     r->fd = fd;
+    r->var = var;
     return r;
 }
 
@@ -555,10 +567,10 @@ static bool arith_is_blank(Str part)
 }
 
 [[nodiscard]]
-static Node* parse_for(Parser* restrict p)
+static Node* parse_for(Parser* restrict p, enum Node_Type type)
 {
     ++p->i;
-    if (p_peek(p) == T_ARITH) { // for ((init; cond; step))
+    if (type == N_FOR && p_peek(p) == T_ARITH) { // for ((init; cond; step))
         Str expr = p_text(p);
         ++p->i;
         Node* n = node_new(p, N_FOR_ARITH);
@@ -582,10 +594,10 @@ static Node* parse_for(Parser* restrict p)
     }
 
     if (p_end(p) || !p_is_word(p_peek(p)) || !p_is_name(p_text(p))) {
-        p_error(p, "a variable name after for");
+        p_error(p, type == N_FOR ? "a variable name after for" : "a variable name after select");
         return NULL;
     }
-    Node* n = node_new(p, N_FOR);
+    Node* n = node_new(p, type);
     n->for_.name = p_text(p);
     ++p->i;
     p_skip_newlines(p);
@@ -713,7 +725,8 @@ static Node* parse_cond(Parser* restrict p)
             ++p->i;
             continue;
         }
-        if (tok == T_SEMIC || tok == T_PIPE || tok == T_AMP || tok == T_DSEMI || tok == T_SEMI_AND || tok == T_ARITH) {
+        if (tok == T_SEMIC || tok == T_PIPE || tok == T_PIPE_AND || tok == T_AMP || tok == T_DSEMI ||
+            tok == T_SEMI_AND || tok == T_ARITH) {
             p_error(p, NULL);
             return NULL;
         }
@@ -737,8 +750,8 @@ static Node* parse_function_body(Parser* restrict p, Str name)
     Node* n = node_new(p, N_FUNC);
     n->func.name = name;
     if (!p_is_kw(p, "{") && p_peek(p) != T_O_PARAN && !p_is_kw(p, "if") && !p_is_kw(p, "while") &&
-        !p_is_kw(p, "until") && !p_is_kw(p, "for") && !p_is_kw(p, "case") && !p_is_kw(p, "[[") &&
-        p_peek(p) != T_ARITH) {
+        !p_is_kw(p, "until") && !p_is_kw(p, "for") && !p_is_kw(p, "select") && !p_is_kw(p, "case") &&
+        !p_is_kw(p, "[[") && p_peek(p) != T_ARITH) {
         p_error(p, "a compound command like { ...; } for the function body");
         return NULL;
     }
@@ -795,7 +808,10 @@ static Node* parse_compound(Parser* restrict p)
         return parse_while(p, N_UNTIL);
     }
     if (p_is_kw(p, "for")) {
-        return parse_for(p);
+        return parse_for(p, N_FOR);
+    }
+    if (p_is_kw(p, "select")) {
+        return parse_for(p, N_SELECT);
     }
     if (p_is_kw(p, "case")) {
         return parse_case(p);
@@ -830,7 +846,8 @@ static Node* parse_command(Parser* restrict p)
             n = parse_function_body(p, name);
         }
     }
-    else if (p_is_word(tok) && tok != T_WORD && !p_is_closer(p) && p->i + 1 < p->lx->count &&
+    else if (p_is_word(tok) && tok != T_WORD && !p_is_closer(p) && !p_is_kw(p, "{") && !p_is_kw(p, "if") &&
+             !p_is_kw(p, "while") && !p_is_kw(p, "until") && !p_is_kw(p, "!") && !p_is_kw(p, "time") && p->i + 1 < p->lx->count &&
              p->lx->ops[p->i + 1] == T_O_PARAN) { // name ( ) body
         Str name = p_text(p);
         p->i += 2;
@@ -863,6 +880,23 @@ static Node* parse_command(Parser* restrict p)
 [[nodiscard]]
 static Node* parse_pipeline(Parser* restrict p)
 {
+    if (p_is_kw(p, "time")) { // time [-p] [!] a | b
+        Node* n = node_new(p, N_TIME);
+        ++p->i;
+        n->time.posix = p_is_kw(p, "-p");
+        p->i += n->time.posix;
+        if (p_is_kw(p, "--")) {
+            ++p->i;
+        }
+        enum Token next = p_end(p) ? T_SEMIC : p_peek(p);
+        if (!p_is_word(next) && next != T_O_PARAN && next != T_ARITH && !p_is_redirection(next)) {
+            n->time.child = NULL;
+            return n;
+        }
+        n->time.child = parse_pipeline(p);
+        return n->time.child ? n : NULL;
+    }
+
     bool negate = false;
     while (p_is_kw(p, "!")) {
         negate = !negate;
@@ -874,10 +908,19 @@ static Node* parse_pipeline(Parser* restrict p)
         return NULL;
     }
     Node* n = first;
-    if (p_peek(p) == T_PIPE) {
+    if (p_peek(p) == T_PIPE || p_peek(p) == T_PIPE_AND) {
         Node_Vec items = {0};
         nvec_push(&items, first, p->s);
-        while (!p->err && p_peek(p) == T_PIPE) {
+        while (!p->err && (p_peek(p) == T_PIPE || p_peek(p) == T_PIPE_AND)) {
+            if (p_peek(p) == T_PIPE_AND) { // 2>&1 after the redirections the command has
+                Redir* r = arena_malloc(p->s, 1, Redir);
+                *r = (Redir){.type = R_DUP_OUT, .fd = 2, .target = Str_Lit("1")};
+                Redir** tail = &items.v[items.count - 1]->redirs;
+                while (*tail) {
+                    tail = &(*tail)->next;
+                }
+                *tail = r;
+            }
             ++p->i;
             p_skip_newlines(p);
             Node* cmd = parse_command(p);
@@ -1030,6 +1073,7 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena)
         Redir* c = arena_malloc(arena, 1, Redir);
         *c = *r;
         c->target = str_copy(r->target, arena);
+        c->var = str_copy(r->var, arena);
         c->next = NULL;
         *tail = c;
         tail = &c->next;
@@ -1058,6 +1102,10 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena)
     case N_SUBSHELL:
         n->one.child = ast_copy(node->one.child, arena);
         break;
+    case N_TIME:
+        n->time.child = node->time.child ? ast_copy(node->time.child, arena) : NULL;
+        n->time.posix = node->time.posix;
+        break;
     case N_IF:
         n->if_.cond = ast_copy(node->if_.cond, arena);
         n->if_.then = ast_copy(node->if_.then, arena);
@@ -1069,6 +1117,7 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena)
         n->loop.body = ast_copy(node->loop.body, arena);
         break;
     case N_FOR:
+    case N_SELECT:
         n->for_.name = str_copy(node->for_.name, arena);
         n->for_.words = strs_copy(node->for_.words, node->for_.count, arena);
         n->for_.body = ast_copy(node->for_.body, arena);
@@ -1111,7 +1160,12 @@ typedef struct {
     size_t len;
     size_t cap;
     Arena* a;
+    bool full;    // ast_source: with here-documents, and however deep the commands are
+    Redir** docs; // here-documents whose bodies come after the next newline
+    size_t docs_count;
 } Text;
+
+#define TEXT_MAX_DEPTH 100 // of what's shown in one line
 
 static void text_add(Text* restrict t, const char* restrict s, size_t n)
 {
@@ -1139,6 +1193,76 @@ static void text_str(Text* restrict t, const char* restrict s)
 
 static void text_node(Text* restrict t, Node* restrict n, int depth);
 
+/* text_delimiter
+ * Add the delimiter of a here-document: EOF, with as many _ as needed not to be a line of its body.
+ */
+static void text_delimiter(Text* restrict t, Str body)
+{
+    size_t n = 3;
+    for (const char* line = body.value; line && *line;) {
+        const char* end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        size_t k = 3;
+        while (k < len && line[k] == '_') {
+            ++k;
+        }
+        if (len >= 3 && k == len && !memcmp(line, "EOF", 3) && len >= n) {
+            n = len + 1;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    text_str(t, "EOF");
+    for (size_t i = 3; i < n; ++i) {
+        text_str(t, "_");
+    }
+}
+
+/* text_doc_push
+ * At the << of a here-document: its delimiter, and remember it for text_docs.
+ */
+static void text_doc_push(Text* restrict t, Redir* restrict r)
+{
+    text_str(t, r->quoted ? "'" : "");
+    text_delimiter(t, r->target);
+    text_str(t, r->quoted ? "'" : "");
+    if (t->docs_count % 8 == 0) {
+        Redir** docs = arena_malloc(t->a, t->docs_count + 8, Redir*);
+        if (t->docs_count) {
+            memcpy(docs, t->docs, t->docs_count * sizeof(Redir*));
+        }
+        t->docs = docs;
+    }
+    t->docs[t->docs_count++] = r;
+}
+
+/* text_docs
+ * A newline and the bodies of the here-documents before it. Returns: false when there are none.
+ */
+static bool text_docs(Text* restrict t)
+{
+    if (!t->docs_count) {
+        return false;
+    }
+    text_str(t, "\n");
+    for (size_t i = 0; i < t->docs_count; ++i) {
+        text_str(t, t->docs[i]->target.value);
+        text_delimiter(t, t->docs[i]->target);
+        text_str(t, "\n");
+    }
+    t->docs_count = 0;
+    return true;
+}
+
+/* text_separator
+ * After command n in a list.
+ */
+static void text_separator(Text* restrict t, Node* restrict n)
+{
+    if (!text_docs(t)) {
+        text_str(t, n && n->type == N_BG ? " " : "; ");
+    }
+}
+
 static void text_redirs(Text* restrict t, Redir* restrict r)
 {
     static const char* ops[] = {"<", ">", ">>", ">|", "<>", "<&", ">&", "&>", "&>>", "<<", "<<<"};
@@ -1146,7 +1270,12 @@ static void text_redirs(Text* restrict t, Redir* restrict r)
         text_str(t, " ");
         bool input = r->type == R_IN || r->type == R_INOUT || r->type == R_DUP_IN || r->type == R_HEREDOC ||
                      r->type == R_HERESTRING;
-        if (r->type != R_OUT_ERR && r->type != R_APPEND_ERR && r->fd != (input ? 0 : 1)) {
+        if (r->var.value) {
+            text_str(t, "{");
+            text_str(t, r->var.value);
+            text_str(t, "}");
+        }
+        else if (r->type != R_OUT_ERR && r->type != R_APPEND_ERR && r->fd != (input ? 0 : 1)) {
             char fd[16];
             snprintf(fd, sizeof(fd), "%d", r->fd);
             text_str(t, fd);
@@ -1154,6 +1283,10 @@ static void text_redirs(Text* restrict t, Redir* restrict r)
         text_str(t, ops[r->type]);
         if (r->type != R_DUP_IN && r->type != R_DUP_OUT) { // like bash: > out, but 2>&1
             text_str(t, " ");
+        }
+        if (r->type == R_HEREDOC && t->full) {
+            text_doc_push(t, r);
+            continue;
         }
         text_str(t, r->type == R_HEREDOC ? (r->quoted ? "'EOF'" : "EOF") : r->target.value);
     }
@@ -1178,17 +1311,17 @@ static void text_body(Text* restrict t, Node* restrict n, int depth)
     if (n && n->type == N_LIST) {
         for (size_t i = 0; i < n->list.count; ++i) {
             text_node(t, n->list.items[i], depth + 1);
-            text_str(t, n->list.items[i]->type == N_BG ? " " : "; ");
+            text_separator(t, n->list.items[i]);
         }
         return;
     }
     text_node(t, n, depth + 1);
-    text_str(t, n && n->type == N_BG ? " " : "; ");
+    text_separator(t, n);
 }
 
 static void text_node(Text* restrict t, Node* restrict n, int depth)
 {
-    if (!n || depth > 100) {
+    if (!n || (t->full ? stack_is_low() : depth > TEXT_MAX_DEPTH)) {
         return;
     }
     switch (n->type) {
@@ -1217,10 +1350,16 @@ static void text_node(Text* restrict t, Node* restrict n, int depth)
         text_str(t, "! ");
         text_node(t, n->one.child, depth + 1);
         return;
+    case N_TIME:
+        text_str(t, n->time.posix ? "time -p " : "time ");
+        if (n->time.child) {
+            text_node(t, n->time.child, depth + 1);
+        }
+        return;
     case N_LIST:
         for (size_t i = 0; i < n->list.count; ++i) {
             if (i) {
-                text_str(t, n->list.items[i - 1]->type == N_BG ? " " : "; ");
+                text_separator(t, n->list.items[i - 1]);
             }
             text_node(t, n->list.items[i], depth + 1);
         }
@@ -1255,8 +1394,9 @@ static void text_node(Text* restrict t, Node* restrict n, int depth)
         text_body(t, n->loop.body, depth);
         text_str(t, "done");
         break;
-    case N_FOR: {
-        text_str(t, "for ");
+    case N_FOR:
+    case N_SELECT: {
+        text_str(t, n->type == N_FOR ? "for " : "select ");
         text_str(t, n->for_.name.value);
         if (n->for_.has_in) {
             text_str(t, " in");
@@ -1297,7 +1437,10 @@ static void text_node(Text* restrict t, Node* restrict n, int depth)
             if (item->body) {
                 text_node(t, item->body, depth + 1);
             }
-            text_str(t, item->end == CASE_BREAK ? ";; " : item->end == CASE_FALLTHROUGH ? ";& " : ";;& ");
+            text_str(t, item->end == CASE_BREAK ? ";;" : item->end == CASE_FALLTHROUGH ? ";&" : ";;&");
+            if (!text_docs(t)) {
+                text_str(t, " ");
+            }
         }
         text_str(t, "esac");
         break;
@@ -1307,8 +1450,11 @@ static void text_node(Text* restrict t, Node* restrict n, int depth)
         text_str(t, "}");
         break;
     case N_SUBSHELL:
-        text_str(t, "(");
+        text_str(t, "( "); // with blanks like bash: (( would be arithmetic
         text_node(t, n->one.child, depth + 1);
+        if (!text_docs(t)) {
+            text_str(t, " ");
+        }
         text_str(t, ")");
         break;
     case N_ARITH:
@@ -1339,5 +1485,14 @@ char* ast_text(Node* restrict node, Arena* restrict arena)
     Text t = {.a = arena};
     text_add(&t, "", 0);
     text_node(&t, node, 0);
+    return t.buf;
+}
+
+char* ast_source(Node* restrict node, Arena* restrict arena)
+{
+    Text t = {.a = arena, .full = true};
+    text_add(&t, "", 0);
+    text_node(&t, node, 0);
+    (void)text_docs(&t);
     return t.buf;
 }

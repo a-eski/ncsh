@@ -4168,6 +4168,38 @@ int bestlineHistoryPrint(int fd)
     return 0;
 }
 
+/**
+ * Makes a prompt fit what bestline draws: one line, whose width it measures without CSI (color) sequences.
+ * What's before the last newline, and OSC sequences like the one for the terminal's title, go to direct, which is as
+ * large as prompt: print it before the line is read. Readline's markers for invisible text (\\001 and \\002) are removed.
+ */
+void bestlinePromptSplit(char *prompt, char *direct)
+{
+    const char *last_line = strrchr(prompt, '\n');
+    last_line = last_line ? last_line + 1 : prompt;
+    size_t p = 0, d = 0;
+    for (const char *c = prompt; *c; ++c) {
+        if (*c == '\001' || *c == '\002')
+            continue;
+        if (c[0] == '\033' && c[1] == ']') { /* ends with BEL or ST (ESC \\) */
+            const char *end = c + 2;
+            while (*end && *end != '\a' && !(end[0] == '\033' && end[1] == '\\'))
+                ++end;
+            size_t len = (size_t)(end - c) + (*end == '\a' ? 1 : *end ? 2 : 0);
+            memcpy(direct + d, c, len);
+            d += len;
+            c += len - 1;
+            continue;
+        }
+        if (c >= last_line)
+            prompt[p++] = *c;
+        else
+            direct[d++] = *c;
+    }
+    prompt[p] = 0;
+    direct[d] = 0;
+}
+
 unsigned bestlineHistoryCount()
 {
     return historylen;

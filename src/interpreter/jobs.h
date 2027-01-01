@@ -30,6 +30,15 @@ void jobs_remember(Processes* restrict pcs, pid_t pid, int status);
 [[nodiscard]]
 bool jobs_recall(Processes* restrict pcs, pid_t pid, int* restrict status);
 
+/* jobs_unwaited, jobs_waited
+ * The jobs that ended and that no wait returned yet, for wait -n. pid is the job's last process, 0 for any.
+ * Returns: the one that ended first, or NULL.
+ */
+[[nodiscard]]
+Finished* jobs_unwaited(Processes* restrict pcs, pid_t pid);
+
+void jobs_waited(Processes* restrict pcs, pid_t pid);
+
 /* jobs_clear
  * Forget every job and finished process: in a subshell, the parent's aren't its own.
  */

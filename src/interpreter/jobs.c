@@ -162,6 +162,26 @@ void jobs_remember(Processes* restrict pcs, pid_t pid, int status)
     pcs->finished[pcs->finished_count++ % JOBS_MAX_FINISHED] = (Finished){.pid = pid, .status = status};
 }
 
+Finished* jobs_unwaited(Processes* restrict pcs, pid_t pid)
+{
+    size_t kept = pcs->finished_count < JOBS_MAX_FINISHED ? pcs->finished_count : JOBS_MAX_FINISHED;
+    for (size_t i = pcs->finished_count - kept; i < pcs->finished_count; ++i) {
+        Finished* f = &pcs->finished[i % JOBS_MAX_FINISHED];
+        if (f->unwaited && (!pid || f->pid == pid)) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+void jobs_waited(Processes* restrict pcs, pid_t pid)
+{
+    Finished* f;
+    while ((f = jobs_unwaited(pcs, pid))) {
+        f->unwaited = false;
+    }
+}
+
 bool jobs_recall(Processes* restrict pcs, pid_t pid, int* restrict status)
 {
     size_t kept = pcs->finished_count < JOBS_MAX_FINISHED ? pcs->finished_count : JOBS_MAX_FINISHED;
@@ -179,6 +199,9 @@ void jobs_finish(Processes* restrict pcs, Job* restrict job)
 {
     for (size_t i = 0; i < job->count; ++i) {
         jobs_remember(pcs, job->pids[i], job->status[i]);
+    }
+    if (job->count) {
+        pcs->finished[(pcs->finished_count - 1) % JOBS_MAX_FINISHED].unwaited = true;
     }
     jobs_remove(pcs, job);
 }
@@ -204,7 +227,7 @@ Job* jobs_find_spec(Processes* restrict pcs, const char* restrict spec, const ch
     Job* job = NULL;
     if (!spec || !*spec || !strcmp(spec, "%") || !strcmp(spec, "%%") || !strcmp(spec, "%+")) {
         job = jobs_by_number(pcs, pcs->current);
-        if (!job) {
+        if (!job && builtin) {
             tty_fprintln(stderr, "ncsh: %s: %s: no such job", builtin, spec && *spec ? spec : "current");
         }
         return job;
@@ -363,6 +386,10 @@ void jobs_notify(Processes* restrict pcs, bool report)
         if (report) {
             jobs_print(pcs, job, stdout, false);
         }
+        pid_t last = job->count ? job->pids[job->count - 1] : 0;
         jobs_finish(pcs, job); // the next one is at i now
+        if (report && last) { // wait -n doesn't return one the user was told about
+            jobs_waited(pcs, last);
+        }
     }
 }

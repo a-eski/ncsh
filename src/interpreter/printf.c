@@ -1,7 +1,7 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
 /* printf.c: the printf builtin, following bash's printf.def: printf [-v VAR] FORMAT [ARGS...]
  * The format is reused while there are arguments left. Missing arguments are 0 or an empty string.
- * Conversions: d i o u x X e E f F g G a A c s b q %, with flags, width and precision (* takes them from the arguments).
+ * Conversions: d i o u x X e E f F g G a A c s b q % and (FORMAT)T for a time, with flags, width and precision (* takes them from the arguments).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../ttyio/ttyio.h"
@@ -31,6 +32,7 @@ typedef struct {
     Str* args;
     size_t argc;
     size_t next; // the next argument
+    Shell* shell;
 } Printf;
 
 static void pf_add(Printf* restrict p, const char* restrict s, size_t n)
@@ -325,6 +327,49 @@ static void pf_quote(Printf* restrict q, const char* restrict s)
         }                                                                                                              \
     } while (0)
 
+/* pf_time
+ * %(FORMAT)T: a time in seconds as strftime writes it. -1, or no argument, is now, and -2 when the shell started.
+ * Returns: the text (allocated in scratch).
+ */
+[[nodiscard]]
+static const char* pf_time(Printf* restrict p, const char* restrict format, size_t len)
+{
+    bool big;
+    unsigned long long bigv;
+    const char* arg = pf_next_arg(p);
+    long long when = arg && *arg ? pf_number(p, arg, &big, &bigv) : -1;
+    time_t t = when == -1 ? time(NULL) : when == -2 ? (time_t)p->shell->start_time : (time_t)when;
+
+    // TZ is the shell's variable, exported or not
+    Var* tz = vars_get(p->shell->vars, Str_Lit("TZ"));
+    const char* env = getenv("TZ");
+    char* old = env ? strdup(env) : NULL;
+    bool own = tz && tz->type == V_STR && (!env || strcmp(env, tz->val.s.value));
+    if (own) {
+        setenv("TZ", tz->val.s.value, 1);
+    }
+    tzset();
+    struct tm tm;
+    char* spec = arena_malloc(p->scratch, len + 2, char); // a blank more: an empty result isn't a full buffer
+    memcpy(spec, format, len);
+    spec[len] = ' ';
+    size_t size = len * 8 + 256, n = 0;
+    char* out = arena_malloc(p->scratch, size, char);
+    if (localtime_r(&t, &tm)) {
+        while (!(n = strftime(out, size, len ? spec : "%X ", &tm)) && size < ((size_t)1 << 20)) {
+            size *= 2;
+            out = arena_malloc(p->scratch, size, char);
+        }
+    }
+    out[n ? n - 1 : 0] = 0;
+    if (own) {
+        (void)(old ? setenv("TZ", old, 1) : unsetenv("TZ"));
+        tzset();
+    }
+    free(old);
+    return out;
+}
+
 /* pf_format
  * Process the format once. Returns: the number of conversions that took arguments.
  */
@@ -385,6 +430,22 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
         }
         while (f[k] && strchr("hlLjzt", f[k])) { // length modifiers: ignored, numbers are always 64 bit
             ++k;
+        }
+        if (f[k] == '(') { // %(FORMAT)T
+            int depth = 1;
+            size_t e = k + 1;
+            for (; f[e] && depth; ++e) {
+                depth += (f[e] == '(') - (f[e] == ')');
+            }
+            if (!depth && f[e] == 'T') {
+                const char* text = pf_time(p, f + k + 1, e - k - 2);
+                ++used;
+                spec[n] = 's';
+                spec[n + 1] = 0;
+                PF_FORMAT(p, spec, text);
+                i = e;
+                continue;
+            }
         }
         char conv = f[k];
         if (!conv) {
@@ -515,7 +576,7 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
         return 2;
     }
 
-    Printf p = {.scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1};
+    Printf p = {.scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1, .shell = shell};
     const char* format = argv[i].value;
     do {
         size_t before = p.next;

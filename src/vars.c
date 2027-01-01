@@ -373,6 +373,9 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     if (!var->attrs.nameref) { // the first value of declare -n NAME is the name it refers to
         vars_env_update(shell, key, var);
     }
+    if (key.length == sizeof("OPTIND") && !memcmp(key.value, "OPTIND", key.length)) {
+        shell->getopts_pos = 0; // getopts starts again, at that argument
+    }
     return true;
 }
 

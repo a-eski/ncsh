@@ -7,6 +7,7 @@
 #include "arena.h"
 #include "z/z.h"
 #include "io/ac.h"
+#include "shopts.h"
 
 /* Job
  * A background job, or a stopped one (job control).
@@ -38,6 +39,7 @@ typedef struct {
 typedef struct {
     __pid_t pid;
     int status;
+    bool unwaited; // the last process of a job that no wait has returned yet: wait -n does
 } Finished;
 #define JOBS_MAX_FINISHED 4096
 
@@ -164,6 +166,7 @@ typedef struct {
  * they live for the lifetime of the main shell loop.
  */
 struct Func_Table; // the shell's functions (exec.c)
+struct Hash_Table; // the paths of programs that ran (more.c)
 
 typedef struct Shell {
     __pid_t pgid;
@@ -194,6 +197,23 @@ typedef struct Shell {
         bool pipefail;  // set -o pipefail: a pipeline fails when any command in it fails
         bool allexport; // set -a: assignments export the variables
     } opt;
+    bool shopt[SHOPT_COUNT]; // shopt -s: see shopts.h
+    size_t command_number;   // commands read at the prompt, \# in PS1
+    size_t getopts_pos;      // getopts: the next letter in an argument like -abc, 0 to start at $OPTIND
+    int no_errexit;          // > 0 in conditions (if, while, && ...): set -e doesn't apply to failures there
+    bool history_skip;       // fc ran other commands: they are in the history, not fc
+    bool line_discarded;     // failglob: the error ends the line, not the script
+
+    // $FUNCNAME: the functions and sourced files that run, the innermost one last. On the heap
+    const char** frames;
+    size_t frames_count;
+    size_t frames_capacity;
+    size_t frames_funcs;     // how many of them are functions: outside of one there's no FUNCNAME
+
+    Str* dirs;               // pushd: the directories after the current one. Each one and the array are on the heap
+    size_t dirs_count;
+    struct Hash_Table* hash;
+
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
     long start_time;     // when the shell started, for $SECONDS

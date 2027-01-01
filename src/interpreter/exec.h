@@ -34,6 +34,16 @@ const char* exec_name(Shell* restrict shell, size_t i);
  */
 void exec_unset_function(Shell* restrict shell, Str name);
 
+/* exec_functions_import
+ * Define the functions that a shell exported to the environment (export -f), when the shell starts.
+ */
+void exec_functions_import(Shell* restrict shell, Arena scratch);
+
+/* exec_script_frame
+ * A script file runs: $FUNCNAME in its functions ends with main.
+ */
+void exec_script_frame(Shell* restrict shell);
+
 /* exec_free
  * Free the functions, traps and jobs.
  */

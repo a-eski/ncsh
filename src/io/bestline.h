@@ -43,6 +43,7 @@ int bestlineHistoryLoad(const char *);
 int bestlineHistorySave(const char *);
 int bestlineHistoryPrint(int fd);
 unsigned bestlineHistoryCount();
+void bestlinePromptSplit(char *, char *);
 char **bestlineHistory();
 int bestlineHistoryClean();
 int bestlineHistoryRemove(const char *);

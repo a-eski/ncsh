@@ -104,19 +104,31 @@ Fix these before using ncsh as a login shell.
   (`__ncsh_bash_save`).
 - [x] A job that ended before the next prompt had no `Done` line (`__ncsh_bash_report_jobs`). Bash 5.1 and newer only
   keep the status of jobs that ran in the background, `wait` tells which ones did.
-- [ ] Before bash 5.1 it's a guess: a job that `fg` ended has a `Done` line, and of several short jobs on one line only
-  the last has one.
-- [ ] `sleep 1 & wait` has no lines about the job before bash 5.3: bash forgets it in `wait`, before the loop can look.
-- [ ] `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
+- [x] Before bash 5.1 a job that `fg` ended had a `Done` line, and of several short jobs on one line only the last had
+  one. A function `fg` remembers the job, and a job's text with an `&` after it in the command ran in the background.
+- [x] `sleep 1 & wait` had no lines about the job before bash 5.3: bash forgets it in `wait`, before the loop can look.
+  A function `wait` waits with `wait -n`, which prints them. It's bash's own `wait` outside of the loop.
+- [x] `$_` kept its earlier value when Ctrl-C or Ctrl-Z ended a command. It's worked out from the text of the job
+  (`__ncsh_bash_interrupted_arg`).
+- [x] A job that Ctrl-Z stopped in a function had two `Stopped` lines.
+- [ ] `sleep 1 & wait` has no lines about the job in bash 4.4: a signal doesn't end `wait` in a function there.
+- [ ] Before bash 5.1, several short jobs that a function or a loop starts: only the last one has a `Done` line.
+- [ ] `$_` after Ctrl-C keeps its earlier value for commands that can't be expanded a second time, like those with
+  `$( )`, and when no program was running (`while :; do :; done`).
 
 ## 7. Missing for a login shell
 
 - [x] Login shells (`-ncsh`, `-l`): read `/etc/profile` and `~/.profile`
-- [ ] Builtins: `umask`, `ulimit`, `getopts`, `let`, `shopt`, `hash`, `times`, `builtin`, `pushd`/`popd`/`dirs`, `fc`,
+- [x] Builtins: `umask`, `ulimit`, `getopts`, `let`, `shopt`, `hash`, `times`, `builtin`, `pushd`/`popd`/`dirs`, `fc`,
   `logout`, `suspend`; the `select` command
-- [ ] `wait -n`, `|&`, `{fd}>`, `export -f`, `${x@Q}` and the other `@` forms, `exec -a`, `printf '%(...)T'`, extglob
-- [ ] Variables: `UID`, `EUID`, `PPID`, `HOSTNAME`, `FUNCNAME`; `SHLVL` isn't incremented
-- [ ] Prompt: path completion with Tab (ncsh-bash has it), `PS1`
+- [x] `wait -n`, `|&`, `{fd}>`, `export -f`, `${x@Q}` and the other `@` forms, `exec -a`, `printf '%(...)T'`, extglob
+- [x] Variables: `UID`, `EUID`, `PPID`, `HOSTNAME`, `FUNCNAME`, `DIRSTACK`; `SHLVL` is incremented, `PWD` is set when the
+  environment doesn't have it
+- [x] Prompt: path completion with Tab, `PS1` and `PS2`
+- [x] `time` was only the program: `time { ...; }`, `time a | b` and functions didn't work. `type` had no options.
+- [x] `{ (a); }` was a syntax error
+- [ ] `PROMPT_COMMAND`, `PS0`, `TIMEFORMAT`, `GLOBIGNORE`, `coproc`
+- [ ] Programmable completion (`complete`, `compgen`), which ncsh-bash has through bash
 
 ## Direction
 

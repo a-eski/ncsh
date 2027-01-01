@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,6 +22,8 @@
 #include "interpreter/builtins.h"
 #include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
+#include "interpreter/ps1.h"
+#include "interpreter/shopt.h"
 #include "interpreter/script.h"
 #include "io/ac.h"
 #include "io/complete.h"
@@ -548,6 +551,61 @@ static void params_init(Shell* restrict shell, const Options* restrict options)
     }
 }
 
+/* variable_init
+ * Set a variable of the shell when it starts: an integer that can't be changed for the ids, in the environment for SHLVL.
+ */
+static void variable_init(Shell* restrict shell, Str name, long value, bool constant)
+{
+    char number[32];
+    int n = snprintf(number, sizeof(number), "%ld", value);
+    (void)vars_unset(shell, name); // from the environment
+    vars_set_str(shell, name, (Str){.value = number, .length = (size_t)n + 1});
+    Var* var = vars_get(shell->vars, name);
+    var->attrs.integer = constant;
+    var->readonly = constant;
+}
+
+/* shell_init
+ * What every shell sets when it starts, before the profiles and ncshrc: options, variables, and functions from the
+ * environment.
+ */
+static void shell_init(Shell* restrict shell, const Options* restrict options)
+{
+    shopt_init(shell, options->login);
+    variable_init(shell, Str_Lit("UID"), (long)getuid(), true);
+    variable_init(shell, Str_Lit("EUID"), (long)geteuid(), true);
+    variable_init(shell, Str_Lit("PPID"), (long)getppid(), true);
+    variable_init(shell, Str_Lit("OPTIND"), 1, false);
+    if (!getenv("HOSTNAME")) {
+        char host[256] = {0};
+        if (!gethostname(host, sizeof(host) - 1)) {
+            vars_set_str(shell, Str_Lit("HOSTNAME"), Str_Get(host));
+        }
+    }
+
+    // PWD from the environment is right when it names this directory
+    const char* pwd = getenv("PWD");
+    struct stat here, there;
+    bool known = !stat(".", &here);
+    if (known && !(pwd && *pwd == '/' && !stat(pwd, &there) && here.st_dev == there.st_dev &&
+                   here.st_ino == there.st_ino)) {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd))) {
+            setenv("PWD", cwd, 1);
+        }
+    }
+
+    // how many shells deep this one is
+    const char* level = getenv("SHLVL");
+    char* end = NULL;
+    long n = level ? strtol(level, &end, 10) : 0;
+    n = !level || end == level || *end || n < 0 || n >= 999 ? 0 : n;
+    variable_init(shell, Str_Lit("SHLVL"), n + 1, false);
+    vars_export(shell, Str_Lit("SHLVL"), true);
+
+    exec_functions_import(shell, shell->scratch);
+}
+
 static pid_t terminal_pgrp = -1; // the process group that had the terminal before the shell, given back at the end
 
 /* init
@@ -571,6 +629,7 @@ static bool init(Shell* restrict shell, const Options* restrict options, char** 
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
     params_init(shell, options);
+    shell_init(shell, options);
 
     if (conf_init(shell) != E_SUCCESS) {
         return false;
@@ -937,6 +996,7 @@ static bool noninteractive_init(Shell* restrict shell, const Options* restrict o
     shell->start_time = (long)time(NULL);
     shell->name = Str_Get((char*)options->name);
     params_init(shell, options);
+    shell_init(shell, options);
     profiles_run(shell, options);
     return true;
 }
@@ -961,6 +1021,9 @@ static int source_run(Shell* restrict shell, const Options* restrict options, ch
         return EXIT_FAILURE;
     }
 
+    if (options->file) {
+        exec_script_frame(shell);
+    }
     rv = script_run(&script, options->command ? "-c" : options->file ? options->file : "stdin", shell);
 
     script_free(&script);
@@ -968,6 +1031,35 @@ static int source_run(Shell* restrict shell, const Options* restrict options, ch
     shell->input.buffer = NULL;
     cleanup(shell);
     return rv;
+}
+
+/* prompt_next
+ * The prompt for the next line: PS1, or ncsh's own when it isn't set. more: for the other lines of a command, PS2.
+ * What bestline can't draw, like the first lines of a prompt with several, is printed.
+ * Returns: the prompt on the heap, the caller frees it. NULL when there's no current directory to show.
+ */
+[[nodiscard]]
+static char* prompt_next(Shell* restrict shell, bool more)
+{
+    Arena scratch = shell->scratch;
+    Var* var = vars_get(shell->vars, more ? Str_Lit("PS2") : Str_Lit("PS1"));
+    Str prompt = Str_Lit("> ");
+    if (var && var->type == V_STR) {
+        prompt = ps1_expand(*estrdup(&var->val.s, &scratch), shell, &scratch);
+    }
+    else if (!more) {
+        prompt = prompt_get(&shell->input, &scratch);
+    }
+    char* line = prompt.value ? strdup(prompt.value) : NULL;
+    if (line) {
+        char* direct = arena_malloc(&scratch, strlen(line) + 1, char);
+        bestlinePromptSplit(line, direct);
+        if (*direct) {
+            fputs(direct, stdout);
+            fflush(stdout);
+        }
+    }
+    return line;
 }
 
 /* interactive_run
@@ -990,11 +1082,14 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
     startup_time();
 
     constexpr size_t scratch_keep = (size_t)1 << 22; // 4 MB
-    Str prompt;
-    while ((prompt = prompt_get(&shell->input, &shell->scratch)).value) {
+    char* prompt;
+    while ((prompt = prompt_next(shell, false))) {
         bestlineTabAcceptsMode(tab_accepts(shell));
         errno = 0; // EINTR from something before would make a Ctrl-D look like a Ctrl-C
-        shell->input.buffer = bestline(prompt.value);
+        shell->input.buffer = bestline(prompt);
+        int read_errno = errno;
+        free(prompt);
+        errno = read_errno;
         if (!shell->input.buffer) {
             if (shell_terminating) {
                 break;
@@ -1016,8 +1111,12 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
         shell->before_run = history_save;
         int command_result = interpreter_run(shell, shell->scratch);
         while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
+            prompt = prompt_next(shell, true);
             errno = 0;
-            char* more = bestline("> ");
+            char* more = bestline(prompt ? prompt : "> ");
+            int more_errno = errno;
+            free(prompt);
+            errno = more_errno;
             if (!more) { // Ctrl-D or Ctrl-C: the command is dropped
                 if (errno != EINTR) {
                     tty_fprintln(stderr, "ncsh: syntax error: unexpected end of file");
@@ -1067,7 +1166,11 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
         if (strchr(history_text, '\n')) {
             history_text = history_join_lines(history_text, &joinable, &shell->scratch);
         }
-        bestlineHistoryAdd(history_text);
+        ++shell->command_number;
+        if (!shell->history_skip) {
+            bestlineHistoryAdd(history_text);
+        }
+        shell->history_skip = false;
         if (joinable) {
             ac_add(history_text, strlen(history_text) + 1, shell->input.autocompletions_tree, &shell->arena);
         }

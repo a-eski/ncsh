@@ -138,6 +138,12 @@ check "EXIT trap at the end" $'a\nbye' 0 "$NCSH" -c 'trap "echo bye" EXIT; echo 
 check "EXIT trap after exit" $'bye' 4 "$NCSH" -c 'trap "echo bye" EXIT; exit 4; echo no'
 check "EXIT trap in a script on stdin" "bye" 0 bash -c "printf 'trap \"echo bye\" EXIT\n' | \"$NCSH\""
 check "background jobs read /dev/null" "" 0 bash -c "echo input | \"$NCSH\" -c 'cat & wait'"
+# like bash 5.3: a job that ended before wait -n counts
+check "wait -n for jobs that ended" $'5\n6\n6\n127' 0 "$NCSH" -c \
+    '(exit 5) & sleep 0.1; wait -n; echo $?; (exit 6) & p=$!; sleep 0.1; wait -n $p; echo $?; wait $p; echo $?; wait -n; echo $?'
+check "the name of the shell in a prompt" "ncsh" 0 "$NCSH" -c 'x="\s"; echo "${x@P}"'
+check "PWD without an environment" "$PWD" 0 env -i "$NCSH" -c 'echo $PWD'
+check "a broken exported function" "ok" 0 env 'BASH_FUNC_f%%=() { echo a; }; echo injected' "$NCSH" -c 'f 2>/dev/null; echo ok'
 check "jobs and wait" $'[1]+  Running                 sleep 0.2 &\n0' 0 "$NCSH" -c 'sleep 0.2 & jobs; wait; echo $?'
 check "set -u stops the script" "" 127 "$NCSH" -c 'set -u; echo $NOT_SET_ANYWHERE'
 

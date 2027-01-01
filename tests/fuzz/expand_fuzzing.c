@@ -12,6 +12,7 @@
 #include "../../src/vars.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/parse.h"
+#include "../../src/interpreter/shopt.h"
 #include "../../src/interpreter/word.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../lib/arena_test_helper.h"
@@ -90,7 +91,11 @@ static void expand_node(Node* n, Shell* shell, Arena scratch, int depth)
         expand_node(n->loop.cond, shell, scratch, depth + 1);
         expand_node(n->loop.body, shell, scratch, depth + 1);
         break;
+    case N_TIME:
+        expand_node(n->time.child, shell, scratch, depth + 1);
+        break;
     case N_FOR:
+    case N_SELECT:
         expand_words(n->for_.words, n->for_.count, shell, scratch);
         expand_node(n->for_.body, shell, scratch, depth + 1);
         break;
@@ -150,6 +155,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
 
     Shell shell = {0};
     shell_init(&shell, &arena, environ);
+    shopt_init(&shell, false);
+    shell.shopt[SHOPT_EXTGLOB] = lex_extglob = true;
     // some variables and an alias for the input to refer to
     vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
     vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));

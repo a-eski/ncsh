@@ -14,6 +14,7 @@
 #include "scan.h"
 #include "symbols.h"
 
+bool lex_extglob = false;
 
 [[nodiscard]]
 static inline enum Token get_const_type(Str s)
@@ -677,7 +678,7 @@ static size_t operator_add(Lexer* restrict lx)
         enum Token tok;
     } ops[] = {
         {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},   {"||", T_OR_IF},
-        {";;", T_DSEMI},      {";&", T_SEMI_AND}, {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
+        {"|&", T_PIPE_AND},   {";;", T_DSEMI},      {";&", T_SEMI_AND}, {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
         {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},  {"|", T_PIPE},      {"&", T_AMP},
         {";", T_SEMIC},       {"(", T_O_PARAN},  {")", T_C_PARAN},     {"<", T_LT},        {">", T_GT},
     };
@@ -702,8 +703,14 @@ static size_t operator_add(Lexer* restrict lx)
             }
         }
     }
-    if (io_number) {
-        lexer_push(lx, lx->word, lx->word_len, T_IO_NUMBER);
+    // {name}>file: the file descriptor is stored in the variable
+    bool io_name = lx->word_started && !lx->word_expands && lx->word_len > 2 && (s[0] == LT || s[0] == GT) &&
+                   lx->word[0] == '{' && lx->word[lx->word_len - 1] == '}' && lex_is_name_start(lx->word[1]);
+    for (size_t i = 2; io_name && i < lx->word_len - 1; ++i) {
+        io_name = lex_is_name_char(lx->word[i]);
+    }
+    if (io_number || io_name) {
+        lexer_push(lx, lx->word, lx->word_len, io_number ? T_IO_NUMBER : T_IO_NAME);
         lx->word_len = 0;
         lx->word_started = false;
     }
@@ -761,6 +768,26 @@ static bool scan_arith(Lexer* restrict lx)
         }
     }
     return false;
+}
+
+/* lex_is_ext_pattern
+ * At a character before a (: whether they start an extended pattern, like @(a|b).
+ */
+[[nodiscard]]
+static bool lex_is_ext_pattern(Lexer* restrict lx)
+{
+    const char* s = lx->line.value + lx->pos;
+    if (lx->pos + 1 >= lx->line.length || s[1] != O_PARAN || !strchr("@?*+!", s[0])) {
+        return false;
+    }
+    if (lex_extglob) {
+        return true;
+    }
+    if (!lx->in_cond || !lx->lexemes->count) {
+        return false;
+    }
+    const char* before = lx->lexemes->strs[lx->lexemes->count - 1].value;
+    return !strcmp(before, "==") || !strcmp(before, "!=") || !strcmp(before, "=");
 }
 
 /* lex
@@ -879,6 +906,14 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             while (lx.pos < end && line.value[lx.pos] != '\n') {
                 ++lx.pos;
             }
+            continue;
+        }
+
+        if (lex_is_ext_pattern(&lx)) {
+            lx.word_expands = true;
+            word_add(&lx, c);
+            ++lx.pos;
+            word_add_expansion(&lx, scan_paren_end(line.value, end, lx.pos));
             continue;
         }
 

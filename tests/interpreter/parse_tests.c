@@ -375,9 +375,14 @@ void parse_ast_text_test()
         {"while true\ndo\n  x\ndone 2>&1", "while true; do x; done 2>&1"},
         {"case $x in a|b) one;; *) two;& esac", "case $x in a | b) one;; *) two;& esac"},
         {"f() { local y=1; }", "f () { local y=1; }"},
-        {"(cd /; ls) & { a; b; }", "(cd /; ls) & { a; b; }"},
+        {"(cd /; ls) & { a; b; }", "( cd /; ls ) & { a; b; }"},
         {"X=1 cmd <<<'s' 3>&-", "X=1 cmd <<< 's' 3>&-"},
         {"((i++)); [[ -n $x ]]", "((i++)); [[ -n $x ]]"},
+        {"a |& b", "a 2>&1 | b"},
+        {"select x in 1 2; do echo $x; done", "select x in 1 2; do echo $x; done"},
+        {"exec {fd}>out", "exec {fd}> out"},
+        {"time -p (a)", "time -p ( a )"},
+        {"{ (a); }", "{ ( a ); }"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         Parser_Output out = parse_str(cases[i][0], &scratch_arena);

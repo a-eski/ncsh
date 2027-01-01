@@ -66,7 +66,7 @@ static void alias_push(Alias_State* restrict st, enum Token tok, Str s, uint32_t
 [[nodiscard]]
 static bool alias_is_reserved_start(Str s)
 {
-    static const char* words[] = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"};
+    static const char* words[] = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"};
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
         if (!strcmp(s.value, words[i])) {
             return true;
@@ -83,6 +83,7 @@ static bool alias_is_word(enum Token tok)
     case T_C_PARAN:
     case T_SEMIC:
     case T_PIPE:
+    case T_PIPE_AND:
     case T_AMP:
     case T_GT:
     case T_LT:
@@ -102,6 +103,7 @@ static bool alias_is_word(enum Token tok)
     case T_LESSGREAT:
     case T_CLOBBER:
     case T_IO_NUMBER:
+    case T_IO_NAME:
     case T_ARITH:
     case T_NONE:
         return false;
@@ -147,6 +149,7 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
             st->redir_target = true;
             break;
         case T_IO_NUMBER:
+        case T_IO_NAME:
             break;
         case T_ARITH:
             st->cmd_pos = false;
@@ -263,7 +266,7 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
         return EXIT_SYNTAX_ERROR;
     }
 
-    if (shell->interactive) { // like bash: aliases in interactive shells (and the rc file), not in scripts
+    if (shell->shopt[SHOPT_EXPAND_ALIASES]) { // on in interactive shells (and the rc file), not in scripts
         interpreter_aliases(&lexemes, &scratch);
     }
 
@@ -355,7 +358,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         shell->interactive = false;
         jobs_clear(&shell->pcs);
         shell->exit_requested = false;
-        shell->opt.errexit = false; // like bash: $( ) doesn't inherit set -e
+        shell->opt.errexit = shell->opt.errexit && shell->shopt[SHOPT_INHERIT_ERREXIT]; // not by default, like bash
         Arena child_scratch = *scratch;
         // the source's length is its characters, without cmd's null terminator
         Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};

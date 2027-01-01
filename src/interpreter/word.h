@@ -68,6 +68,13 @@ Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratc
 [[nodiscard]]
 Str* word_expand_regex(Str word, Shell* restrict shell, Arena* restrict scratch);
 
+/* word_declaration
+ * The declare command that sets the variable named name to v again: declare -p. v is NULL when it's only in the
+ * environment. Returns: the text, without a newline (allocated in scratch).
+ */
+[[nodiscard]]
+Str word_declaration(Str name, Var* restrict v, Shell* restrict shell, Arena* restrict scratch);
+
 /* word_is_utf8
  * Whether characters can have more than one byte, in the locale LC_ALL, LC_CTYPE and LANG name.
  */

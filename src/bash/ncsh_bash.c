@@ -583,53 +583,17 @@ static void nb_completion(const char* buf, int pos, bestlineCompletions* lc)
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 /* nb_prompt_prepare
- * bestline draws single line prompts and measures them skipping CSI (color) sequences.
- * Make a bash prompt (from ${PS1@P}) fit that:
- * - everything up to the last newline is printed now, only the last line is given to bestline.
- * - \001 and \002 (readline's invisible markers from \[ \]) are removed.
- * - OSC sequences (like setting the terminal title) are printed now, bestline would count them as visible.
+ * Make a bash prompt (from ${PS1@P}) fit what bestline draws, see bestlinePromptSplit.
  */
 [[nodiscard]]
 static char* nb_prompt_prepare(const char* raw, int out_fd, Arena* restrict a)
 {
-    const char* last_line = strrchr(raw, '\n');
-    last_line = last_line ? last_line + 1 : raw;
-
-    size_t raw_len = strlen(raw);
-    char* prompt = arena_malloc(a, raw_len + 1, char);
-    char* direct = arena_malloc(a, raw_len + 1, char); // printed before bestline takes over
-    size_t p = 0;
-    size_t d = 0;
-
-    for (const char* c = raw; *c; ++c) {
-        bool in_last_line = c >= last_line;
-        if (*c == '\001' || *c == '\002') {
-            continue;
-        }
-        if (c[0] == '\033' && c[1] == ']') {
-            // OSC: ends with BEL or ST (ESC \)
-            const char* end = c + 2;
-            while (*end && *end != '\a' && !(end[0] == '\033' && end[1] == '\\')) {
-                ++end;
-            }
-            size_t len = (size_t)(end - c) + (*end == '\a' ? 1 : *end ? 2 : 0);
-            memcpy(direct + d, c, len);
-            d += len;
-            c += len - 1;
-            continue;
-        }
-        if (in_last_line) {
-            prompt[p++] = *c;
-        }
-        else {
-            direct[d++] = *c;
-        }
-    }
-    prompt[p] = '\0';
-
-    if (d && !nb_write_all(out_fd, direct, d)) {
-        return prompt;
-    }
+    size_t size = strlen(raw) + 1;
+    char* prompt = arena_malloc(a, size, char);
+    char* direct = arena_malloc(a, size, char); // printed before bestline takes over
+    memcpy(prompt, raw, size);
+    bestlinePromptSplit(prompt, direct);
+    (void)nb_write_all(out_fd, direct, strlen(direct));
     return prompt;
 }
 
