@@ -28,7 +28,6 @@
 #include "io/bestline.h"
 #include "io/bestout.h"
 #include "io/history.h"
-#include "perror.h"
 #include "ttyio/ttyio.h"
 #include "debug.h"
 #include "alias.h"
@@ -159,7 +158,7 @@ void history_clean()
 {
     tty_print("ncsh history: starting to clean history with %u entries.\n", bestlineHistoryCount());
     if (!history_file_clean(conf_->history_file.value, NULL, NULL)) {
-        shell_perror("ncsh history: could not clean the history file");
+        tty_perror("ncsh history: could not clean the history file");
         return;
     }
     history_reload();
@@ -171,7 +170,7 @@ void history_remove(const char* rm)
     assert(rm);
     bool found;
     if (!history_file_clean(conf_->history_file.value, rm, &found)) {
-        shell_perror("ncsh history: could not change the history file");
+        tty_perror("ncsh history: could not change the history file");
         return;
     }
     history_reload();

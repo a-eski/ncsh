@@ -20,7 +20,6 @@
 #include "lex.h"
 #include "parse.h"
 #include "script.h"
-#include "../perror.h"
 #include "../ttyio/ttyio.h"
 
 /* Alias expansion
@@ -330,7 +329,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
     *status = EXIT_FAILURE;
     int fds[2];
     if (pipe(fds) == -1) {
-        shell_perror("ncsh: command substitution: pipe");
+        tty_perror("ncsh: command substitution: pipe");
         return Str_Lit("");
     }
 
@@ -340,7 +339,7 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
 
     pid_t pid = exec_fork_shell(shell, false);
     if (pid < 0) {
-        shell_perror("ncsh: command substitution: fork");
+        tty_perror("ncsh: command substitution: fork");
         close(fds[0]);
         close(fds[1]);
         return Str_Lit("");
@@ -419,14 +418,14 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
     }
     int fds[2];
     if (pipe(fds) == -1) {
-        shell_perror("ncsh: process substitution: pipe");
+        tty_perror("ncsh: process substitution: pipe");
         return Str_Lit("/dev/null");
     }
     fflush(stdout);
     fflush(stderr);
     pid_t pid = exec_fork_shell(shell, false);
     if (pid < 0) {
-        shell_perror("ncsh: process substitution: fork");
+        tty_perror("ncsh: process substitution: fork");
         close(fds[0]);
         close(fds[1]);
         return Str_Lit("/dev/null");

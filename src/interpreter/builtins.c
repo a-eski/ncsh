@@ -33,7 +33,6 @@
 #include "../arena.h"
 #include "../defines.h"
 #include "../env.h"
-#include "../perror.h"
 #include "../ttyio/ttyio.h"
 #include "../types.h"
 #include "../vars.h"
@@ -46,17 +45,6 @@ extern int vm_output_fd; // from exec.c, used as fd for writing to stdout
 
 /* Shared builtins data and functions */
 static long unsigned int builtins_disabled_state = 0;
-
-static int builtins_writeln(int fd, char* buf, size_t len)
-{
-    // TODO: back to tty_dwriteln when ttyio returns EOF for a failed write (a full disk, a closed pipe). Its assert ends
-    // debug builds of the shell
-    if (write(fd, buf, len) == -1) {
-        return EOF; // an error of the command, like in bash
-    }
-    tty_dsend(fd, &tcaps.newline);
-    return (int)len;
-}
 
 /* Forward Declarations */
 #define Z "z" // the base command, changes directory
@@ -225,7 +213,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
         // z
         char cwd[PATH_MAX] = {0};
         if (!getcwd(cwd, PATH_MAX)) {
-            shell_perror("ncsh z: Could not load cwd information");
+            tty_perror("ncsh z: Could not load cwd information");
             return EXIT_FAILURE;
         }
 
@@ -253,7 +241,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
         }
     }
 
-    if (builtins_writeln(vm_output_fd, Z_COMMAND_NOT_FOUND, sizeof(Z_COMMAND_NOT_FOUND) - 1) == -1) {
+    if (tty_dwriteln(vm_output_fd, Z_COMMAND_NOT_FOUND, sizeof(Z_COMMAND_NOT_FOUND) - 1) == -1) {
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
@@ -276,7 +264,7 @@ static int builtins_history(Str* restrict strs)
     // skip first position since we know it is 'history'
     Str* args = strs + 1;
     if (!args || !args->value) {
-        if (builtins_writeln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
+        if (tty_dwriteln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
                            sizeof(HISTORY_COMMAND_NOT_FOUND) - 1) == -1) {
             return EXIT_FAILURE;
         }
@@ -306,7 +294,7 @@ static int builtins_history(Str* restrict strs)
         }
     }
 
-    if (builtins_writeln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
+    if (tty_dwriteln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
                        sizeof(HISTORY_COMMAND_NOT_FOUND) - 1) == -1) {
         return EXIT_FAILURE;
     }
@@ -515,15 +503,15 @@ static int builtins_echo(Str* restrict strs, Arena* restrict scratch)
 
 #define HELP_WRITE(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
-    if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
-        shell_perror(NCSH_ERROR_STDOUT);                                                                           \
+    if (tty_dwriteln(vm_output_fd, str, str##_len) == -1) {                                                          \
+        tty_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     }
 
 #define HELP_WRITELN(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
-    if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
-        shell_perror(NCSH_ERROR_STDOUT);                                                                           \
+    if (tty_dwriteln(vm_output_fd, str, str##_len) == -1) {                                                          \
+        tty_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     } \
     tty_dsend(vm_output_fd, &tcaps.newline);
@@ -533,8 +521,8 @@ static int builtins_echo(Str* restrict strs, Arena* restrict scratch)
 static int builtins_help([[maybe_unused]] Str* restrict strs)
 {
     constexpr size_t len = sizeof(NCSH_TITLE) - 1;
-    if (builtins_writeln(vm_output_fd, NCSH_TITLE, len) == -1) {
-        shell_perror(NCSH_ERROR_STDOUT);
+    if (tty_dwriteln(vm_output_fd, NCSH_TITLE, len) == -1) {
+        tty_perror(NCSH_ERROR_STDOUT);
         return EXIT_FAILURE;
     }
 
@@ -635,7 +623,7 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
 {
     char path[PATH_MAX];
     if (!getcwd(path, sizeof(path))) {
-        shell_perror("ncsh pwd: Error when getting current directory");
+        tty_perror("ncsh pwd: Error when getting current directory");
         return EXIT_FAILURE;
     }
 
@@ -650,7 +638,7 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
 [[nodiscard]]
 static int builtins_version([[maybe_unused]] Str* restrict strs)
 {
-    return builtins_writeln(vm_output_fd, NCSH_TITLE, sizeof(NCSH_TITLE) - 1) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
+    return tty_dwriteln(vm_output_fd, NCSH_TITLE, sizeof(NCSH_TITLE) - 1) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 [[nodiscard]]
@@ -727,7 +715,7 @@ static int builtins_disable(Str* restrict strs)
         return EXIT_SUCCESS;
     }
 
-    builtins_writeln(vm_output_fd, DISABLE_BUILTIN_NOT_FOUND, sizeof(DISABLE_BUILTIN_NOT_FOUND) - 1);
+    tty_dwriteln(vm_output_fd, DISABLE_BUILTIN_NOT_FOUND, sizeof(DISABLE_BUILTIN_NOT_FOUND) - 1);
     return EXIT_SUCCESS;
 }
 
@@ -770,7 +758,7 @@ static int builtins_enable(Str* restrict strs)
         }
     }
 
-    if (builtins_writeln(vm_output_fd, ENABLE_OPTION_NOT_SUPPORTED,
+    if (tty_dwriteln(vm_output_fd, ENABLE_OPTION_NOT_SUPPORTED,
                        sizeof(ENABLE_OPTION_NOT_SUPPORTED) - 1) == -1) {
         return EXIT_FAILURE;
     }
@@ -793,7 +781,7 @@ static int builtins_prompt(Str* restrict strs)
     if (!args || !args->value ||
             estrcmp(*args, Str_Lit("--help")) ||
             estrcmp(*args, Str_Lit("-h"))) {
-        if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+        if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                        sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
             return EXIT_FAILURE;
         }
@@ -804,7 +792,7 @@ static int builtins_prompt(Str* restrict strs)
         if (estrcmp(*args, Str_Lit(NCSH_PROMPT_TYPE)) || estrcmp(*args, Str_Lit(NCSH_PROMPT_TYPE_SHORT))) {
             ++args;
             if (!args || !args->value) {
-                if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+                if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                                sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -812,7 +800,7 @@ static int builtins_prompt(Str* restrict strs)
             }
 
             if (prompt_dir_type_set(*args) != EXIT_SUCCESS) {
-                if (builtins_writeln(vm_output_fd, PROMPT_TYPE_OPTION_NOT_SUPPORTED,
+                if (tty_dwriteln(vm_output_fd, PROMPT_TYPE_OPTION_NOT_SUPPORTED,
                                sizeof(PROMPT_TYPE_OPTION_NOT_SUPPORTED) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -823,7 +811,7 @@ static int builtins_prompt(Str* restrict strs)
         if (estrcmp(*args, Str_Lit(NCSH_PROMPT_USER)) || estrcmp(*args, Str_Lit(NCSH_PROMPT_USER_SHORT))) {
             ++args;
             if (!args || !args->value) {
-                if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+                if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                                sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -831,7 +819,7 @@ static int builtins_prompt(Str* restrict strs)
             }
 
             if (prompt_show_user_set(*args) != EXIT_SUCCESS) {
-                if (builtins_writeln(vm_output_fd, PROMPT_USER_OPTION_NOT_SUPPORTED,
+                if (tty_dwriteln(vm_output_fd, PROMPT_USER_OPTION_NOT_SUPPORTED,
                                sizeof(PROMPT_USER_OPTION_NOT_SUPPORTED) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
