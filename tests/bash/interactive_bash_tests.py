@@ -168,7 +168,8 @@ def finished_jobs(sh, _):
     lines("(sleep 0.1; exit 1) & sleep 0.2 & sleep 0.5", "[1] PID", "[2] PID",
           "[1]-  Exit 1  ( sleep 0.1; exit 1 )", "[2]+  Done  sleep 0.2")
     lines("echo x | (exit 4) & sleep 0.2", "[1] PID", "[1]+  Exit 4  echo x | ( exit 4 )")
-    lines("nosuchcommand 2>/dev/null & sleep 0.2", "[1] PID", "[1]+  Exit 127  nosuchcommand 2> /dev/null")
+    # a path: for a name, Ubuntu's command_not_found_handle runs a program that can take longer
+    lines("/no/such/program 2>/dev/null & sleep 0.2", "[1] PID", "[1]+  Exit 127  /no/such/program 2> /dev/null")
     lines("sleep 0.2 & sleep 0.5", "[1] PID", "[1]+  Done  sleep 0.2")
     lines("sleep 0.4 &", "[1] PID")
     lines("sleep 0.6", "[1]+  Done  sleep 0.4")  # finished while another command ran
