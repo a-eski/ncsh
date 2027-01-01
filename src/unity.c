@@ -35,6 +35,7 @@
 
 #include "interpreter/interpreter.c"
 #include "interpreter/lex.c"
+#include "interpreter/scan.c"
 #include "interpreter/parse.c"
 #include "interpreter/script.c"
 #include "interpreter/word.c"

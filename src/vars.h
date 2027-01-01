@@ -22,7 +22,7 @@ void vars_new(Shell* restrict shell);
 void vars_free(Shell* restrict shell);
 
 /* var_clear
- * Free the value: the variable becomes V_EMPTY, and isn't readonly.
+ * Free the value: the variable becomes V_EMPTY, and isn't readonly and has no attributes.
  */
 void var_clear(Var* restrict var);
 
@@ -36,6 +36,37 @@ Var var_take(Var* restrict var);
  * Free the variable's value and move value into it.
  */
 void var_put(Var* restrict var, Var value);
+
+/* Name references (declare -n REF=NAME)
+ * The functions that take a name use the variable it refers to. Only vars_slot and vars_add_or_get return the reference
+ * itself.
+ */
+
+/* vars_resolve
+ * Returns: the name key refers to, key itself when it isn't a reference. Borrowed from the reference.
+ */
+[[nodiscard]]
+Str vars_resolve(Vars* restrict vars, Str key);
+
+/* vars_ref_set
+ * Make key a reference to the variable named target.
+ * Returns: false when it's readonly (the error was printed).
+ */
+[[nodiscard]]
+bool vars_ref_set(Shell* restrict shell, Str key, Str target);
+
+/* vars_env_get
+ * Returns: the value key has in the environment, NULL when it isn't there, or hidden by a local variable without a
+ * value. For when vars_get returns NULL: variables the shell started with are only in the environment until they're
+ * assigned. Valid until the environment changes.
+ */
+[[nodiscard]]
+const char* vars_env_get(Vars* restrict vars, Str key);
+
+/* vars_export
+ * export NAME, and export -n NAME when exported is false: the variable keeps its value.
+ */
+void vars_export(Shell* restrict shell, Str key, bool exported);
 
 /* vars_get
  * Returns: the variable named key, or NULL when it isn't set. Never adds key to the table.
@@ -57,7 +88,8 @@ Var* vars_slot(Vars* restrict vars, Str key);
 Var* vars_add_or_get(Vars* restrict vars, Str key);
 
 /* vars_set_str
- * Set the variable named key to a copy of value: element 0 when it's an array.
+ * Set the variable named key to a copy of value: element 0 when it's an array. What declare -i, -l and -u do to a value
+ * isn't done here, see word_attributes.
  * Variables that are in the environment (like PATH) are updated there too, so commands see the new value.
  * Returns: false when it's readonly (the error was printed).
  */

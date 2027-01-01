@@ -22,39 +22,39 @@ Fix these before using ncsh as a login shell.
 - [x] More than 512 variables: the script stopped with status 1 and no message.
 - [ ] Defining a function, trap or alias again still leaves the old one in the shell arena (256 MB). Only a loop that
   does nothing else would notice.
-- [ ] A builtin in ncshrc that can't write its output crashes ncsh before the first prompt: `help > /dev/full`. `rc_run`
-  runs before `setjmp(env_jmp_buf)`. (from the code review, not rerun)
-- [ ] `-l`, `-i`, `-s`, `-lc`, `-ic`, `-ec` and `-x` are rejected as invalid options.
+- [x] A builtin in ncshrc that can't write its output crashes ncsh before the first prompt: `help > /dev/full`. The
+  `longjmp` for it is gone, the builtin fails with status 1.
+- [x] `-l`, `-i`, `-s`, `-lc`, `-ic`, `-ec` and `-x` were rejected as invalid options.
 
 ## 2. Wrong results without an error
 
-- [ ] `x=$*` and `x=$@` join the parameters without a separator (`wb_to_str` drops `M_SOFT_BREAK`). Also `case $* in`.
-- [ ] `[[ x =~ regex ]]` loses backslashes: `[[ 1x2 =~ ^[0-9]+\.[0-9]+$ ]]` matches. Quoted parts are treated as regex.
-- [ ] `[[ $((n++)) -lt 5 ]]` expands its left side twice (`cond_primary`), so side effects happen twice.
-- [ ] `NAME=value` before a function, `command`, `eval` or `exec` doesn't reach the programs they run (`exec_command`).
-- [ ] `export X; X=1` doesn't export `X`. `export -n X` leaves it exported. `Var` needs an exported flag.
-- [ ] `declare` accepts `-i -l -u -n -f -F` and ignores them. `declare -F nope` succeeds, `local -n` doesn't write to its
+- [x] `x=$*` and `x=$@` join the parameters without a separator (`wb_to_str` drops `M_SOFT_BREAK`). Also `case $* in`.
+- [x] `[[ x =~ regex ]]` loses backslashes: `[[ 1x2 =~ ^[0-9]+\.[0-9]+$ ]]` matches. Quoted parts are treated as regex.
+- [x] `[[ $((n++)) -lt 5 ]]` expands its left side twice (`cond_primary`), so side effects happen twice.
+- [x] `NAME=value` before a function, `command`, `eval` or `exec` doesn't reach the programs they run (`exec_command`).
+- [x] `export X; X=1` doesn't export `X`. `export -n X` leaves it exported. `Var` needs an exported flag.
+- [x] `declare` accepts `-i -l -u -n -f -F` and ignores them. `declare -F nope` succeeds, `local -n` doesn't write to its
   target.
 - [x] `x="1 2"; a=($x [5]=foo)` lost `[5]=foo`.
 - [x] `local a+=(9)` in a function changed the caller's array, and `a=9 cmd` changed element 0 of `a` for good.
   `local x+=b` appended to the caller's value, bash starts from nothing.
 - [x] `${x/a/$((x=1))}`, `${x:$((x=1))}` and the other operators used the value `x` got during the expansion.
-- [ ] `x+=2 cmd` runs `cmd` with `x=2`: the `+=` of a prefix assignment is ignored (`exec_simple`).
-- [ ] `export X=a; f() { local X; echo "$X"; }` prints `a`, bash nothing: an unset local falls back to the environment.
-- [ ] `set --` in a file sourced with arguments (`. file x`) doesn't change the caller's parameters, in bash it does.
-- [ ] `z DIR` doesn't update `$PWD` and `$OLDPWD`, so `rm "$PWD"/*.o` uses the old directory.
-- [ ] `echo -e`, `-E` and `-ne` print the option.
-- [ ] `${#x}` and `${x:1:1}` count bytes, not characters: `é` has length 2.
-- [ ] `$(printf 'a\0b')` keeps the NUL byte.
+- [x] `x+=2 cmd` runs `cmd` with `x=2`: the `+=` of a prefix assignment is ignored (`exec_simple`).
+- [x] `export X=a; f() { local X; echo "$X"; }` prints `a`, bash nothing: an unset local falls back to the environment.
+- [x] `set --` in a file sourced with arguments (`. file x`) doesn't change the caller's parameters, in bash it does.
+- [x] `z DIR` doesn't update `$PWD` and `$OLDPWD`, so `rm "$PWD"/*.o` uses the old directory.
+- [x] `echo -e`, `-E` and `-ne` print the option.
+- [x] `${#x}` and `${x:1:1}` count bytes, not characters: `é` has length 2.
+- [x] `$(printf 'a\0b')` keeps the NUL byte.
 
 ## 3. Valid scripts that fail
 
-- [ ] `set -euo pipefail`: `-o` only works as an argument of its own.
-- [ ] `read -rp`, `-rs`: options can't be combined. `-d`, `-n`, `-t` and `-s` are missing, so
+- [x] `set -euo pipefail`: `-o` only works as an argument of its own.
+- [x] `read -rp`, `-rs`: options can't be combined. `-d`, `-n`, `-t` and `-s` are missing, so
   `find -print0 | while IFS= read -r -d '' f` reads nothing.
-- [ ] `$( )` and `a=( )` with an apostrophe in a comment, and `$(case a in a) echo hi;; esac)` (`scan_nested` in `lex.c`,
-  `match_close` in `word.c`).
-- [ ] `exec 3< <(cmd)`: the pipe is closed when `exec` ends.
+- [x] `$( )` and `a=( )` with an apostrophe in a comment, and `$(case a in a) echo hi;; esac)`. One scanner finds
+  the end of these now, for the lexer and the word expansion (`scan.c`).
+- [x] `exec 3< <(cmd)`: the pipe is closed when `exec` ends.
 
 ## 4. Jobs and traps
 
@@ -74,8 +74,7 @@ Fix these before using ncsh as a login shell.
 - [x] Nothing was saved when the terminal was closed (`SIGHUP`).
 - [ ] `history_join_lines` saves commands that don't run: a newline after `f()` or a `case` pattern becomes `;`, and lines
   after a `#` comment are joined to it. (from the code review, not rerun)
-- [ ] `PATH+=":$HOME/bin"` in ncshrc adds a broken entry: `rc_translate_line` quotes everything after `PATH+=`. (from the
-  code review, not rerun)
+- [x] `PATH+=":$HOME/bin"` in ncshrc added a broken entry: `rc_translate_line` quoted everything after `PATH+=`.
 - [ ] Aliases are expanded in `case` patterns: with an alias for `ls`, a function with the pattern `ls)` is a syntax error.
   (from the code review, not rerun)
 
@@ -106,7 +105,7 @@ Fix these before using ncsh as a login shell.
 
 ## 7. Missing for a login shell
 
-- [ ] Login shells (`-ncsh`, `-l`): read `/etc/profile` and `~/.profile`
+- [x] Login shells (`-ncsh`, `-l`): read `/etc/profile` and `~/.profile`
 - [ ] Builtins: `umask`, `ulimit`, `getopts`, `let`, `shopt`, `hash`, `times`, `builtin`, `pushd`/`popd`/`dirs`, `fc`,
   `logout`, `suspend`; the `select` command
 - [ ] `wait -n`, `|&`, `{fd}>`, `export -f`, `${x@Q}` and the other `@` forms, `exec -a`, `printf '%(...)T'`, extglob

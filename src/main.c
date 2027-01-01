@@ -7,7 +7,6 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +39,6 @@
  * Globals should be minimized as much as possible.
  * These are only used to simplify signal handling and failure cases.
  */
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 
@@ -301,7 +299,7 @@ static void history_save(Shell* restrict shell, Arena scratch)
 
 /* rc_translate_line
  * Lines in the older ncshrc format become shell commands: PATH+=DIR adds DIR to PATH, ALIAS NAME=VALUE defines an
- * alias. Returns: the line to run (allocated in scratch), or the line itself.
+ * alias. PATH+=":DIR" is how shells write it, and stays as it is. Returns: the line to run (allocated in scratch), or the line itself.
  */
 [[nodiscard]]
 static Str rc_translate_line(const char* restrict line, size_t len, Arena* restrict scratch)
@@ -310,9 +308,17 @@ static Str rc_translate_line(const char* restrict line, size_t len, Arena* restr
     const char* rest = NULL;
     size_t rest_len = 0;
     if (len > 6 && !memcmp(line, "PATH+=", 6)) {
-        prefix = "PATH=\"$PATH\":";
         rest = line + 6;
         rest_len = len - 6;
+        if (*rest == ':' || (rest_len > 1 && (*rest == '"' || *rest == '\'') && rest[1] == ':')) {
+            return (Str){.value = (char*)line, .length = len + 1};
+        }
+        prefix = "PATH=\"$PATH\":";
+        if (strpbrk(rest, "\"'$~")) { // written for a shell: not quoted again
+            Str start = Str_Get((char*)prefix);
+            Str end = {.value = (char*)rest, .length = rest_len + 1};
+            return *estrcat(&start, &end, scratch);
+        }
     }
     else if (len > 6 && !memcmp(line, "ALIAS ", 6)) {
         prefix = "alias ";
@@ -343,16 +349,17 @@ static Str rc_translate_line(const char* restrict line, size_t len, Arena* restr
     return (Str){.value = out, .length = n + 1};
 }
 
-/* rc_run
- * Run the rc file (ncshrc) as a script in the interactive shell: alias, export, set, functions ...
- * Lines in the older format (PATH+=, ALIAS) still work.
+/* startup_file_run
+ * Run a file in the shell when it starts: ncshrc, and the profiles of a login shell. An error in it, or exit, doesn't
+ * end the shell: it has to be possible to log in and fix the file.
+ * rc: it's ncshrc, lines in the older format (PATH+=, ALIAS) still work.
  */
-static void rc_run(Shell* restrict shell)
+static void startup_file_run(Shell* restrict shell, const char* restrict path, bool rc)
 {
-    if (!shell->config.file.value) {
+    if (!path) {
         return;
     }
-    FILE* file = fopen(shell->config.file.value, "r");
+    FILE* file = fopen(path, "r");
     if (!file) {
         return;
     }
@@ -369,7 +376,8 @@ static void rc_run(Shell* restrict shell)
         if (line_len && line[line_len - 1] == '\r') {
             line[--line_len] = 0;
         }
-        Str translated = rc_translate_line(line, line_len, &scratch);
+        Str translated = rc ? rc_translate_line(line, line_len, &scratch)
+                            : (Str){.value = line, .length = line_len + 1};
         size_t need = len + translated.length + 1;
         if (need > capacity) {
             while (capacity < need) {
@@ -393,8 +401,7 @@ static void rc_run(Shell* restrict shell)
             break;
         }
         if (script.unterminated) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", shell->config.file.value,
-                         script.cmd_line);
+            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", path, script.cmd_line);
             break;
         }
         shell->input.buffer = cmd.value;
@@ -402,9 +409,9 @@ static void rc_run(Shell* restrict shell)
         shell->line_base = script.cmd_line;
         int rv = interpreter_run(shell, cmd_scratch);
         if (rv == EXIT_SYNTAX_ERROR) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", shell->config.file.value, script.cmd_line);
+            tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", path, script.cmd_line);
         }
-        if (rv == EXIT_SUCCESS_END || shell->exit_requested) { // exit in the rc file: keep the shell running
+        if (rv == EXIT_SUCCESS_END || shell->exit_requested) { // exit in the file: keep the shell running
             shell->exit_requested = false;
             break;
         }
@@ -414,8 +421,52 @@ static void rc_run(Shell* restrict shell)
     shell->line_base = 0;
 }
 
+/* Options
+ * The shell's command line.
+ */
+typedef struct {
+    const char* command;  // -c
+    const char* file;     // the script
+    bool interactive;     // -i, or there's nothing to run and stdin is a terminal
+    bool login;           // -l, or the shell's name starts with a - (how login starts it)
+    bool no_profile;      // --noprofile
+    bool no_rc;           // --norc
+    const char* name;     // $0
+    char** params;        // $1 ...
+    size_t params_count;
+} Options;
+
+/* profiles_run
+ * A login shell sets up the environment: /etc/profile, then ~/.profile. They're for any POSIX shell.
+ */
+static void profiles_run(Shell* restrict shell, const Options* restrict options)
+{
+    if (!options->login || options->no_profile) {
+        return;
+    }
+    startup_file_run(shell, "/etc/profile", false);
+    const char* home = getenv("HOME");
+    if (home) {
+        size_t size = strlen(home) + sizeof("/.profile");
+        char* path = arena_malloc(&shell->arena, size, char); // not in scratch, the file's commands use that
+        snprintf(path, size, "%s/.profile", home);
+        startup_file_run(shell, path, false);
+    }
+}
+
+static void params_init(Shell* restrict shell, const Options* restrict options)
+{
+    shell->params_count = options->params_count;
+    shell->params = options->params_count ? arena_malloc(&shell->arena, options->params_count, Str) : NULL;
+    for (size_t i = 0; i < options->params_count; ++i) {
+        shell->params[i] = Str_Get(options->params[i]);
+    }
+}
+
+static pid_t terminal_pgrp = -1; // the process group that had the terminal before the shell, given back at the end
+
 [[nodiscard]]
-static bool init(Shell* restrict shell, char** restrict envp)
+static bool init(Shell* restrict shell, const Options* restrict options, char** restrict envp)
 {
     if (!arena_init(shell)) {
         tty_color_set(TTYIO_RED_ERROR);
@@ -427,9 +478,10 @@ static bool init(Shell* restrict shell, char** restrict envp)
     shell->interactive = true;
     shell->pid = getpid();
     shell->start_time = (long)time(NULL);
-    shell->name = Str_Lit("ncsh");
+    shell->name = options->params_count || options->command || options->file ? Str_Get((char*)options->name) : Str_Lit("ncsh");
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
+    params_init(shell, options);
 
     if (conf_init(shell) != E_SUCCESS) {
         return false;
@@ -450,7 +502,11 @@ static bool init(Shell* restrict shell, char** restrict envp)
         return false;
     }
 
-    if ((shell->pgid = signal_init()) < 0) {
+    if (!isatty(STDIN_FILENO)) { // ncsh -ic COMMANDS, started by an editor: the shell has no terminal to manage
+        shell->no_job_control = true;
+        shell->pgid = getpgrp();
+    }
+    else if (terminal_pgrp = tcgetpgrp(STDIN_FILENO), (shell->pgid = signal_init()) < 0) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: fatal error while initializing signal handlers\n"));
         return false;
     }
@@ -468,7 +524,10 @@ static bool init(Shell* restrict shell, char** restrict envp)
     bestlineSetOnHistoryRemoveCallback(history_remove);
     bestlineSetOnHistoryAddCallback(history_add);
 
-    rc_run(shell);
+    profiles_run(shell, options);
+    if (!options->no_rc) {
+        startup_file_run(shell, shell->config.file.value, true);
+    }
     shell->arena = *arena_;
 
     return true;
@@ -525,10 +584,14 @@ static void startup_time()
 static void noninteractive_usage(FILE* restrict out)
 {
     fputs("usage: ncsh                      start an interactive shell (when stdin is a terminal)\n"
-          "       ncsh -c COMMANDS [NAME]   run COMMANDS\n"
+          "       ncsh -c COMMANDS [NAME [ARGS...]]   run COMMANDS\n"
           "       ncsh FILE [ARGS...]       run the script FILE\n"
-          "       ncsh < FILE               run the script read from stdin\n"
-          "       ncsh --version | --help\n",
+          "       ncsh [-s [ARGS...]] < FILE          run the script read from stdin\n"
+          "       ncsh --version | --help\n"
+          "options: -i             interactive, also with something to run: read ncshrc\n"
+          "         -l, --login    login shell: read /etc/profile and ~/.profile\n"
+          "         --norc, --noprofile   don't read them\n"
+          "         -aefuxC, -o NAME      like set, + turns an option off\n",
           out);
 }
 
@@ -576,20 +639,14 @@ static char* noninteractive_read_all(int fd, size_t* restrict len)
     return buf;
 }
 
-/* noninteractive_run
+/* script_run
  * Run a script command by command, like the interactive loop but reading from source.
  * A syntax error stops the script, like other shells.
  * Returns: exit status, the status of the last command or of exit.
  */
 [[nodiscard]]
-static int noninteractive_run(Script* restrict script, const char* restrict name, Shell* restrict shell)
+static int script_run(Script* restrict script, const char* restrict name, Shell* restrict shell)
 {
-
-    // builtins longjmp here on unrecoverable write failures
-    if (setjmp(env_jmp_buf)) {
-        return EXIT_FAILURE;
-    }
-
     while (true) {
         Arena scratch = shell->scratch; // reset for each command
         Str cmd;
@@ -612,7 +669,7 @@ static int noninteractive_run(Script* restrict script, const char* restrict name
         if (rv == EXIT_SUCCESS_END) {
             break;
         }
-        if (rv == EXIT_SYNTAX_ERROR) {
+        if (rv == EXIT_SYNTAX_ERROR || rv == EXIT_INCOMPLETE) {
             tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", name, script->cmd_line);
             return 2;
         }
@@ -625,156 +682,204 @@ static int noninteractive_run(Script* restrict script, const char* restrict name
     return shell->status;
 }
 
-/* noninteractive
- * Runs when ncsh is started with arguments or when stdin is not a terminal:
- *   ncsh -c 'commands', ncsh script.sh, scripts with #!/bin/ncsh, or ncsh < script.sh.
- * No job control, history, z, or rc file, like other shells running a script.
- * Returns: exit status (0-255)
+/* options_letters
+ * The letters of one option argument, like -euo or +x. i is its index, moved to the argument of an o.
+ * Returns: false when one isn't valid (printed).
  */
 [[nodiscard]]
-static int noninteractive_start(int argc, char** restrict argv, char** restrict envp)
+static bool options_letters(int argc, char** restrict argv, int* restrict i, Options* restrict options,
+                            bool* restrict has_command, bool* restrict from_stdin, Shell* restrict shell)
 {
-    assert(argv);
+    const char* arg = argv[*i];
+    bool on = arg[0] == '-';
+    for (const char* c = arg + 1; *c; ++c) {
+        if (on && *c == 'c') {
+            *has_command = true;
+        }
+        else if (on && *c == 's') {
+            *from_stdin = true;
+        }
+        else if (on && *c == 'i') {
+            options->interactive = true;
+        }
+        else if (on && *c == 'l') {
+            options->login = true;
+        }
+        else if (*c == 'o' && *i + 1 < argc) {
+            if (!builtins_set_option(shell, argv[++*i], on)) {
+                fprintf(stderr, "ncsh: %s: invalid option name\n", argv[*i]);
+                return false;
+            }
+        }
+        else if (!builtins_set_letter(shell, *c, on)) {
+            fprintf(stderr, "ncsh: %c%c: invalid option\n", arg[0], *c);
+            noninteractive_usage(stderr);
+            return false;
+        }
+    }
+    return true;
+}
 
-    debug("ncsh running in noninteractive mode.");
-    debug_argsv(argc, argv);
-
-    // options
-    const char* command = NULL;
-    const char* file = NULL;
+/* options_parse
+ * Returns: -1 to start the shell, otherwise the exit status: after --version and --help, or an error (printed).
+ */
+[[nodiscard]]
+static int options_parse(int argc, char** restrict argv, Options* restrict options, Shell* restrict shell)
+{
+    *options = (Options){.name = argc ? argv[0] : "ncsh", .login = argc && argv[0][0] == '-'};
+    bool has_command = false, from_stdin = false;
     int i = 1;
-    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
-        if (!strcmp(argv[i], "--")) {
+    for (; i < argc && (argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1]; ++i) {
+        const char* arg = argv[i];
+        if (!strcmp(arg, "--")) {
             ++i;
             break;
         }
-        else if (!strcmp(argv[i], "-c")) {
-            if (i + 1 >= argc) {
-                fputs("ncsh: -c: option requires an argument\n", stderr);
-                noninteractive_usage(stderr);
-                return 2;
-            }
-            command = argv[i + 1];
-            i += 2;
-            break; // the rest are NAME and arguments
-        }
-        else if (!strcmp(argv[i], "--version")) {
+        if (!strcmp(arg, "--version")) {
             puts(NCSH " version: " NCSH_VERSION);
             return EXIT_SUCCESS;
         }
-        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+        if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
             noninteractive_usage(stdout);
             return EXIT_SUCCESS;
         }
-        else {
-            fprintf(stderr, "ncsh: %s: invalid option\n", argv[i]);
-            noninteractive_usage(stderr);
+        if (!strcmp(arg, "--login")) {
+            options->login = true;
+        }
+        else if (!strcmp(arg, "--norc")) {
+            options->no_rc = true;
+        }
+        else if (!strcmp(arg, "--noprofile")) {
+            options->no_profile = true;
+        }
+        else if (!options_letters(argc, argv, &i, options, &has_command, &from_stdin, shell)) {
             return 2;
         }
     }
-    if (!command && i < argc && strcmp(argv[i], "-")) {
-        file = argv[i];
-    }
 
-    // $0 and the positional parameters: ncsh -c CMD NAME ARGS..., ncsh FILE ARGS..., ncsh - ARGS...
-    const char* param_name = argv[0];
-    int params_start = i;
-    if (command) {
+    // $0 and the positional parameters: ncsh -c CMD NAME ARGS..., ncsh FILE ARGS..., ncsh - ARGS..., ncsh -s ARGS...
+    if (has_command) {
+        if (i >= argc) {
+            fputs("ncsh: -c: option requires an argument\n", stderr);
+            noninteractive_usage(stderr);
+            return 2;
+        }
+        options->command = argv[i++];
         if (i < argc) {
-            param_name = argv[i];
-            params_start = i + 1;
+            options->name = argv[i++];
         }
     }
-    else if (i < argc) {
-        if (file) {
-            param_name = file;
-        }
-        params_start = i + 1;
+    else if (i < argc && !strcmp(argv[i], "-")) {
+        ++i;
     }
+    else if (i < argc && !from_stdin) {
+        options->file = argv[i++];
+        options->name = options->file;
+    }
+    options->params = argv + i;
+    options->params_count = (size_t)(argc - i);
+    options->interactive |= !options->command && !options->file && isatty(STDIN_FILENO);
+    return -1;
+}
 
-    // the script
-    const char* name = command ? "-c" : file ? file : "stdin";
-    char* buffer = NULL;
-    Script script;
-    char invocation = 0;
-    if (command) {
-        script = script_init((Str){.value = (char*)command, .length = strlen(command)});
-        invocation = 'c';
+/* source_open
+ * What the shell runs when it isn't used at a terminal: -c COMMANDS, a file, or stdin. buffer is the file's text, the
+ * caller frees it.
+ * Returns: 0, or the exit status when the file can't be read (printed).
+ */
+[[nodiscard]]
+static int source_open(const Options* restrict options, Script* restrict script, char** restrict buffer)
+{
+    *buffer = NULL;
+    if (options->command) {
+        *script = script_init((Str){.value = (char*)options->command, .length = strlen(options->command)});
+        return 0;
     }
-    else if (file) {
-        int fd = open(file, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            int open_errno = errno;
-            tty_fprintln(stderr, "ncsh: %s: %s", file, strerror(open_errno));
-            return open_errno == ENOENT ? 127 : 126;
-        }
-        size_t len = 0;
-        buffer = noninteractive_read_all(fd, &len);
-        int read_errno = errno;
-        close(fd);
-        if (!buffer) {
-            tty_fprintln(stderr, "ncsh: %s: %s", name, strerror(read_errno));
-            return 126;
-        }
-        script = script_init((Str){.value = buffer, .length = len});
-    }
-    else {
+    if (!options->file) {
         // stdin is read as the script runs: commands in it can read the lines after them (read, cat)
-        script = script_init_fd(STDIN_FILENO);
-        invocation = 's';
+        *script = script_init_fd(STDIN_FILENO);
+        return 0;
     }
 
-    Shell shell = {0};
-    if (!arena_init(&shell)) {
+    int fd = open(options->file, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int open_errno = errno;
+        tty_fprintln(stderr, "ncsh: %s: %s", options->file, strerror(open_errno));
+        return open_errno == ENOENT ? 127 : 126;
+    }
+    size_t len = 0;
+    *buffer = noninteractive_read_all(fd, &len);
+    int read_errno = errno;
+    close(fd);
+    if (!*buffer) {
+        tty_fprintln(stderr, "ncsh: %s: %s", options->file, strerror(read_errno));
+        return 126;
+    }
+    *script = script_init((Str){.value = *buffer, .length = len});
+    return 0;
+}
+
+/* noninteractive_init
+ * The shell for a script: no job control, history, z, or rc file, like other shells.
+ */
+[[nodiscard]]
+static bool noninteractive_init(Shell* restrict shell, const Options* restrict options, char** restrict envp)
+{
+    if (!arena_init(shell)) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
-        free(buffer);
-        return EXIT_FAILURE;
+        return false;
     }
-
-    shell.interactive = false;
-    shell.invocation = invocation;
+    shell->interactive = false;
     // signals the shell was started with ignored stay ignored, and trap shows them, like bash (CI runners start
     // processes with SIGPIPE ignored)
     for (int sig = 1; sig < 64; ++sig) {
         struct sigaction current;
         if (sig != SIGKILL && sig != SIGSTOP && !sigaction(sig, NULL, &current) && current.sa_handler == SIG_IGN) {
-            shell.traps[sig] = Str_Lit("");
-            shell.trap_locked |= (uint64_t)1 << sig;
+            shell->traps[sig] = Str_Lit("");
+            shell->trap_locked |= (uint64_t)1 << sig;
         }
     }
-    env_new(&shell, envp, &shell.arena);
-    vars_new(&shell);
-    shell.pid = getpid();
-    shell.start_time = (long)time(NULL);
-    shell.name = Str_Get((char*)param_name);
-    if (params_start < argc) {
-        shell.params_count = (size_t)(argc - params_start);
-        shell.params = arena_malloc(&shell.arena, shell.params_count, Str);
-        for (size_t p = 0; p < shell.params_count; ++p) {
-            shell.params[p] = Str_Get(argv[params_start + (int)p]);
-        }
+    env_new(shell, envp, &shell->arena);
+    vars_new(shell);
+    shell->pid = getpid();
+    shell->start_time = (long)time(NULL);
+    shell->name = Str_Get((char*)options->name);
+    params_init(shell, options);
+    profiles_run(shell, options);
+    return true;
+}
+
+/* source_run
+ * Runs when ncsh has something to run, or stdin is not a terminal:
+ *   ncsh -c 'commands', ncsh script.sh, scripts with #!/bin/ncsh, or ncsh < script.sh.
+ * Returns: exit status (0-255)
+ */
+[[nodiscard]]
+static int source_run(Shell* restrict shell, const Options* restrict options, char** restrict envp)
+{
+    Script script;
+    char* buffer;
+    int rv = source_open(options, &script, &buffer);
+    if (rv) {
+        return rv;
+    }
+    shell->invocation = options->command ? 'c' : options->file ? 0 : 's';
+    if (!(options->interactive ? init(shell, options, envp) : noninteractive_init(shell, options, envp))) {
+        free(buffer);
+        return EXIT_FAILURE;
     }
 
-    int rv = noninteractive_run(&script, name, &shell);
+    rv = script_run(&script, options->command ? "-c" : options->file ? options->file : "stdin", shell);
 
     script_free(&script);
-    vars_free(&shell);
     free(buffer);
+    shell->input.buffer = NULL;
+    cleanup(shell);
     return rv;
 }
 
-[[nodiscard]]
-static int noninteractive(int argc, char** restrict argv, char** restrict envp)
-{
-    tty_init_caps(); // tty_fprintln and the other output functions use the terminal capabilities
-    int rv = noninteractive_start(argc, argv, envp);
-    tty_deinit_caps();
-    return rv;
-}
-
-/* main
- * Handles initialization, exit, and the main loop of the shell.
- * Handles whether running interactively or noninteractive.
+/* interactive_run
+ * The main loop: read a command at the prompt, run it.
  *
  * Interactive mode several lifetimes. Examples:
  * 1. The lifetime of the shell, managed through the arena. See init and exit.
@@ -782,34 +887,22 @@ static int noninteractive(int argc, char** restrict argv, char** restrict envp)
  * 3. different modules like the interpreter have their own lifetime via the scratch arena.
  */
 [[nodiscard]]
-int main(int argc, char** argv, char** envp)
+static int interactive_run(Shell* restrict shell, const Options* restrict options, char** restrict envp)
 {
     int rv = EXIT_SUCCESS;
-    if (argc > 1 || !isatty(STDIN_FILENO)) {
-        rv = noninteractive(argc, argv, envp);
-        return rv;
-    }
-
-    tty_init_caps();
     welcome();
-
-    Shell shell = {0};
-    if (!init(&shell, envp)) {
+    if (!init(shell, options, envp)) {
         return EXIT_FAILURE;
-    }
-
-    if (setjmp(env_jmp_buf)) {
-        goto exit;
     }
 
     startup_time();
 
     constexpr size_t scratch_keep = (size_t)1 << 22; // 4 MB
     Str prompt;
-    while ((prompt = prompt_get(&shell.input, &shell.scratch)).value) {
-        bestlineTabAcceptsMode(tab_accepts(&shell));
-        shell.input.buffer = bestline(prompt.value);
-        if (!shell.input.buffer) {
+    while ((prompt = prompt_get(&shell->input, &shell->scratch)).value) {
+        bestlineTabAcceptsMode(tab_accepts(shell));
+        shell->input.buffer = bestline(prompt.value);
+        if (!shell->input.buffer) {
             // Check if bestline returned NULL due to interrupt (Ctrl+C)
             if (errno == EINTR) {
                 errno = 0;
@@ -818,22 +911,22 @@ int main(int argc, char** argv, char** envp)
             break;  // EOF or other error, exit loop
         }
 
-        shell.input.pos = strlen(shell.input.buffer) + 1;
+        shell->input.pos = strlen(shell->input.buffer) + 1;
 
-        shell.before_run = history_save;
-        int command_result = interpreter_run(&shell, shell.scratch);
+        shell->before_run = history_save;
+        int command_result = interpreter_run(shell, shell->scratch);
         while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
             char* more = bestline("> ");
             if (!more) { // Ctrl-D or Ctrl-C: the command is dropped
                 if (errno != EINTR) {
                     tty_fprintln(stderr, "ncsh: syntax error: unexpected end of file");
-                    shell.status = 2;
+                    shell->status = 2;
                 }
                 errno = 0;
                 command_result = EXIT_SYNTAX_ERROR;
                 break;
             }
-            size_t len = strlen(shell.input.buffer);
+            size_t len = strlen(shell->input.buffer);
             size_t more_len = strlen(more);
             char* joined = malloc(len + more_len + 2);
             if (!joined) {
@@ -841,51 +934,73 @@ int main(int argc, char** argv, char** envp)
                 command_result = EXIT_FAILURE;
                 break;
             }
-            memcpy(joined, shell.input.buffer, len);
+            memcpy(joined, shell->input.buffer, len);
             joined[len] = '\n';
             memcpy(joined + len + 1, more, more_len + 1);
             free(more);
-            free(shell.input.buffer);
-            shell.input.buffer = joined;
-            shell.input.pos = len + more_len + 2;
-            command_result = interpreter_run(&shell, shell.scratch);
+            free(shell->input.buffer);
+            shell->input.buffer = joined;
+            shell->input.pos = len + more_len + 2;
+            command_result = interpreter_run(shell, shell->scratch);
         }
-        if (shell.before_run) { // nothing ran: a syntax error
-            shell.before_run = NULL;
-            history_save(&shell, shell.scratch);
+        if (shell->before_run) { // nothing ran: a syntax error
+            shell->before_run = NULL;
+            history_save(shell, shell->scratch);
         }
         if (command_result == EXIT_FAILURE) {
             rv = EXIT_FAILURE;
             break;
         }
         else if (command_result == EXIT_SUCCESS_END) { // exit builtin: exit with its status
-            rv = shell.status;
+            rv = shell->status;
             break;
         }
 
         // a command typed over several lines goes in the history as one line, like bash: the line editor shows one
         // line, and history entries and ghost text with newlines in them confuse it
-        char* history_text = shell.input.buffer;
+        char* history_text = shell->input.buffer;
         bool joinable = true;
         if (strchr(history_text, '\n')) {
-            history_text = history_join_lines(history_text, &joinable, &shell.scratch);
+            history_text = history_join_lines(history_text, &joinable, &shell->scratch);
         }
         bestlineHistoryAdd(history_text);
         if (joinable) {
-            ac_add(history_text, strlen(history_text) + 1, shell.input.autocompletions_tree, &shell.arena);
+            ac_add(history_text, strlen(history_text) + 1, shell->input.autocompletions_tree, &shell->arena);
         }
-        shell.input.pos = 0;
-        free(shell.input.buffer);
-        arena_trim(&shell.scratch, scratch_keep); // a large command's memory doesn't stay in use at the prompt
+        shell->input.pos = 0;
+        free(shell->input.buffer);
+        arena_trim(&shell->scratch, scratch_keep); // a large command's memory doesn't stay in use at the prompt
     }
 
-exit:
-    exec_exit_trap(&shell, shell.scratch);
-    if (shell.exit_requested) {
-        rv = shell.status;
+    exec_exit_trap(shell, shell->scratch);
+    if (shell->exit_requested) {
+        rv = shell->status;
     }
     tty_puts("exit");
-    cleanup(&shell);
+    cleanup(shell);
+    return rv;
+}
+
+/* main
+ * Handles the command line, and whether the shell runs interactively.
+ */
+[[nodiscard]]
+int main(int argc, char** argv, char** envp)
+{
+    debug_argsv(argc, argv);
+    Shell shell = {0};
+    Options options;
+    int rv = options_parse(argc, argv, &options, &shell);
+    if (rv >= 0) {
+        return rv;
+    }
+
+    tty_init_caps(); // tty_fprintln and the other output functions use the terminal capabilities
+    bool at_prompt = options.interactive && !options.command && !options.file && isatty(STDIN_FILENO);
+    rv = at_prompt ? interactive_run(&shell, &options, envp) : source_run(&shell, &options, envp);
+    if (terminal_pgrp > 0) { // the shell that started this one can be one without job control, that doesn't take it back
+        (void)tcsetpgrp(STDIN_FILENO, terminal_pgrp);
+    }
     tty_deinit_caps();
     return rv;
 }

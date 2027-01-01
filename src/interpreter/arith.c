@@ -199,13 +199,7 @@ static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, s
         value_len = var->val.s.length ? var->val.s.length - 1 : 0;
     }
     else {
-        char buf[256];
-        if (name_len >= sizeof(buf)) {
-            return 0;
-        }
-        memcpy(buf, name, name_len);
-        buf[name_len] = 0;
-        value = getenv(buf);
+        value = vars_env_get(a->sh->vars, key);
         value_len = value ? strlen(value) : 0;
     }
     if (!value || !value_len) {

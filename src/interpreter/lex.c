@@ -11,6 +11,7 @@
 #include "../debug.h"
 #include "../defines.h" // used for macros like NCSH_MAX_INPUT
 #include "lex.h"
+#include "scan.h"
 #include "symbols.h"
 
 
@@ -438,51 +439,19 @@ static void scan_double_quote(Lexer* restrict lx)
     lx->lexemes->incomplete = true;
 }
 
-/* scan_nested
- * After $( or ${ : add everything up to and including the matching close character, skipping over quotes.
+/* word_add_expansion
+ * Add an expansion to the word whole, up to its closing character at end. It's missing when end isn't in the line.
  */
-static void scan_nested(Lexer* restrict lx, char open, char close)
+static void word_add_expansion(Lexer* restrict lx, size_t end)
 {
-    int depth = 1;
-    while (lx->pos < lx->line.length) {
-        char c = lx->line.value[lx->pos];
-        if (c == DOLLAR && lx->pos + 1 < lx->line.length && lx->line.value[lx->pos + 1] == SINGLE_QUOTE) {
-            word_add(lx, c);
-            ++lx->pos;
-            scan_ansi_quote(lx);
-            continue;
-        }
-        switch (c) {
-        case SINGLE_QUOTE:
-            scan_single_quote(lx);
-            continue;
-        case DOUBLE_QUOTE:
-            scan_double_quote(lx);
-            continue;
-        case BACKTICK_QUOTE:
-            scan_backtick(lx);
-            continue;
-        case '\\':
-            word_add(lx, c);
-            ++lx->pos;
-            if (lx->pos < lx->line.length) {
-                word_add(lx, lx->line.value[lx->pos++]);
-            }
-            continue;
-        default:
-            break;
-        }
-
-        word_add(lx, c);
-        ++lx->pos;
-        if (c == open) {
-            ++depth;
-        }
-        else if (c == close && !--depth) {
-            return;
-        }
+    if (end >= lx->line.length) {
+        lx->lexemes->incomplete = true;
+        end = lx->line.length - 1;
     }
-    lx->lexemes->incomplete = true;
+    while (lx->pos <= end) {
+        word_add(lx, lx->line.value[lx->pos]);
+        ++lx->pos;
+    }
 }
 
 /* scan_dollar
@@ -499,14 +468,10 @@ static void scan_dollar(Lexer* restrict lx, bool in_dq)
 
     char c = lx->line.value[lx->pos];
     if (c == O_PARAN) {
-        word_add(lx, c);
-        ++lx->pos;
-        scan_nested(lx, O_PARAN, C_PARAN);
+        word_add_expansion(lx, scan_substitution_end(lx->line.value, lx->line.length, lx->pos));
     }
     else if (c == '{') {
-        word_add(lx, c);
-        ++lx->pos;
-        scan_nested(lx, '{', '}');
+        word_add_expansion(lx, scan_brace_end(lx->line.value, lx->line.length, lx->pos));
     }
     else if (c == SINGLE_QUOTE && !in_dq) {
         scan_ansi_quote(lx);
@@ -927,10 +892,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             // <(cmd) and >(cmd): process substitution, part of a word like $(cmd) (bash)
             if ((c == LT || c == GT) && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN) {
                 lx.word_expands = true;
-                word_add(&lx, c);
-                word_add(&lx, O_PARAN);
-                lx.pos += 2;
-                scan_nested(&lx, O_PARAN, C_PARAN);
+                word_add_expansion(&lx, scan_command_end(line.value, end, lx.pos + 1));
                 continue;
             }
 
@@ -938,9 +900,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             if (c == O_PARAN && lx.word_started && lx.word_len &&
                 lex_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {
                 lx.word_expands = true;
-                word_add(&lx, c);
-                ++lx.pos;
-                scan_nested(&lx, O_PARAN, C_PARAN);
+                word_add_expansion(&lx, scan_list_end(line.value, end, lx.pos));
                 continue;
             }
 

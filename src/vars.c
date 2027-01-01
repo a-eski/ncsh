@@ -15,6 +15,8 @@
 
 constexpr size_t vars_initial_capacity = 128;
 
+extern char** environ;
+
 void vars_new(Shell* restrict shell)
 {
     assert(shell);
@@ -84,6 +86,26 @@ void var_put(Var* restrict var, Var value)
 {
     var_clear(var);
     *var = value;
+}
+
+/* var_replace
+ * Free the variable's value and move value into it. The attributes stay.
+ */
+static void var_replace(Var* restrict var, Var value)
+{
+    value.attrs = var->attrs;
+    value.attrs.hidden = false;
+    var_put(var, value);
+}
+
+/* var_is_unused
+ * No value, and nothing else to remember.
+ */
+[[nodiscard]]
+static bool var_is_unused(const Var* restrict var)
+{
+    return var->type == V_EMPTY && !var->readonly && !var->attrs.exported && !var->attrs.hidden &&
+           !var->attrs.nameref && !var->attrs.integer && !var->attrs.lower && !var->attrs.upper;
 }
 
 static void var_entry_free(Var_Entry* entry)
@@ -161,7 +183,7 @@ static void vars_rebuild(Vars* restrict vars)
     size_t live = 0;
     for (size_t i = 0; i < vars->capacity; ++i) {
         Var_Entry* entry = vars->slots[i];
-        live += entry && (entry->var.type != V_EMPTY || entry->var.readonly);
+        live += entry && !var_is_unused(&entry->var);
     }
 
     Vars old = *vars;
@@ -173,7 +195,7 @@ static void vars_rebuild(Vars* restrict vars)
         if (!entry) {
             continue;
         }
-        if (entry->var.type == V_EMPTY && !entry->var.readonly) {
+        if (var_is_unused(&entry->var)) {
             var_entry_free(entry);
             continue;
         }
@@ -196,9 +218,42 @@ Var* vars_slot(Vars* restrict vars, Str key)
     return entry ? &entry->var : NULL;
 }
 
+#define VARS_MAX_REFS 8 // declare -n a=b; declare -n b=a never ends otherwise
+
+Str vars_resolve(Vars* restrict vars, Str key)
+{
+    for (int i = 0; i < VARS_MAX_REFS; ++i) {
+        Var* var = vars_slot(vars, key);
+        if (!var || !var->attrs.nameref || var->type != V_STR || var->val.s.length < 2) {
+            break;
+        }
+        key = var->val.s;
+    }
+    return key;
+}
+
+const char* vars_env_get(Vars* restrict vars, Str key)
+{
+    key = vars_resolve(vars, key);
+    Var* var = vars_slot(vars, key);
+    if (key.length < 2 || (var && var->attrs.hidden)) {
+        return NULL;
+    }
+    size_t len = key.length - 1;
+    for (char** env = environ; env && *env; ++env) { // not getenv: key isn't null terminated
+        if (!strncmp(*env, key.value, len) && (*env)[len] == '=') {
+            return *env + len + 1;
+        }
+    }
+    return NULL;
+}
+
 Var* vars_get(Vars* restrict vars, Str key)
 {
     Var* var = vars_slot(vars, key);
+    if (var && var->attrs.nameref) {
+        var = vars_slot(vars, vars_resolve(vars, key));
+    }
     return var && var->type != V_EMPTY ? var : NULL;
 }
 
@@ -225,12 +280,15 @@ Var* vars_add_or_get(Vars* restrict vars, Str key)
 }
 
 /* vars_to_change
- * The variable named key, added when it isn't there. NULL when it's readonly (the error is printed).
+ * The variable named key, added when it isn't there. key becomes the name it refers to. NULL when it's readonly (the
+ * error is printed).
  */
 [[nodiscard]]
-static Var* vars_to_change(Shell* restrict shell, Str key)
+static Var* vars_to_change(Shell* restrict shell, Str* restrict name)
 {
     assert(shell);
+    *name = vars_resolve(shell->vars, *name);
+    Str key = *name;
     Var* var = vars_add_or_get(shell->vars, key);
     if (var && var->readonly) {
         fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
@@ -242,22 +300,62 @@ static Var* vars_to_change(Shell* restrict shell, Str key)
 /* vars_env_update
  * Keep exported variables exported: commands get the environment, not the shell's variables.
  */
-static void vars_env_update(Shell* restrict shell, Str key, const char* restrict value)
+static void vars_env_update(Shell* restrict shell, Str key, const Var* restrict var)
 {
+    const char* value = var->val.s.value;
     char name[256];
     size_t key_len = key.length - 1;
     if (key_len < sizeof(name)) {
         memcpy(name, key.value, key_len);
         name[key_len] = 0;
-        if (getenv(name) || shell->opt.allexport) { // set -a exports every assignment
+        if (var->attrs.exported || shell->opt.allexport || getenv(name)) { // set -a exports every assignment
             setenv(name, value, 1);
         }
     }
 }
 
+void vars_export(Shell* restrict shell, Str key, bool exported)
+{
+    key = str_own(vars_resolve(shell->vars, key)); // the name can be the value of a reference
+    const char* env = vars_env_get(shell->vars, key);
+    Var* var = vars_add_or_get(shell->vars, key);
+    if (var) {
+        if (!exported && var->type == V_EMPTY && env) { // it was only in the environment
+            bool readonly = var->readonly;
+            Str copy = str_own((Str){.value = (char*)env, .length = strlen(env) + 1});
+            var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+            var->readonly = readonly;
+        }
+        var->attrs.exported = exported;
+        if (!exported) {
+            unsetenv(key.value);
+        }
+        else if (var->type == V_STR) {
+            setenv(key.value, var->val.s.value, 1);
+        }
+    }
+    free(key.value);
+}
+
+bool vars_ref_set(Shell* restrict shell, Str key, Str target)
+{
+    Var* var = vars_add_or_get(shell->vars, key);
+    if (!var) {
+        return false;
+    }
+    if (var->readonly) {
+        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        return false;
+    }
+    Str copy = str_own(target);
+    var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+    var->attrs.nameref = true;
+    return true;
+}
+
 bool vars_set_str(Shell* restrict shell, Str key, Str value)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return false;
     }
@@ -271,8 +369,10 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     }
 
     Str copy = str_own(value); // before the old value is freed: value can be part of it
-    var_put(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
-    vars_env_update(shell, key, copy.value);
+    var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+    if (!var->attrs.nameref) { // the first value of declare -n NAME is the name it refers to
+        vars_env_update(shell, key, var);
+    }
     return true;
 }
 
@@ -296,7 +396,7 @@ static Str str_concat(Str a, Str b)
 
 bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return false;
     }
@@ -308,11 +408,9 @@ bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
         return true;
     }
     if (var->type == V_EMPTY) {
-        char* name = from_env ? str_own(key).value : NULL;
-        const char* env = name ? getenv(name) : NULL;
+        const char* env = from_env ? vars_env_get(shell->vars, key) : NULL;
         Str joined = str_concat(env ? (Str){.value = (char*)env, .length = strlen(env) + 1} : (Str){0}, value);
-        free(name);
-        var_put(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
+        var_replace(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
     }
     else {
         Str* s = &var->val.s;
@@ -331,22 +429,25 @@ bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
         s->length += len;
         s->value[s->length - 1] = 0;
     }
-    vars_env_update(shell, key, var->val.s.value);
+    vars_env_update(shell, key, var);
     return true;
 }
 
 bool vars_unset(Shell* restrict shell, Str key)
 {
     assert(shell);
-    Var* var = vars_get(shell->vars, key);
+    key = vars_resolve(shell->vars, key);
+    Var* var = vars_slot(shell->vars, key);
     if (var && var->readonly) {
         fprintf(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable\n", (int)(key.length - 1), key.value);
         return false;
     }
+    unsetenv(key.value); // first: the key can be var's own
     if (var) {
+        bool hidden = var->attrs.hidden;
         var_clear(var);
+        var->attrs.hidden = hidden;
     }
-    unsetenv(key.value);
     return true;
 }
 
@@ -438,7 +539,7 @@ Array* vars_array_get(Vars* restrict vars, Str key)
 
 Array* vars_array(Shell* restrict shell, Str key, bool clear)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return NULL;
     }
@@ -450,7 +551,7 @@ Array* vars_array(Shell* restrict shell, Str key, bool clear)
     if (!clear && var->type == V_STR) { // a scalar becomes element 0
         array_set(a, 0, var->val.s);
     }
-    var_put(var, (Var){.type = V_ARRAY, .val.a = a});
+    var_replace(var, (Var){.type = V_ARRAY, .val.a = a});
     return a;
 }
 
@@ -579,7 +680,7 @@ Assoc* vars_assoc_get(Vars* restrict vars, Str key)
 
 Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return NULL;
     }
@@ -594,6 +695,6 @@ Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
     if (!clear && var->type == V_STR) { // a scalar becomes the element "0"
         assoc_set(m, Str_Lit("0"), var->val.s);
     }
-    var_put(var, (Var){.type = V_ASSOC, .val.m = m});
+    var_replace(var, (Var){.type = V_ASSOC, .val.m = m});
     return m;
 }

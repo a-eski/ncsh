@@ -1,7 +1,6 @@
 /* Fuzzes math: $(( )) arithmetic expressions (arith_eval) and test conditions like [ 1 -lt 2 ] (test.c).
  * Nothing is executed. */
 
-#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -17,7 +16,6 @@
 #include "../lib/arena_test_helper.h"
 #include "../lib/shell_test_helper.h"
 
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 

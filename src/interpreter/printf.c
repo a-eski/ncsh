@@ -16,6 +16,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "printf.h"
+#include "word.h"
 
 // the conversions are formatted with snprintf and a spec built from the user's format, checked character by character
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
@@ -179,6 +180,29 @@ static size_t pf_escape(Printf* restrict p, const char* restrict s, bool in_b)
         return 1;
     }
     return 0;
+}
+
+size_t printf_echo_escapes(char* restrict out, Str text, bool* restrict stop, Arena* restrict scratch)
+{
+    Printf p = {.scratch = scratch};
+    for (const char* s = text.value; *s && !p.stop;) {
+        if (*s != '\\') {
+            pf_addc(&p, *s++);
+        }
+        else if (s[1] && strchr("\"'?1234567", s[1])) { // escapes in printf, not in echo
+            pf_add(&p, s, 2);
+            s += 2;
+        }
+        else {
+            ++s;
+            s += pf_escape(&p, s, true);
+        }
+    }
+    *stop = p.stop;
+    if (p.len) {
+        memcpy(out, p.buf, p.len); // an escape is never longer than its text
+    }
+    return p.len;
 }
 
 [[nodiscard]]
@@ -502,7 +526,11 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
     } while (p.next < p.argc && !p.stop);
 
     if (var.value) {
-        vars_set_str(shell, var, (Str){.value = p.buf ? p.buf : "", .length = p.len + 1});
+        Str value = {.value = p.buf ? p.buf : "", .length = p.len + 1};
+        if (!word_attributes(var, &value, shell, scratch)) {
+            return EXIT_FAILURE;
+        }
+        vars_set_str(shell, var, value);
         return p.status;
     }
     size_t written = 0;

@@ -86,6 +86,14 @@ typedef struct {
         V_ASSOC
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
+    struct {
+        bool exported; // export NAME: in the environment of programs, from when it has a value
+        bool hidden;   // local NAME without a value: unset, also when the environment has a value
+        bool nameref;  // declare -n: the value is the name of the variable it stands for
+        bool integer;  // declare -i: what's assigned is evaluated as an expression
+        bool lower;    // declare -l
+        bool upper;    // declare -u
+    } attrs; // stay when the value changes
     size_t capacity; // bytes allocated for a V_STR, += has room to grow
     union {
         Str s;
@@ -101,7 +109,7 @@ typedef struct {
 typedef struct {
     Str name;
     uint64_t hash;
-    Var var; // V_EMPTY when it was unset
+    Var var; // V_EMPTY when it was unset, or has only attributes
 } Var_Entry;
 
 typedef struct {
@@ -149,6 +157,7 @@ typedef struct Shell {
     __pid_t pgid;
 
     bool interactive;   // job control, history, z, and the rc file only in interactive mode
+    bool no_job_control; // interactive without a terminal: ncsh -ic COMMANDS in a pipe
     char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
@@ -159,6 +168,7 @@ typedef struct Shell {
     Str name;            // $0: the script, the name after ncsh -c CMD, or ncsh
     Str* params;         // $1, $2 ...: the arguments of the script, changed by set -- and shift
     size_t params_count; // $#
+    bool params_set;     // set -- replaced them since the function or sourced file they're for started
     void* params_owned;  // the heap block params points into when set -- made them, NULL when they're from elsewhere
     __pid_t pid;         // $$: the shell's pid, also in command substitutions (they're forked copies)
     __pid_t last_bg_pid; // $!: the last background job, 0 when there hasn't been one

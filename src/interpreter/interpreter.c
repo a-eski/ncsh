@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -352,7 +353,12 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
         if (n <= 0) {
             break;
         }
-        len += (size_t)n;
+        size_t end = len + (size_t)n;
+        for (size_t i = len; i < end; ++i) { // without NULs, a value can't have them
+            if (buf[i]) {
+                buf[len++] = buf[i];
+            }
+        }
     }
     close(fds[0]);
 
@@ -395,6 +401,11 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
     }
     // <(cmd): cmd writes to the pipe, the command reads /dev/fd/N. >(cmd): the other way around
     int shell_end = output ? fds[1] : fds[0];
+    int high = fcntl(shell_end, F_DUPFD, 60); // not one that a redirection like exec 3< <(cmd) uses
+    if (high >= 0) {
+        close(shell_end);
+        shell_end = high;
+    }
     int child_end = output ? fds[0] : fds[1];
     if (pid == 0) {
         close(shell_end);

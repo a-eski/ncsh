@@ -12,7 +12,7 @@ scripts and at the prompt**:
 * indexed arrays (done, see "Arrays" below), associative arrays and `mapfile` (done, step 6)
 
 Out of scope unless something changes: readline (ncsh has bestline and its own completion), `bind`/inputrc,
-programmable completion (`complete`/`compgen`), coprocesses, and the locale/multibyte layer.
+programmable completion (`complete`/`compgen`), coprocesses, and locales other than UTF-8 and C.
 
 ncsh's own features stay: autosuggestions, z, the history trie, and the prompt options. Where bash parity means
 changing ncsh syntax (like `$(1 + 1)` math becoming `$((1 + 1))`), parity wins and the change is called out in the
@@ -154,7 +154,7 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   * **Breaking:** `sort | wc -c < file` redirects `wc`, like bash, not the whole line
 - [x] `test` and `[` (`test.c`, POSIX rules by argument count, `-a -o ! ( )`, file tests), and `[[ ]]` with `&&`,
   `||`, `!`, `( )`, `==`/`!=` patterns, `=~`, arithmetic operands for `-eq` and the others
-- [x] `.`/`source`, `eval`, `exec`, `command` (`-v`), `type`, `wait`, `read` (`-r`, `-p`, `IFS=`), `export`
+- [x] `.`/`source`, `eval`, `exec`, `command` (`-v`), `type`, `wait`, `read` (`-a -d -n -N -p -r -s -t -u`, `IFS=`), `export`
 - [x] `NAME=value` before a builtin or function applies only while it runs
 - [x] `set -e` (not in conditions, `&&`/`||` lists, `!`, or `$( )`), `-u`, `-x` (with `PS4`), `-f`, `-C`, `-a`,
   `-o pipefail`, `-o NAME`/`+o NAME`, `set -o` listing
@@ -173,8 +173,7 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 
 - [ ] pattern matching (`strmatch`): `case`, `${x#p}`, `[[ == ]]`, extglob later
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
-- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`. Still to do: `[[ =~ ]]` treats quoted parts
-  of the regex as regex
+- [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`, quoted parts of a `[[ =~ ]]` regex are literal
 - [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
   escapes, the format reused for the remaining arguments
 - [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions

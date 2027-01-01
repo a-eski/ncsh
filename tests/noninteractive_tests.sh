@@ -190,7 +190,44 @@ check "missing script" "" 127 "$NCSH" /nonexistent/script.sh
 check_stderr "missing script message" "No such file or directory" "$NCSH" /nonexistent/script.sh
 check "directory as script" "" 126 "$NCSH" "$TMP"
 check "-c without argument" "" 2 "$NCSH" -c
-check "invalid option" "" 2 "$NCSH" -x
+check "invalid option" "" 2 "$NCSH" -Z
+check "invalid option with others" "" 2 "$NCSH" -eZ -c 'echo no'
+
+# options of the shell, alone and combined
+check "-e" "a" 1 "$NCSH" -e -c 'echo a; false; echo b'
+check "-ec" "a" 1 "$NCSH" -ec 'echo a; false; echo b'
+check "-c with options after it" "a x" 1 "$NCSH" -c -e 'echo a $1; false; echo b' name x
+check "-x" "a" 0 "$NCSH" -xc 'echo a'
+check_stderr "-x traces" "+ echo a" "$NCSH" -x -c 'echo a'
+check "-euo pipefail" "" 1 "$NCSH" -euo pipefail -c 'false | true; echo no'
+check "+e" "b" 0 "$NCSH" -e +e -c 'false; echo b'
+check "-o without a name" "" 2 "$NCSH" -o nope -c 'echo no'
+check "-s with arguments" "2 b" 0 bash -c "echo 'echo \$# \$2' | \"$NCSH\" -s a b"
+printf 'echo $1; false; echo no\n' > options.sh
+check "options before a script" "arg" 1 "$NCSH" -e options.sh arg
+check "builtin that can't write its output" "after 1" 0 "$NCSH" -c 'help > /dev/full; echo after $?'
+check "echo that can't write its output" "after 1" 0 "$NCSH" -c 'echo x > /dev/full; echo after $?'
+
+# login and interactive shells. HOME is a folder of the test, without a terminal
+mkdir -p login/.config/ncsh
+touch login/.hushlogin # no login banner from /etc/profile
+printf 'PROFILE=home\necho profile\n' > login/.profile
+printf 'alias hi="echo from rc"\nRC=rc\nhelp > /dev/full\nRC2=$RC2+\n' > login/.config/ncsh/ncshrc
+in_home() { env -u XDG_CONFIG_HOME HOME="$TMP/login" "$@"; }
+check "-l reads ~/.profile" $'profile\nhome' 0 in_home "$NCSH" -lc 'echo $PROFILE$RC'
+check "--login" $'profile\nhome' 0 in_home "$NCSH" --login -c 'echo $PROFILE'
+check "a login shell by its name" $'profile\nhome' 0 in_home bash -c "echo 'echo \$PROFILE' | exec -a -ncsh \"$NCSH\""
+check "--noprofile" "[]" 0 in_home "$NCSH" -l --noprofile -c 'echo "[$PROFILE]"'
+check "-i reads ncshrc, a failing builtin in it doesn't end it" $'from rc\nrc+' 0 in_home "$NCSH" -ic 'hi; echo $RC$RC2'
+check "--norc" "[]" 0 in_home "$NCSH" -i --norc -c 'echo "[$RC]"'
+check "-ilc" $'profile\nhomerc 3' 3 in_home "$NCSH" -ilc 'echo $PROFILE$RC 3; exit 3'
+check "-i from a pipe" $'from rc\nx' 0 in_home bash -c "printf 'hi\necho x\n' | \"$NCSH\" -i"
+check "-i without job control" $'1\nyes' 0 in_home "$NCSH" --norc -ic 'sleep 0.1 | false; echo $?; case $- in *m*) echo no;; *i*) echo yes;; esac'
+check "no profile or ncshrc otherwise" "[]" 0 in_home "$NCSH" -c 'echo "[$PROFILE$RC]"'
+printf 'if true; then\n' > login/.profile
+check "a profile with a syntax error" "on" 0 in_home "$NCSH" -lc 'echo on'
+printf 'PATH+=":$HOME/a"\nPATH+="$HOME/b"\nPATH+=/old/c\nPATH+=~/d\n' > login/.config/ncsh/ncshrc
+check "PATH+= in ncshrc" "$TMP/login/a:$TMP/login/b:/old/c:$TMP/login/d" 0 in_home "$NCSH" -ic 'echo ${PATH#"'"$PATH"':"}'
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
 

@@ -61,6 +61,27 @@ Str* word_expand_heredoc(Str body, Shell* restrict shell, Arena* restrict scratc
 [[nodiscard]]
 Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratch);
 
+/* word_expand_regex
+ * Expand word into an extended regular expression: quoted characters match themselves ([[ =~ ]]).
+ * Returns: the expression (allocated in scratch), or NULL when expansion failed.
+ */
+[[nodiscard]]
+Str* word_expand_regex(Str word, Shell* restrict shell, Arena* restrict scratch);
+
+/* word_is_utf8
+ * Whether characters can have more than one byte, in the locale LC_ALL, LC_CTYPE and LANG name.
+ */
+[[nodiscard]]
+bool word_is_utf8(Shell* restrict shell);
+
+/* word_attributes
+ * Change value to what the variable named name stores when it's assigned: a number with declare -i, in lower or upper
+ * case with -l and -u. Changes nothing for other variables.
+ * Returns: false when it isn't a valid expression (the error was printed).
+ */
+[[nodiscard]]
+bool word_attributes(Str name, Str* restrict value, Shell* restrict shell, Arena* restrict scratch);
+
 /* word_arith
  * (( expr )): expand expr like in double quotes ($X, $(cmd)), then evaluate it (arith.h).
  * Returns: false on an error (printed). Otherwise the value is in out.

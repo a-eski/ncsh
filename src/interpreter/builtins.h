@@ -24,3 +24,13 @@ const char* builtins_name(size_t i);
  */
 bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch,
                   int* restrict status);
+
+/* builtins_set_option, builtins_set_letter
+ * set -o NAME and set -e, or the opposite when on is false. Also for the shell's own options (ncsh -eo pipefail).
+ * Returns: false when there's no such option.
+ */
+[[nodiscard]]
+bool builtins_set_option(Shell* restrict shell, const char* restrict name, bool on);
+
+[[nodiscard]]
+bool builtins_set_letter(Shell* restrict shell, char letter, bool on);

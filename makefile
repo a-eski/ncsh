@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/history.o obj/complete.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/history.o obj/complete.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -279,14 +279,14 @@ bact:
 
 # Run lexer tests
 test_lex:
-	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./tests/interpreter/lex_tests.c -o ./bin/lex_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./tests/interpreter/lex_tests.c -o ./bin/lex_tests
 	./bin/lex_tests
 tlx:
 	make test_lex
 
 # Run script tests (splitting scripts into commands for noninteractive mode)
 test_script:
-	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/script.c ./tests/interpreter/script_tests.c -o ./bin/script_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/interpreter/parse.c ./src/interpreter/script.c ./tests/interpreter/script_tests.c -o ./bin/script_tests
 	./bin/script_tests
 tsc:
 	make test_script
@@ -310,7 +310,7 @@ tcmp:
 fuzz_script:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/script_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./src/interpreter/script.c -o ./bin/script_fuzz
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/script_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/interpreter/parse.c ./src/interpreter/script.c -o ./bin/script_fuzz
 	./bin/script_fuzz $(CURDIR)/tests/fuzz/corpus/script/ -artifact_prefix=$(CURDIR)/ -detect_leaks=0 -rss_limit_mb=4096 $(FUZZ_ARGS)
 fsc:
 	make fuzz_script
@@ -318,7 +318,7 @@ fsc:
 fuzz_lex:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) ./tests/fuzz/lex_fuzzing.c ./src/arena.c ./src/interpreter/lex.c -o ./bin/lex_fuzz
+	clang-19 $(STD) $(fuzz_flags) ./tests/fuzz/lex_fuzzing.c ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c -o ./bin/lex_fuzz
 	./bin/lex_fuzz LEXER_CORPUS/ -detect_leaks=0 -rss_limit_mb=4096 $(FUZZ_ARGS)
 fp:
 	make fuzz_lex
@@ -326,14 +326,14 @@ fp:
 # Run parser tests
 .PHONY: test_parse
 test_parse:
-	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
 	./bin/parse_tests
 .PHONY: tp
 tp:
 	make test_parse
 
 bench_parse:
-	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/interpreter/parse.c ./tests/interpreter/parse_tests.c -o ./bin/parse_tests
 	hyperfine --warmup 1000 --shell=none './bin/parse_tests'
 bp:
 	make bench_parse
@@ -460,7 +460,7 @@ tc:
 fuzz_parse:
 	chmod +x ./create_corpus_dirs.sh
 	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/parse_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/parse.c -o ./bin/parse_fuzz
+	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/parse_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/interpreter/parse.c -o ./bin/parse_fuzz
 	./bin/parse_fuzz INTERPRETER_CORPUS/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
 fpa:
 	make fuzz_parse
@@ -483,7 +483,7 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/io/hashset.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:

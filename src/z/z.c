@@ -262,7 +262,7 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
 
     if (!file || feof(file) || ferror(file)) {
         tty_perror("z: z database file could not be found or opened");
-        tty_writeln(Z_CREATING_DB_FILE_MESSAGE, sizeof(Z_CREATING_DB_FILE_MESSAGE) - 1);
+        tty_fwriteln(stderr, Z_CREATING_DB_FILE_MESSAGE, sizeof(Z_CREATING_DB_FILE_MESSAGE) - 1);
 
         file = fopen(db->database_file, "wb");
 
@@ -273,7 +273,7 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
             }
         }
         else {
-            tty_writeln(Z_CREATED_DB_FILE, sizeof(Z_CREATED_DB_FILE) - 1);
+            tty_fwriteln(stderr, Z_CREATED_DB_FILE, sizeof(Z_CREATED_DB_FILE) - 1);
         }
 
         if (file) {
@@ -290,12 +290,12 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
         return Z_SUCCESS;
     }
     if (!number_of_entries) {
-        tty_writeln(Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fwriteln(stderr, Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
         fclose(file);
         return Z_SUCCESS;
     }
     else if (!bytes_read || ferror(file) || feof(file)) {
-        tty_writeln(Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fwriteln(stderr, Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
         fclose(file);
         return Z_SUCCESS;
     }

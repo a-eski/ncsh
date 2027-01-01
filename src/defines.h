@@ -45,7 +45,6 @@
 /* Global failures
  * Failures the system cannot recover from so the shell terminates.
  */
-#define FAILURE_BUILTIN_WRITE 1
 #define FAILURE_BUILTIN_FILE 2
 
 // clang-format on

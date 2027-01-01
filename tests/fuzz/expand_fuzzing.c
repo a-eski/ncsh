@@ -2,7 +2,6 @@
  * here-documents, case patterns, for lists, [[ ]] operands, arithmetic) is expanded.
  * Nothing is executed: the input would run as shell commands, and fuzz builds turn command substitution off. */
 
-#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -19,7 +18,6 @@
 #include "../lib/shell_test_helper.h"
 
 // globals the interpreter expects (normally defined in main.c)
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 

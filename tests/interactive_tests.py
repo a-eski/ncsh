@@ -547,6 +547,65 @@ def completion_tests():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def terminal_tests():
+    """What builtins and startup options do with the terminal."""
+    home = tempfile.mkdtemp(prefix="ncsh-terminal-")
+    sh = Shell(home)
+    try:
+        sh.send("mkdir -p from to")
+        check("z updates PWD and OLDPWD", sh.send("cd from; z ../to; echo \"${PWD##*/} ${OLDPWD##*/}\"; cd .."), "to from")
+        check("a builtin that can't write keeps the shell", sh.send("help > /dev/full; echo still $?"), "still 1")
+
+        def typed_to(line, keys):
+            sh.drain()
+            os.write(sh.fd, line.encode() + b"\r")
+            time.sleep(0.3)
+            sh.drain()
+            os.write(sh.fd, keys)
+            return sh.read_until(lambda t: PROMPT in t, 3)
+
+        check("read -s doesn't show what's typed", typed_to("read -s x", b"hidden\r"), PROMPT, absent=("hidden",))
+        check("read -s", sh.send("echo \"got $x\""), "got hidden")
+        check("read -n 1 doesn't wait for Enter", typed_to("read -n 1 x; echo \"got [$x]\"", b"q"), "got [q]")
+        check("read -d", typed_to("read -d ';' x; echo \"got [$x]\"", b"a b;"), "got [a b]")
+        check("Ctrl-D in read -n", typed_to("read -n 5 x; echo \"got [$x] $?\"", b"ab\x04"), "got [ab] 1")
+        check("read -t at a terminal", typed_to("read -t 0.5 x; echo \"got $?\"", b""), "got 142")
+        check("Ctrl-C in read -s", typed_to("read -s x", b"\x03") + sh.send("echo $?; stty -a | grep -o ' -echo '"), "130",
+              absent=(" -echo \r",))
+
+        check("ncsh -ic", sh.send(f"{NCSH} -ic 'echo $-; sleep 0.1 | cat; echo in $?'; echo out $?"), "hi", "mBc", "in 0",
+              "out 0")
+        check("the terminal after ncsh -ic", sh.send("cat < /dev/tty & sleep 0.3; kill %1; echo back"), "back")
+
+        out = sh.send("echo $(case a in", wait_for=CONTINUATION)
+        out += sh.send("a) echo hit;; # it's )", wait_for=CONTINUATION)
+        check("continuation of a case in $( )", out + sh.send("esac)"), "hit")
+        out = sh.send("a=(1 # one )", wait_for=CONTINUATION)
+        check("continuation of an array with a comment", out + sh.send("2); echo ${#a[@]}"), "2")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+    # a signal that ends a script in read -s: the terminal shows what's typed again
+    pid, fd = pty.fork()
+    if pid == 0:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)  # ignored when the tests run in the background: it would stay so
+        os.execv(NCSH, ["ncsh", "-c", "read -s x"])
+    end = time.time() + 5
+    while (during := termios.tcgetattr(fd)[3] & termios.ECHO) and time.time() < end:
+        time.sleep(0.02)
+    os.kill(pid, signal.SIGINT)
+    while not (ended := os.waitpid(pid, os.WNOHANG))[0] and time.time() < end:
+        time.sleep(0.02)
+    if not ended[0]:
+        os.kill(pid, signal.SIGKILL)
+        ended = os.waitpid(pid, 0)
+    status = ended[1]
+    after = termios.tcgetattr(fd)[3] & termios.ECHO
+    os.close(fd)
+    check("read -s in a script that's interrupted", f"{bool(during)} {bool(after)} {os.WTERMSIG(status)}", "False True 2")
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -652,7 +711,8 @@ def main():
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
-        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests)]:
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests,
+                                               terminal_tests)]:
             result.result()
     ctrl_c_tests()
 
