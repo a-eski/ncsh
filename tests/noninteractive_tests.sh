@@ -164,6 +164,20 @@ check "long construct" "$(for n in $(seq 1 300); do printf 'w%s ' "$n"; done | s
 check "long while loop" "20000" 0 "$NCSH" -c 'i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; echo $i'
 check "long for loop" "200010000" 0 "$NCSH" -c 'n=0; for i in $(seq 20000); do n=$((n + i)); done; echo $n'
 
+# values larger than the 16 MB the arenas had
+check "20 MB value" "20000000" 0 "$NCSH" -c 'x=$(head -c 20000000 /dev/zero | tr "\0" a); echo ${#x}'
+
+# what a loop replaces is freed: the leak checker of the debug build fails these otherwise (exit status 23)
+big='x=$(head -c 10000 /dev/zero | tr "\0" a)'
+check "values are freed" "10002" 0 "$NCSH" -c "$big; for i in {1..20}; do y=\$x\$i; done; echo \${#y}"
+check "array elements are freed" "10002 1" 0 "$NCSH" -c "$big; for i in {1..20}; do a[1]=\$x\$i; b=(\$x); done; echo \${#a[1]} \${#b[@]}"
+check "associative array values are freed" "10002" 0 "$NCSH" -c "$big; declare -A m; for i in {1..20}; do m[k]=\$x\$i; done; echo \${#m[k]}"
+check "locals are freed" "out" 0 "$NCSH" -c "$big; f() { local y=\$x z; z=\$y; }; y=out; for i in {1..20}; do f; done; echo \$y"
+check "exported locals are freed" "out out" 0 "$NCSH" -c "$big; export y=out; f() { local y=\$x; }; for i in {1..20}; do f; y=2 true; done; echo \$y \$(printenv y)"
+check "prefix assignments are freed" "out" 0 "$NCSH" -c "$big; y=out; for i in {1..20}; do y=\$x true; done; echo \$y"
+check "positional parameters are freed" "2 10000" 0 "$NCSH" -c "$big; for i in {1..20}; do set -- b \"\$x\"; done; echo \$# \${#2}"
+check "positional parameters of a function are freed" "1 q" 0 "$NCSH" -c "$big; f() { set -- \"\$x\"; shift; set -- \"\$x\"; }; set -- q; for i in {1..20}; do f 1; done; echo \$# \$1"
+
 # many commands
 seq 1 500 | sed 's/^/echo /' > many.sh
 check "many commands" "$(seq 1 500)" 0 "$NCSH" many.sh
@@ -179,6 +193,12 @@ check "-c without argument" "" 2 "$NCSH" -c
 check "invalid option" "" 2 "$NCSH" -x
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
+
+# environment: any number of variables (the table was fixed at 128 and a full one hung the shell)
+many_vars=()
+for ((i = 0; i < 1000; i++)); do many_vars+=("MANY_$i=v$i"); done
+check "1000 environment variables" "v0 v999" 0 env "${many_vars[@]}" timeout 10 "$NCSH" -c 'echo $MANY_0 $MANY_999'
+check "unset of many names" "done" 0 timeout 10 "$NCSH" -c 'unset $(seq -f "NAME_%g" 300); echo done'
 
 # unicode escapes: UTF-8 whatever the locale, so not compared with bash
 check "\$'\\u' escape" "c3 a9" 0 "$NCSH" -c "printf %s \$'\\u00e9' | od -An -tx1 | tr -s ' ' | sed 's/^ //'"

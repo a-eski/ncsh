@@ -11,7 +11,7 @@
 #define RC_FILE "ncshrc"
 
 #ifdef NCSH_HISTORY_TEST
-#define NCSH_HISTORY_FILE "ncsh_history_test"
+#define NCSH_HISTORY_FILE ".ncsh_history_test" // hidden: tests count the files that ls prints
 #else
 #define NCSH_HISTORY_FILE "/ncsh_history"
 #endif

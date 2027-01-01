@@ -7,7 +7,7 @@ The goal is to build a shell with modern features and experience and as close to
 ## Features
 
 * Autocompletions as you type: autocompletions based on history and weight.
-* Ctrl+A or Tab shows all autocompletions: view available options by pressing tab and cycle through with up/down keys and select with enter.
+* Tab completes commands, paths and variables, with a list to choose from.
 * History: command history tracked and can be cycled through using up/down keys.
 * Manipulate input: home, end, CTRL+W to delete word, CTRL+U to delete line, etc.
 * z: a native autojump/z-oxide/z command builtin.
@@ -21,9 +21,10 @@ A lot of controls will feel familar to GNU readline applications like Bash.
 * Up/down arrow keys move through your history
 * home/end go to start and end of the line
 * Ctrl+W deletes a word, Ctrl+U deletes the entire line
-* If an autocompletion is visible and you are at the end of the line, right arrow will complete the autocompletion. Will add functionality to be able to switch this to tab
+* If an autocompletion is visible and you are at the end of the line, right arrow or end (Ctrl+F, Ctrl+E) accepts it, and Ctrl+right (Alt+F) accepts its next word.
 * Backspace and delete work as expected.
-* Tab will show you all possible completions for your current input. Use up and down arrow to scroll through, then enter to select the completion.
+* Tab completes the command, path or variable at the cursor. When there are several, a list opens below the line: tab, shift+tab and the arrow keys choose, enter keeps the choice (press it again to run the line), escape closes the list. Typing goes on from the choice.
+* With `NCSH_TAB=accept` in ncshrc, a single tab does what the right arrow does (accepts the autocompletion or moves the cursor), and two in quick succession do what tab does otherwise.
 
 ### History
 
@@ -59,6 +60,8 @@ history count
 # remove all duplicates from history
 history clean
 ```
+
+Commands are added to the history file as they're run, so sessions that are open at the same time (ncsh and ncsh-bash) don't overwrite each other's. A session sees the commands of others when it starts, or after `history clean` or `history rm`. When the file gets larger than 512 KB the last 1024 commands are kept. Commands that can't be saved as one line, like those with a here-document, aren't in the file.
 
 ### z? What is z?
 
@@ -186,7 +189,8 @@ ncsh < script.sh                   # run a script from stdin
 * Associative arrays (`declare -A`), `mapfile`/`readarray`, and process substitution (`<(cmd)`, `>(cmd)`) work like
   bash.
 
-Known limitations (see [BASH_PARITY.md](BASH_PARITY.md)): extglob, and quoted parts of a `[[ =~ ]]` regex.
+Known limitations: extglob, and quoted parts of a `[[ =~ ]]` regex (see [BASH_PARITY.md](BASH_PARITY.md)), and the bugs in
+[development/KNOWN_ISSUES.md](development/KNOWN_ISSUES.md).
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.
 Redirections belong to the command they're written on, like bash: `sort | wc -c < file` redirects `wc`.
@@ -225,6 +229,8 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
 
 ncsh-bash brings ncsh's line editor (ghost text autocompletions from your history), ncsh history, and z to bash, so you can keep bash as your shell.
 
+[ncsh-bash.md](ncsh-bash.md) is the setup guide. In short:
+
 ``` sh
 make ncsh_bash
 sudo make install_bash
@@ -234,13 +240,17 @@ eval "$(ncsh-bash init bash)"
 ```
 
 What you get:
-* Ghost text autocompletions while typing, from ncsh history. Tab accepts the suggestion.
-* Tab completion for commands (PATH, functions, aliases, builtins) and paths when there is no suggestion.
+* Ghost text autocompletions while typing, from ncsh history. Right arrow or end accepts the suggestion, Ctrl+right only its next word.
+* Tab completion: commands (PATH, functions, aliases, builtins), variables, paths, and bash's own completions for each command, like git branches and options. Ctrl-C ends one that takes too long. Several are shown in a list below the line, like in ncsh.
 * Up/down arrow and Ctrl-R search over ncsh history. History is shared with ncsh.
 * z, using the same z database as ncsh.
+* Pasted text is inserted as it is, and runs when you press Enter.
+* Ctrl-Left and Ctrl-Right move by word, Alt-. inserts the last argument of the previous command (again for older ones).
+* Commands are added to bash's history file as they're run, so they're kept when the terminal is closed.
 
 Options:
 * `NCSH_BASH_NO_READLINE=1` (set before the eval line): only add z, keep bash's own line editor.
+* `NCSH_TAB=accept` (at any time, usually in `~/.bashrc`): a single tab does what the right arrow does, two in quick succession complete.
 * `NCSH_BASH_DISABLE=1` (at any time): switch to bash's own line editor, `unset NCSH_BASH_DISABLE` to switch back.
 
 How it works: bash's line editor can't draw ghost text, so a read/eval loop runs from `PROMPT_COMMAND`.
@@ -249,10 +259,10 @@ Unfinished commands (open quotes, `if` without `fi`, heredocs) are detected with
 
 Limitations:
 * Requires bash 4.4+.
-* bash programmable completions (like git branch completion) aren't available, completions come from ncsh.
 * Multiline commands are kept in bash history but not in ncsh history (it stores one command per line).
 * Tools that hook bash's DEBUG trap to detect when a command starts (bash-preexec, atuin) also see the loop's own commands.
-* Background jobs that finish while a foreground command runs aren't reported.
+* A job that `wait` ended on the same line that started it, like `sleep 1 & wait`, has no `Done` line before bash 5.3.
+* `$_` keeps its earlier value when Ctrl-C or Ctrl-Z ends a command.
 
 ## Running tests
 
@@ -269,8 +279,6 @@ Please see COMPILE.md.
 
 ### Long-term
 
-* Incorporate traditional tab autocompletions
-* Adjust current implementation of tab 'show all' autocompletions
 * More rc file configurations
 * More compile-time configurations
 * Frecency-based autocomplete

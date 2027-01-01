@@ -249,6 +249,11 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
         tty_fprintln(stderr, "ncsh: warning: here-document delimited by end-of-file");
     }
 
+    if (shell->before_run) {
+        void (*before_run)(Shell* restrict, Arena) = shell->before_run;
+        shell->before_run = NULL; // not for what the command itself runs (eval, source)
+        before_run(shell, scratch);
+    }
     return exec_run(parsed.root, shell, scratch);
 }
 

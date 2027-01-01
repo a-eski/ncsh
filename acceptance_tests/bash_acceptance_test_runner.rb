@@ -29,7 +29,8 @@ def setup_home
     PS1='#{PROMPT}'
     PS2='#{CONTINUATION_PROMPT}'
     HISTFILE=#{home}/.bash_history
-    PROMPT_COMMAND='LAST_STATUS=$?'
+    prompt_hook() { LAST_STATUS=$?; [[ -n $RUN_IN_HOOK ]] && /bin/true; return $LAST_STATUS; }
+    PROMPT_COMMAND=prompt_hook
     eval "$(#{NCSH_BASH} init bash)"
   RC
   home
@@ -68,7 +69,7 @@ def ghost_text_test
   # ghost text from ncsh history after the cursor
   @tty.assert_row(0, "#{PROMPT}echo hello world")
   @tty.assert_cursor_position(PROMPT.length + 2, 0)
-  @tty.send_keys(TTYtest::TAB) # accept
+  @tty.send_right_arrow # accept
   @tty.assert_cursor_position(PROMPT.length + 'echo hello world'.length, 0)
   @tty.send_return
   @tty.assert_row(1, 'hello world')
@@ -104,6 +105,19 @@ def exit_status_test
   run('echo "status=$? prompt_command_saw=$LAST_STATUS"')
   @tty.assert_row(2, 'status=1 prompt_command_saw=1')
   test_passed('exit status and PROMPT_COMMAND')
+end
+
+# a program run by another PROMPT_COMMAND (zoxide's hook after cd) isn't reported as a finished job
+def prompt_command_program_test
+  reset
+  run('RUN_IN_HOOK=1')
+  @tty.assert_row(1, PROMPT.strip)
+  run('echo hooked')
+  @tty.assert_row(2, 'hooked')
+  @tty.assert_row(3, PROMPT.strip)
+  run('RUN_IN_HOOK=')
+  @tty.assert_row(4, PROMPT.strip)
+  test_passed('program in PROMPT_COMMAND')
 end
 
 def ctrl_c_test
@@ -185,6 +199,72 @@ def tab_completion_test
   test_passed('tab completion')
 end
 
+def completion_list_test
+  run('mkdir list; cd list; touch f_{100..163}_with_a_long_name.txt f_dir; rm f_dir; mkdir f_dir')
+  reset
+  @tty.send_keys_one_at_a_time('ls f')
+  @tty.send_keys(TTYtest::TAB)
+  @tty.assert_row(0, "#{PROMPT}ls f_")
+  @tty.assert_row_starts_with(1, 'f_100_with_a_long_name.txt  f_101_with_a_long_name.txt  f_102')
+  @tty.assert_row_starts_with(8, 'f_128_with_a_long_name.txt')
+  @tty.assert_row(9, 'rows 1-8 of 17')
+  @tty.assert_row(10, '')
+  @tty.assert_cursor_position(PROMPT.length + 5, 0)
+
+  @tty.send_down_arrows(10) # scrolls
+  @tty.assert_row(0, "#{PROMPT}ls f_136_with_a_long_name.txt")
+  @tty.assert_row_starts_with(1, 'f_108_with_a_long_name.txt')
+  @tty.assert_row_starts_with(8, 'f_136_with_a_long_name.txt')
+  @tty.assert_row(9, 'rows 3-10 of 17')
+  @tty.send_up_arrows(10) # to the last row
+  @tty.assert_row(8, 'f_dir/')
+  @tty.assert_row(9, 'rows 10-17 of 17')
+
+  @tty.send_keys(TTYtest::ESCAPE)
+  @tty.assert_row(0, "#{PROMPT}ls f_")
+  @tty.assert_row(1, '')
+  @tty.assert_row(9, '')
+  @tty.assert_cursor_position(PROMPT.length + 5, 0)
+  @tty.send_keys(TTYtest::CTRLU)
+
+  # at the bottom of the screen it scrolls up to make room
+  run('clear; seq 60')
+  @tty.assert_row(39, PROMPT.strip)
+  @tty.send_keys_one_at_a_time('ls f_')
+  @tty.send_keys(TTYtest::TAB)
+  @tty.assert_row(29, '60')
+  @tty.assert_row(30, "#{PROMPT}ls f_")
+  @tty.assert_row(39, 'rows 1-8 of 17')
+  @tty.assert_cursor_position(PROMPT.length + 5, 30)
+  @tty.send_keys(TTYtest::TAB)
+  @tty.assert_row(30, "#{PROMPT}ls f_100_with_a_long_name.txt")
+  @tty.send_return # keeps the choice
+  @tty.assert_row(31, '')
+  @tty.assert_row(30, "#{PROMPT}ls f_100_with_a_long_name.txt")
+  @tty.send_return
+  @tty.assert_row(31, 'f_100_with_a_long_name.txt')
+
+  # a line that's longer than the screen is wide, and one that ends at its edge
+  [[114, 'f_', 2], [112, '', 0]].each do |count, second_row, cursor|
+    reset
+    @tty.send_keys("ls #{'x' * count} f_")
+    @tty.send_keys(TTYtest::TAB)
+    @tty.assert_row(1, second_row)
+    @tty.assert_row_starts_with(2, 'f_100_with_a_long_name.txt')
+    @tty.assert_cursor_position(cursor, 1)
+    @tty.send_down_arrows(10)
+    @tty.assert_row_starts_with(2, 'f_108_with_a_long_name.txt')
+    @tty.assert_row(10, 'rows 3-10 of 17')
+    @tty.send_keys(TTYtest::ESCAPE)
+    @tty.assert_row(2, '')
+    @tty.assert_cursor_position(cursor, 1)
+    @tty.assert_row_starts_with(0, "#{PROMPT}ls xxx")
+    @tty.send_keys(TTYtest::CTRLU)
+  end
+  run('cd ..; rm -r list')
+  test_passed('completion list')
+end
+
 def z_test
   reset
   run('z projects && z deep_project && pwd')
@@ -256,10 +336,12 @@ begin
   history_added_during_session_test
   shell_state_test
   exit_status_test
+  prompt_command_program_test
   ctrl_c_test
   ctrl_z_test
   multiline_test
   tab_completion_test
+  completion_list_test
   z_test
   history_expansion_test
   disable_test

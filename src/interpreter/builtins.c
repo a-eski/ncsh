@@ -310,16 +310,12 @@ static int builtins_history(Str* restrict strs)
     if (args && args[1].value && !args[2].value) {
         // history add
         if (estrcmp(*args, Str_Lit(NCSH_HISTORY_ADD))) {
-            return bestlineHistoryAdd(args[1].value) == EXIT_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE_CONTINUE;
+            return bestlineHistoryAddSave(args[1].value);
         }
         // history rm/remove
         else if (estrcmp(*args, Str_Lit(NCSH_HISTORY_RM)) ||
                  estrcmp(*args, Str_Lit(NCSH_HISTORY_REMOVE))) {
-            if (args[1].length > INT_MAX) {
-                tty_print("ncsh history: unable to remove entry, length was too long for conversion.\n");
-                return EXIT_FAILURE_CONTINUE;
-            }
-            return bestlineHistoryRemove(args[1].value, (int)args[1].length);
+            return bestlineHistoryRemove(args[1].value);
         }
     }
 
@@ -974,15 +970,15 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
             }
             Assoc* m = vars_assoc_get(shell->vars, name);
             if (m) { // unset 'm[key]': the key as it is
-                assoc_unset(m, sub, &shell->arena);
+                assoc_unset(m, sub);
                 continue;
             }
-            Array* arr = vars_array_get(shell->vars, name);
             int64_t idx;
             if (!word_arith(sub, shell, scratch, &idx)) {
                 status = EXIT_FAILURE;
                 continue;
             }
+            Array* arr = vars_array_get(shell->vars, name);
             if (arr) {
                 if (idx < 0) {
                     idx += array_max(arr) + 1;
@@ -998,7 +994,7 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
             status = EXIT_FAILURE;
             continue;
         }
-        Str* val = env_add_or_get(shell->env, *args);
+        Str* val = env_get(shell->env, *args);
         if (val && val->value) {
             val->value = NULL;
             val->length = 0;
@@ -1088,17 +1084,15 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
 static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     if (argc < 2) {
-        for (size_t k = 0; k < var_size; ++k) {
-            Var* var = &shell->vars->vals[k];
-            if (!shell->vars->keys[k].value || var->type == V_EMPTY) {
+        for (size_t k = 0; k < shell->vars->capacity; ++k) {
+            Var_Entry* entry = shell->vars->slots[k];
+            if (!entry || entry->var.type == V_EMPTY) {
                 continue;
             }
-            if (var->type == V_NUM) {
-                tty_dprint(vm_output_fd, "%s=%d\n", shell->vars->keys[k].value, var->val.n.value.i);
-            }
-            else if (var->type == V_ASSOC) { // name=([key]="value" )
+            Var* var = &entry->var;
+            if (var->type == V_ASSOC) { // name=([key]="value" )
                 Assoc* m = var->val.m;
-                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
                 for (size_t e = 0; e < m->count; ++e) {
                     tty_dprint(vm_output_fd, "[%s]=\"%s\" ", m->keys[e].value, m->vals[e].value);
                 }
@@ -1106,14 +1100,14 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
             }
             else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
                 Array* arr = var->val.a;
-                tty_dprint(vm_output_fd, "%s=(", shell->vars->keys[k].value);
+                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
                 for (size_t e = 0; e < arr->count; ++e) {
                     tty_dprint(vm_output_fd, "%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
                 }
                 tty_dprint(vm_output_fd, ")\n");
             }
             else {
-                tty_dprint(vm_output_fd, "%s=%s\n", shell->vars->keys[k].value, var->val.s.value);
+                tty_dprint(vm_output_fd, "%s=%s\n", entry->name.value, var->val.s.value);
             }
         }
         return EXIT_SUCCESS;
@@ -1179,10 +1173,23 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
     }
 
     size_t count = argc > i ? argc - i : 0;
-    Str* new_params = count ? arena_malloc(&shell->arena, count, Str) : NULL;
-    for (size_t k = 0; k < count; ++k) {
-        new_params[k] = *estrdup(&argv[i + k], &shell->arena);
+    // one block for the list and the text it points to. Freed by the next set --, or when the function it ran in returns
+    Str* new_params = NULL;
+    if (count) {
+        size_t text_len = 0;
+        for (size_t k = 0; k < count; ++k) {
+            text_len += argv[i + k].length;
+        }
+        new_params = heap_malloc__(1, count * sizeof(Str) + text_len);
+        char* text = (char*)(new_params + count);
+        for (size_t k = 0; k < count; ++k) {
+            memcpy(text, argv[i + k].value, argv[i + k].length - 1);
+            new_params[k] = (Str){.value = text, .length = argv[i + k].length};
+            text += argv[i + k].length;
+        }
     }
+    free(shell->params_owned);
+    shell->params_owned = new_params;
     shell->params = new_params;
     shell->params_count = count;
     return EXIT_SUCCESS;
@@ -1213,6 +1220,15 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
 #define BUILTINS_INTERACTIVE_ONLY_MESSAGE "ncsh: %s: only available in interactive mode"
 
 static const char* builtins_extra[] = {Z, NCSH_HISTORY, NCSH_ALIAS, "set", "shift", NCSH_UNSET};
+
+const char* builtins_name(size_t i)
+{
+    constexpr size_t extra_count = sizeof(builtins_extra) / sizeof(builtins_extra[0]);
+    if (i < extra_count) {
+        return builtins_extra[i];
+    }
+    return i - extra_count < builtins_count ? builtins[i - extra_count].str.value : NULL;
+}
 
 bool builtins_is(Str name)
 {

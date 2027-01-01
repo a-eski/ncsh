@@ -12,6 +12,12 @@
 [[nodiscard]]
 bool builtins_is(Str name);
 
+/* builtins_name
+ * Returns: the name of builtin number i, also of a disabled one. NULL when there are fewer.
+ */
+[[nodiscard]]
+const char* builtins_name(size_t i);
+
 /* builtins_run
  * Run argv (argc words, NULL terminated) when argv[0] is a builtin, setting status.
  * Returns: false when it isn't a builtin.

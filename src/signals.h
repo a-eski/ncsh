@@ -14,11 +14,20 @@
 extern sig_atomic_t vm_child_pid;
 extern volatile int sigwinch_caught;
 
+/* shell_interrupted: set by Ctrl-C while the interactive shell runs a command line, the rest of the line doesn't run.
+ * Defined and cleared in exec.c.
+ */
+extern volatile sig_atomic_t shell_interrupted;
+
 static void signal_handler(int sig, [[maybe_unused]] siginfo_t* info, [[maybe_unused]] void* context)
 {
     if (sig == SIGWINCH) {
         sigwinch_caught = 1;
         return;
+    }
+
+    if (sig == SIGINT) {
+        shell_interrupted = 1;
     }
 
     if (sig == SIGINT || sig == SIGQUIT || sig == SIGTERM) {

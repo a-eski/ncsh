@@ -331,12 +331,7 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
         return v != NULL;
     }
     if (var) {
-        if (var->type == V_NUM) {
-            *value = *numtostr(var->val.n, ctx->scratch);
-        }
-        else {
-            *value = var->val.s;
-        }
+        *value = var->val.s;
         return true;
     }
 
@@ -771,6 +766,7 @@ typedef struct {
     size_t count;
     int64_t* idx;  // the array's indices for ${a[@]}, NULL for $@
     Str* keys;     // an associative array's keys for ${m[@]}
+    bool scalar;   // ${x[@]} of a variable that isn't an array: values is a copy of its value
     bool has_sub;  // ${a[i]}
     int64_t sub;
     bool has_key;  // ${m[key]}
@@ -785,9 +781,14 @@ static Array* array_lookup(Wctx* restrict ctx, const char* restrict name, size_t
 {
     Shell* sh = ctx->sh;
     if (n == 10 && !memcmp(name, "PIPESTATUS", 10)) {
+        // temporary, in scratch: only read, array_set is for the shell's own arrays on the heap
         Array* a = arena_malloc(ctx->scratch, 1, Array);
-        for (size_t i = 0; i < sh->pipestatus_count; ++i) {
-            array_set(a, (int64_t)i, word_str_num(sh->pipestatus[i], ctx->scratch), ctx->scratch);
+        a->idx = arena_malloc(ctx->scratch, sh->pipestatus_count + 1, int64_t);
+        a->vals = arena_malloc(ctx->scratch, sh->pipestatus_count + 1, Str);
+        a->count = sh->pipestatus_count;
+        for (size_t i = 0; i < a->count; ++i) {
+            a->idx[i] = (int64_t)i;
+            a->vals[i] = word_str_num(sh->pipestatus[i], ctx->scratch);
         }
         return a;
     }
@@ -837,6 +838,58 @@ static bool ref_get(Wctx* restrict ctx, Param_Ref* restrict ref, Str* restrict v
     return set;
 }
 
+/* ref_list_load
+ * Point a list reference at the values the parameter or array has now. They're the variable's own: after anything that
+ * can change it (expanding a pattern, evaluating an offset), load them again.
+ */
+static void ref_list_load(Wctx* restrict ctx, Param_Ref* restrict ref)
+{
+    if (ref->scalar) { // like the value of $x: taken first
+        return;
+    }
+    ref->values = NULL;
+    ref->count = 0;
+    ref->idx = NULL;
+    ref->keys = NULL;
+    if (ref->name[0] == '@' || ref->name[0] == '*') {
+        ref->values = ctx->sh->params;
+        ref->count = ctx->sh->params_count;
+        return;
+    }
+    Assoc* m = vars_assoc_get(ctx->sh->vars, (Str){.value = (char*)ref->name, .length = ref->name_len + 1});
+    if (m) {
+        ref->values = m->vals;
+        ref->count = m->count;
+        ref->keys = m->keys ? m->keys : arena_malloc(ctx->scratch, 1, Str);
+        return;
+    }
+    Array* a = array_lookup(ctx, ref->name, ref->name_len);
+    if (a) {
+        ref->values = a->vals;
+        ref->count = a->count;
+        ref->idx = a->idx ? a->idx : arena_malloc(ctx->scratch, 1, int64_t); // an empty array is still one
+        return;
+    }
+    ref->idx = arena_malloc(ctx->scratch, 1, int64_t);
+    Str value;
+    if (param_get(ctx, ref->name, ref->name_len, &value)) { // a scalar is an array of one element
+        ref->values = arena_malloc(ctx->scratch, 1, Str);
+        ref->values[0] = word_str_dup_n(value.value, word_str_len(value), ctx->scratch);
+        ref->count = 1;
+        ref->scalar = true;
+    }
+}
+
+/* ref_get_copy
+ * The value of a reference that isn't a list, in scratch: for operators that expand or evaluate something before they
+ * use it. bash also takes the value first: x=ab; ${x/a/$((x=1))} is 1b.
+ */
+static void ref_get_copy(Wctx* restrict ctx, Param_Ref* restrict ref, Str* restrict value)
+{
+    (void)ref_get(ctx, ref, value, true);
+    *value = word_str_dup_n(value->value, word_str_len(*value), ctx->scratch);
+}
+
 /* list_joined
  * A list as one string joined with spaces, for the ${} forms that test it.
  */
@@ -861,6 +914,13 @@ static Str list_joined(Wctx* restrict ctx, Param_Ref* restrict ref)
 static void substring(Wctx* restrict ctx, Wbuf* restrict out, Param_Ref* restrict ref, const char* restrict b,
                       size_t p, size_t n, bool in_dq, size_t dq_marker)
 {
+    Str value = Str_Lit("");
+    if (!ref->list) {
+        ref_get_copy(ctx, ref, &value);
+        if (ctx->failed) {
+            return;
+        }
+    }
     size_t colon = find_unquoted(b, n, p, ':');
     int64_t off, count = 0;
     if (!arith_text(ctx, b + p, colon - p, &off)) {
@@ -869,6 +929,9 @@ static void substring(Wctx* restrict ctx, Wbuf* restrict out, Param_Ref* restric
     bool has_count = colon < n;
     if (has_count && !arith_text(ctx, b + colon + 1, n - colon - 1, &count)) {
         return;
+    }
+    if (ref->list) {
+        ref_list_load(ctx, ref);
     }
     if (ref->list && has_count && count < 0) {
         tty_fprintln(stderr, "ncsh: %lld: substring expression < 0", (long long)count);
@@ -932,8 +995,6 @@ static void substring(Wctx* restrict ctx, Wbuf* restrict out, Param_Ref* restric
         return;
     }
 
-    Str value;
-    (void)ref_get(ctx, ref, &value, true);
     int64_t len = (int64_t)word_str_len(value);
     if (off < 0) {
         off += len;
@@ -1000,8 +1061,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     if (ref.name_len == 1 && (ref.name[0] == '@' || ref.name[0] == '*')) {
         ref.list = true;
         ref.which = ref.name[0];
-        ref.values = ctx->sh->params;
-        ref.count = ctx->sh->params_count;
+        ref_list_load(ctx, &ref);
     }
     else if (word_is_name_start(ref.name[0]) && p < n && b[p] == '[') { // ${a[...]}
         size_t close = p + 1;
@@ -1024,15 +1084,13 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         const char* sub = b + p + 1;
         size_t sub_len = close - p - 1;
         p = close + 1;
-        Assoc* m = vars_assoc_get(ctx->sh->vars, (Str){.value = (char*)ref.name, .length = ref.name_len + 1});
-        if (m && sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) { // ${m[@]}: the values, ${!m[@]} the keys
+        if (sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) { // ${a[@]}: the values, ${!a[@]} the indices or keys
             ref.list = true;
             ref.which = sub[0];
-            ref.values = m->vals;
-            ref.count = m->count;
-            ref.keys = m->keys ? m->keys : arena_malloc(ctx->scratch, 1, Str);
+            ref_list_load(ctx, &ref);
         }
-        else if (m) { // ${m[key]}: the key is expanded like a word in double quotes, not evaluated
+        else if (vars_assoc_get(ctx->sh->vars, (Str){.value = (char*)ref.name, .length = ref.name_len + 1})) {
+            // ${m[key]}: the key is expanded like a word in double quotes, not evaluated
             Wbuf kb;
             wb_init(&kb, ctx->scratch, sub_len + 1);
             expand_text(ctx, &kb, sub, sub_len, false, true);
@@ -1041,29 +1099,6 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             }
             ref.has_key = true;
             ref.key = wb_to_str(&kb, ctx->scratch);
-        }
-        else if (sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) {
-            ref.list = true;
-            ref.which = sub[0];
-            Array* a = array_lookup(ctx, ref.name, ref.name_len);
-            if (a) {
-                ref.values = a->vals;
-                ref.count = a->count;
-                ref.idx = a->idx;
-            }
-            else { // a scalar is an array of one element
-                Str value;
-                if (param_get(ctx, ref.name, ref.name_len, &value)) {
-                    ref.values = arena_malloc(ctx->scratch, 1, Str);
-                    ref.values[0] = value;
-                    ref.idx = arena_malloc(ctx->scratch, 1, int64_t);
-                    ref.idx[0] = 0;
-                    ref.count = 1;
-                }
-                else {
-                    ref.idx = arena_malloc(ctx->scratch, 1, int64_t);
-                }
-            }
         }
         else {
             ref.has_sub = true;
@@ -1158,6 +1193,13 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             t.doubled = true;
             ++p;
         }
+        Str value = Str_Lit("");
+        if (!ref.list) {
+            ref_get_copy(ctx, &ref, &value);
+            if (ctx->failed) {
+                return;
+            }
+        }
         size_t pattern_end = n;
         Wbuf r;
         if (op == '/') {
@@ -1184,6 +1226,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         t.pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
 
         if (ref.list) {
+            ref_list_load(ctx, &ref);
             Str* list = arena_malloc(ctx->scratch, ref.count + 1, Str);
             for (size_t i = 0; i < ref.count; ++i) {
                 list[i] = transform_apply(ref.values[i], &t, ctx->scratch);
@@ -1191,8 +1234,6 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             push_param_list(ctx, out, list, ref.count, ref.which, in_dq, dq_marker);
             return;
         }
-        Str value;
-        (void)ref_get(ctx, &ref, &value, true);
         push_value(out, transform_apply(value, &t, ctx->scratch), in_dq);
         return;
     }
@@ -1257,13 +1298,13 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         if (ref.has_key) {
             Assoc* m = vars_assoc(ctx->sh, key, false);
             if (m) {
-                assoc_set(m, ref.key, assigned, &ctx->sh->arena);
+                assoc_set(m, ref.key, assigned);
             }
         }
         else if (ref.has_sub) {
             Array* a = vars_array(ctx->sh, key, false);
             if (a) {
-                array_set(a, ref.sub, assigned, &ctx->sh->arena);
+                array_set(a, ref.sub, assigned);
             }
         }
         else {

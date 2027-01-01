@@ -229,16 +229,16 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 
 ## Memory
 
-Variables, functions, aliases, and the job table are long-lived and get reassigned and unset, which doesn't fit a
-bump arena. Values reassigned in a loop are never reclaimed, and neither is a function's body when it's redefined
-(bodies are copied into the shell arena, they outlive the line that defined them). Give these their own allocation
-(a free list, or one allocation per table).
+Variables and positional parameters are on the heap: a value belongs to one variable and is freed when it's replaced
+(`vars.h` has the rules, [the design](development/VARIABLE_MEMORY_DESIGN.md) the reasons). Functions, traps and aliases are
+copied into the shell arena, and their old version isn't reclaimed when they're redefined.
 
 Loops: the executor takes the scratch arena by value, so whatever a command expands is dropped when it finishes. A
-`while` loop runs 300,000 times in 0.2s, and `for i in $(seq 100000)` works. Every assignment in a loop still leaves
-its old value in the shell arena.
+`while` loop runs 300,000 times in 0.2s, and `for i in $(seq 100000)` works.
 
 ## Known differences, not scheduled yet
+
+Bugs found by comparing with bash are in [development/KNOWN_ISSUES.md](development/KNOWN_ISSUES.md).
 
 * `$LINENO` in a command whose quoted word spans lines is the first line, bash uses the line where the word ends.
 * Multi-line commands are added to the history with their newlines.

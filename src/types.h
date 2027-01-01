@@ -44,14 +44,13 @@ typedef struct {
 } Processes;
 
 /* Env
- * Stores env variables from envp in hashtable with static size.
+ * The environment variables ncsh was started with, in a hashtable sized for them by env_new.
+ * It doesn't grow: pointers to its values stay valid. capacity is a power of 2.
  */
-constexpr size_t env_exp = 7;
-constexpr size_t env_size = 1 << env_exp; // 128
-typedef struct
-{
-    Str keys[env_size];
-    Str vals[env_size];
+typedef struct {
+    Str* keys;
+    Str* vals;
+    size_t capacity;
 } Env;
 
 /* Array
@@ -76,29 +75,39 @@ typedef struct {
     size_t nslots;
 } Assoc;
 
+/* Var
+ * A variable's value. It's on the heap and belongs to this Var alone, see vars.h.
+ */
 typedef struct {
     enum {
         V_EMPTY = 0,
         V_STR,
-        V_NUM,
         V_ARRAY,
         V_ASSOC
     } type;
     bool readonly; // readonly NAME: assigning or unsetting it is an error
+    size_t capacity; // bytes allocated for a V_STR, += has room to grow
     union {
         Str s;
-        Num n;
         Array* a;
         Assoc* m;
     } val;
 } Var;
 
-constexpr size_t var_exp = 9;
-constexpr size_t var_size = 1 << var_exp; // 512
-typedef struct
-{
-    Str keys[var_size];
-    Var vals[var_size];
+/* Vars
+ * The shell's variables: a hashtable with open addressing that grows. Entries are allocated one by one, so a Var* stays
+ * valid when other variables are added. See vars.h for who owns what.
+ */
+typedef struct {
+    Str name;
+    uint64_t hash;
+    Var var; // V_EMPTY when it was unset
+} Var_Entry;
+
+typedef struct {
+    Var_Entry** slots; // NULL when empty
+    size_t capacity;   // a power of 2
+    size_t count;      // entries, also those that are V_EMPTY
 } Vars;
 
 /* Config
@@ -143,11 +152,14 @@ typedef struct Shell {
     char invocation;    // 'c' for ncsh -c, 's' for a script read from stdin, 0 otherwise: shown in $-
     int status;         // exit status of the last command, 0-255 (128 + signal number when killed by a signal)
     bool exit_requested; // set by the exit builtin, the shell exits with status
+    // called once, when the command that was read at the prompt is complete and about to run. NULL otherwise
+    void (*before_run)(struct Shell* restrict shell, Arena scratch);
 
     // parameters
     Str name;            // $0: the script, the name after ncsh -c CMD, or ncsh
     Str* params;         // $1, $2 ...: the arguments of the script, changed by set -- and shift
     size_t params_count; // $#
+    void* params_owned;  // the heap block params points into when set -- made them, NULL when they're from elsewhere
     __pid_t pid;         // $$: the shell's pid, also in command substitutions (they're forked copies)
     __pid_t last_bg_pid; // $!: the last background job, 0 when there hasn't been one
     struct {

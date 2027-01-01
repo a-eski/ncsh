@@ -2,12 +2,18 @@
 /* arena.h: a simple bump allocator for managing memory */
 /* Credit to skeeto and his blogs for inspiration */
 
+#ifndef _DEFAULT_SOURCE
+#   define _DEFAULT_SOURCE // MAP_ANONYMOUS, MAP_NORESERVE, madvise
+#endif
+
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/cdefs.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "arena.h"
 
@@ -22,6 +28,46 @@ static void (*arena_abort_fn__)() = arena_abort__;
 void arena_abort_fn_set(void (*abort_func)())
 {
     arena_abort_fn__= abort_func;
+}
+
+size_t arena_reserve(Arena* restrict arena, size_t size)
+{
+    assert(arena);
+    for (; size >= ARENA_RESERVE_MIN; size /= 2) {
+        void* memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (memory != MAP_FAILED) {
+            *arena = (Arena){.start = memory, .end = (char*)memory + size};
+            return size;
+        }
+    }
+    return 0;
+}
+
+void arena_release(void* start, size_t size)
+{
+    munmap(start, size);
+}
+
+void arena_trim(const Arena* restrict arena, size_t keep)
+{
+    assert(arena);
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t available = (uintptr_t)arena->end - (uintptr_t)arena->start;
+    if (available <= keep + page) {
+        return;
+    }
+    keep += -(uintptr_t)(arena->start + keep) & (page - 1); // from the next page on
+    madvise(arena->start + keep, available - keep, MADV_DONTNEED);
+}
+
+void* heap_malloc__(size_t count, size_t size)
+{
+    assert(count); assert(size);
+    void* memory = calloc(count, size);
+    if (!memory) {
+        arena_abort_fn__();
+    }
+    return memory;
 }
 
 [[nodiscard]]

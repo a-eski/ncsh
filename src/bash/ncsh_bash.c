@@ -24,10 +24,10 @@
 #endif /* ifndef _POSIX_C_SOURCE */
 
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +45,8 @@
 #include "../eskilib/str.h"
 #include "../io/ac.h"
 #include "../io/bestline.h"
+#include "../io/complete.h"
+#include "../io/history.h"
 #include "../ttyio/ttyio.h"
 #include "../z/z.h"
 #include "ncsh_bash_init.h" // generated from src/bash/ncsh.bash by the makefile
@@ -59,11 +61,6 @@
 
 #define NB_HINT_COLOR "\033[35m"       /* magenta foreground, same as ncsh */
 #define NB_HINT_COLOR_RESET "\033[39m" /* reset foreground */
-
-/* rewrite the history file from the in memory history once it grows past this size */
-#define NB_HISTORY_COMPACT_BYTES (512 * 1024)
-
-#define NB_MAX_COMPLETIONS 256
 
 static Shell shell;
 static char* memory;
@@ -299,52 +296,257 @@ static char* nb_hints(const char* buf, const char** ansi1, const char** ansi2)
     return current_hint;
 }
 
-typedef struct {
-    char* value;
-    bool is_dir;
-} Candidate;
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* completion: from bash                                                                                            */
+/* ---------------------------------------------------------------------------------------------------------------- */
 
-typedef struct {
-    size_t count;
-    Candidate items[NB_MAX_COMPLETIONS];
-} Candidates;
+/* A copy of the user's bash that answers requests (__ncsh_bash_complete_server in ncsh.bash). It's a child of this
+ * process: bash started it, then ran exec to become ncsh-bash.
+ *
+ * Requests and answers are fields that end with a null character. Requests: "v" and the start of a variable's name, or
+ * "c", the number of words, the words, the text to complete and the command up to the cursor. An answer has a field of
+ * flags that starts with +, the completions, and an empty field. */
+static struct {
+    pid_t pid;
+    int in;
+    int out;
+    int tty;
+} server = {.pid = -1, .in = -1, .out = -1, .tty = -1};
 
-[[nodiscard]]
-static bool nb_is_word_break(char c)
+/* commands whose completions the server had to load, for the user's bash to load too */
+static char loaded_commands[1024];
+
+/* keys typed while a completion was running. What the line editor doesn't read before enter is for the next prompt. */
+static struct {
+    size_t start;
+    size_t end;
+    char keys[4096];
+} typed;
+
+static int nb_tty_read(int fd, void* buf, int n)
 {
-    return c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' ||
-           c == '<' || c == '>';
+    if (n > 0 && typed.start < typed.end) {
+        size_t len = typed.end - typed.start < (size_t)n ? typed.end - typed.start : (size_t)n;
+        memcpy(buf, typed.keys + typed.start, len);
+        typed.start += len;
+        return (int)len;
+    }
+    return (int)read(fd, buf, (size_t)n);
 }
 
-[[nodiscard]]
-static bool nb_needs_escape(char c)
+/* those keys are pending input too */
+static int nb_tty_poll(int fd, int events, int timeout)
 {
-    return c && strchr(" \t\n'\"\\$`&;|()<>*?[]!{}#", c);
+    if ((events & POLLIN) && typed.start < typed.end) {
+        return 1;
+    }
+    struct pollfd p = {.fd = fd, .events = (short)events};
+    return poll(&p, 1, timeout);
 }
 
-[[nodiscard]]
-static char* nb_strndup(const char* s, size_t n, Arena* restrict a)
+static void nb_server_stop(void)
 {
-    char* d = arena_malloc(a, n + 1, char);
-    memcpy(d, s, n);
-    d[n] = '\0';
-    return d;
-}
-
-static void nb_candidate_add(Candidates* restrict c, const char* value, size_t len, bool is_dir, Arena* restrict a)
-{
-    if (c->count >= NB_MAX_COMPLETIONS) {
+    if (server.pid <= 0) {
         return;
     }
-    c->items[c->count++] = (Candidate){.value = nb_strndup(value, len, a), .is_dir = is_dir};
+    // it has its own process group, with the programs that completions run
+    kill(-server.pid, SIGKILL);
+    kill(server.pid, SIGKILL);
+    while (waitpid(server.pid, NULL, 0) == -1 && errno == EINTR) {
+    }
+    close(server.in);
+    close(server.out);
+    server.pid = -1;
 }
 
-static int nb_candidate_cmp(const void* a, const void* b)
+static void nb_server_init(pid_t pid, int in, int out, int tty)
 {
-    return strcmp(((const Candidate*)a)->value, ((const Candidate*)b)->value);
+    if (pid <= 0 || fcntl(in, F_SETFD, FD_CLOEXEC) == -1 || fcntl(out, F_SETFD, FD_CLOEXEC) == -1) {
+        return;
+    }
+    server.pid = pid;
+    server.in = in;
+    server.out = out;
+    server.tty = tty;
+    setpgid(pid, pid);
+    atexit(nb_server_stop);
 }
 
-/* commands: executables in PATH, plus functions/aliases/builtins/keywords passed from bash in NCSH_BASH_CMDS */
+/* nb_server_ask
+ * Send a request and wait for the answer. Ctrl-C stops the server and is left to the line editor, other keys are kept
+ * for it. Returns: the length of the answer, 0 without one.
+ */
+[[nodiscard]]
+static size_t nb_server_ask(const char* request, size_t len, char** restrict answer)
+{
+    constexpr size_t max = 1 << 22;
+    *answer = NULL;
+    if (server.pid <= 0) {
+        return 0;
+    }
+    if (!nb_write_all(server.out, request, len)) {
+        nb_server_stop();
+        return 0;
+    }
+
+    char* buf = NULL;
+    size_t size = 0;
+    size_t capacity = 0;
+    while (size < 2 || buf[size - 1] || buf[size - 2]) {
+        if (capacity - size < 4096) {
+            capacity = capacity ? capacity * 2 : 1 << 14;
+            char* grown = capacity <= max ? realloc(buf, capacity) : NULL;
+            if (!grown) {
+                break;
+            }
+            buf = grown;
+        }
+
+        if (typed.start == typed.end) {
+            typed.start = typed.end = 0;
+        }
+        size_t room = typed.end < sizeof(typed.keys) ? sizeof(typed.keys) - typed.end : 0;
+        struct pollfd fds[2] = {{.fd = server.in, .events = POLLIN},
+                                {.fd = room ? server.tty : -1, .events = POLLIN}};
+        if (poll(fds, 2, -1) == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (room && fds[1].revents) {
+            ssize_t n = read(server.tty, typed.keys + typed.end, room);
+            if (n <= 0) {
+                server.tty = -1;
+            }
+            else if (memchr(typed.keys + typed.end, 'C' - '@', (size_t)n)) {
+                typed.keys[0] = 'C' - '@';
+                typed.start = 0;
+                typed.end = 1;
+                break;
+            }
+            else {
+                typed.end += (size_t)n;
+            }
+        }
+        if (fds[0].revents) {
+            ssize_t n = read(server.in, buf + size, capacity - size);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            size += (size_t)n;
+        }
+    }
+
+    if (size < 2 || buf[size - 1] || buf[size - 2]) {
+        free(buf);
+        nb_server_stop();
+        return 0;
+    }
+    *answer = buf;
+    return size;
+}
+
+[[nodiscard]]
+static size_t nb_field_add(char* restrict request, size_t pos, const char* restrict value, size_t len)
+{
+    memcpy(request + pos, value, len);
+    request[pos + len] = '\0';
+    return pos + len + 1;
+}
+
+static void nb_complete_variables(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    char* request = arena_malloc(a, len + 8, char);
+    size_t n = nb_field_add(request, 0, "v", 1);
+    n = nb_field_add(request, n, start, len);
+    char* answer;
+    size_t size = nb_server_ask(request, n, &answer);
+    for (size_t i = size ? strlen(answer) + 1 : 0; i < size && answer[i]; i += strlen(answer + i) + 1) {
+        // names of ncsh.bash only when asked for
+        if (strncmp(answer + i, "__ncsh_bash_", 12) || len >= 3) {
+            complete_candidate_add(c, answer + i, strlen(answer + i), false, a);
+        }
+    }
+    free(answer);
+}
+
+/* nb_complete_from_bash
+ * Ask bash for the completions of the command, like those for git's branches and options.
+ * Returns: false when files are to be completed instead.
+ */
+[[nodiscard]]
+static bool nb_complete_from_bash(const char* line, size_t len, const Command_Line* restrict command,
+                                  Candidates* restrict c, Arena* restrict a)
+{
+    if (server.pid <= 0) {
+        return false;
+    }
+
+    size_t max = 64 + 2 * (len + 1);
+    for (size_t i = 0; i < command->count; ++i) {
+        max += strlen(command->words[i]) + 1;
+    }
+    char* request = arena_malloc(a, max, char);
+    char count[24];
+    int count_len = snprintf(count, sizeof(count), "%zu", command->count);
+    size_t n = nb_field_add(request, 0, "c", 1);
+    n = nb_field_add(request, n, count, (size_t)count_len);
+    for (size_t i = 0; i < command->count; ++i) {
+        n = nb_field_add(request, n, command->words[i], strlen(command->words[i]));
+    }
+    n = nb_field_add(request, n, line + command->text_start, len - command->text_start);
+    n = nb_field_add(request, n, line + command->start, len - command->start);
+
+    char* answer;
+    size_t size = nb_server_ask(request, n, &answer);
+    if (!size) {
+        // after Ctrl-C nothing else is completed
+        return typed.start < typed.end && typed.keys[typed.start] == 'C' - '@';
+    }
+
+    bool filenames = strchr(answer, 'f');
+    bool no_space = strchr(answer, 'n');
+    bool files = strchr(answer, 'd');
+    if (strchr(answer, 'l') && strlen(loaded_commands) + strlen(command->words[0]) + 2 < sizeof(loaded_commands)) {
+        strcat(loaded_commands, "\x1e");
+        strcat(loaded_commands, command->words[0]);
+    }
+
+    for (size_t i = strlen(answer) + 1; i < size && answer[i]; i += strlen(answer + i) + 1) {
+        if (c->count >= COMPLETE_MAX) {
+            break;
+        }
+        const char* value = answer + i;
+        size_t value_len = strlen(value);
+        bool is_dir = false;
+        char* copy = arena_malloc(a, value_len + 2, char);
+        memcpy(copy, value, value_len);
+        if (filenames) {
+            char path[PATH_MAX];
+            const char* home = value[0] == '~' && value[1] == '/' ? getenv("HOME") : NULL;
+            int path_len = snprintf(path, sizeof(path), "%s%s", home ? home : "", home ? value + 1 : value);
+            struct stat sb;
+            is_dir = path_len > 0 && (size_t)path_len < sizeof(path) && !stat(path, &sb) && S_ISDIR(sb.st_mode);
+            if (is_dir && value[value_len - 1] != '/') {
+                copy[value_len] = '/';
+            }
+        }
+        bool has_space = !filenames && value[value_len - 1] == ' ';
+        c->items[c->count++] = (Candidate){.value = copy, .is_dir = is_dir || no_space || has_space, .as_is = !filenames};
+    }
+    free(answer);
+    return !files;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* completion: tab                                                                                                  */
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+/* functions, aliases, builtins and keywords, passed from bash in NCSH_BASH_CMDS */
 static void nb_complete_commands(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
 {
     char* cmds = getenv("NCSH_BASH_CMDS");
@@ -354,7 +556,7 @@ static void nb_complete_commands(const char* word, size_t word_len, Candidates* 
             size_t len = end ? (size_t)(end - line) : strlen(line);
             // skip helper functions like _git or __ncsh_bash_read unless explicitly asked for
             if (len >= word_len && !strncmp(line, word, word_len) && (line[0] != '_' || word[0] == '_')) {
-                nb_candidate_add(c, line, len, false, a);
+                complete_candidate_add(c, line, len, false, a);
             }
             if (!end) {
                 break;
@@ -362,224 +564,18 @@ static void nb_complete_commands(const char* word, size_t word_len, Candidates* 
             line = end + 1;
         }
     }
-
-    char* path = getenv("PATH");
-    if (!path) {
-        return;
-    }
-    char* paths = nb_strndup(path, strlen(path), a);
-    char full[PATH_MAX];
-    for (char* dir = strtok(paths, ":"); dir; dir = strtok(NULL, ":")) {
-        DIR* d = opendir(dir);
-        if (!d) {
-            continue;
-        }
-        struct dirent* ent;
-        while ((ent = readdir(d)) && c->count < NB_MAX_COMPLETIONS) {
-            if (ent->d_name[0] == '.' || strncmp(ent->d_name, word, word_len)) {
-                continue;
-            }
-            int n = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-            struct stat sb;
-            if (n > 0 && (size_t)n < sizeof(full) && !stat(full, &sb) && S_ISREG(sb.st_mode) && !access(full, X_OK)) {
-                nb_candidate_add(c, ent->d_name, strlen(ent->d_name), false, a);
-            }
-        }
-        closedir(d);
-    }
 }
 
-/* paths: entries of the directory part of word starting with the rest of word */
-static void nb_complete_paths(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
-{
-    const char* slash = strrchr(word, '/');
-    size_t dir_part_len = slash ? (size_t)(slash - word) + 1 : 0;
-    const char* base = word + dir_part_len;
-    size_t base_len = word_len - dir_part_len;
-
-    // directory to list, with ~ expanded
-    char dir[PATH_MAX];
-    if (!dir_part_len) {
-        memcpy(dir, ".", 2);
-    }
-    else if (word[0] == '~' && (word[1] == '/')) {
-        char* home = getenv("HOME");
-        int n = snprintf(dir, sizeof(dir), "%s%.*s", home ? home : "", (int)(dir_part_len - 1), word + 1);
-        if (n < 0 || (size_t)n >= sizeof(dir)) {
-            return;
-        }
-    }
-    else {
-        if (dir_part_len >= sizeof(dir)) {
-            return;
-        }
-        memcpy(dir, word, dir_part_len);
-        dir[dir_part_len] = '\0';
-    }
-
-    DIR* d = opendir(dir);
-    if (!d) {
-        return;
-    }
-
-    char full[PATH_MAX];
-    char display[PATH_MAX];
-    struct dirent* ent;
-    while ((ent = readdir(d)) && c->count < NB_MAX_COMPLETIONS) {
-        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
-            continue;
-        }
-        if (ent->d_name[0] == '.' && base[0] != '.') {
-            continue;
-        }
-        if (strncmp(ent->d_name, base, base_len)) {
-            continue;
-        }
-
-        bool is_dir = false;
-#ifdef _DIRENT_HAVE_D_TYPE
-        if (ent->d_type == DT_DIR) {
-            is_dir = true;
-        }
-        else if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN)
-#endif /* ifdef _DIRENT_HAVE_D_TYPE */
-        {
-            struct stat sb;
-            int n = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-            is_dir = n > 0 && (size_t)n < sizeof(full) && !stat(full, &sb) && S_ISDIR(sb.st_mode);
-        }
-
-        int n = snprintf(display, sizeof(display), "%.*s%s%s", (int)dir_part_len, word, ent->d_name, is_dir ? "/" : "");
-        if (n > 0 && (size_t)n < sizeof(display)) {
-            nb_candidate_add(c, display, (size_t)n, is_dir, a);
-        }
-    }
-    closedir(d);
-}
-
-/* append s to out, backslash escaping characters special to bash */
-static size_t nb_escape(char* restrict out, size_t out_len, size_t pos, const char* s)
-{
-    for (; *s && pos + 2 < out_len; ++s) {
-        if (nb_needs_escape(*s)) {
-            out[pos++] = '\\';
-        }
-        out[pos++] = *s;
-    }
-    out[pos] = '\0';
-    return pos;
-}
-
-static void nb_completion_add(bestlineCompletions* lc, const char* buf, size_t word_start, size_t pos,
-                              const char* insert, bool add_space)
-{
-    char line[NCSH_MAX_INPUT * 2];
-    if (word_start >= sizeof(line)) {
-        return;
-    }
-    memcpy(line, buf, word_start);
-    size_t n = nb_escape(line, sizeof(line), word_start, insert);
-    int written = snprintf(line + n, sizeof(line) - n, "%s%s", add_space ? " " : "", buf + pos);
-    if (written < 0 || (size_t)written >= sizeof(line) - n) {
-        return;
-    }
-    bestlineAddCompletion(lc, line);
-}
-
-/* tab: accept the ghost text if there is one, otherwise complete the word under the cursor as a command or path */
 static void nb_completion(const char* buf, int pos, bestlineCompletions* lc)
 {
     if (!buf || pos < 0) {
         return;
     }
-
-    size_t len = strlen(buf);
-    size_t cursor = (size_t)pos > len ? len : (size_t)pos;
-
-    if (cursor == len && len && ac_first((char*)buf, current_hint, ac_tree, shell.scratch) && current_hint[0]) {
-        char line[NCSH_MAX_INPUT * 2];
-        int n = snprintf(line, sizeof(line), "%s%s", buf, current_hint);
-        if (n > 0 && (size_t)n < sizeof(line)) {
-            bestlineAddCompletion(lc, line);
-        }
-        return;
-    }
-
-    // find the start of the word under the cursor, treating backslash escaped breaks as part of the word
-    size_t word_start = cursor;
-    while (word_start > 0 && !(nb_is_word_break(buf[word_start - 1]) && !(word_start >= 2 && buf[word_start - 2] == '\\'))) {
-        --word_start;
-    }
-
-    // quoted words and expansions are left alone
-    for (size_t i = word_start; i < cursor; ++i) {
-        if (buf[i] == '\'' || buf[i] == '"' || buf[i] == '$' || buf[i] == '`') {
-            return;
-        }
-    }
-
-    Arena scratch = shell.scratch;
-    char word[PATH_MAX];
-    size_t word_len = 0;
-    for (size_t i = word_start; i < cursor && word_len + 1 < sizeof(word); ++i) {
-        if (buf[i] == '\\' && i + 1 < cursor) {
-            ++i;
-        }
-        word[word_len++] = buf[i];
-    }
-    word[word_len] = '\0';
-
-    size_t before = word_start;
-    while (before > 0 && (buf[before - 1] == ' ' || buf[before - 1] == '\t')) {
-        --before;
-    }
-    bool command_position = !before || strchr(";|&(\n", buf[before - 1]);
-
-    Candidates* c = arena_malloc(&scratch, 1, Candidates);
-    if (command_position && word_len && !strchr(word, '/')) {
-        nb_complete_commands(word, word_len, c, &scratch);
-    }
-    else {
-        nb_complete_paths(word, word_len, c, &scratch);
-    }
-
-    if (!c->count) {
-        return;
-    }
-
-    qsort(c->items, c->count, sizeof(Candidate), nb_candidate_cmp);
-    size_t unique = 1;
-    for (size_t i = 1; i < c->count; ++i) {
-        if (strcmp(c->items[i].value, c->items[unique - 1].value)) {
-            c->items[unique++] = c->items[i];
-        }
-    }
-    c->count = unique;
-
-    if (c->count == 1) {
-        nb_completion_add(lc, buf, word_start, cursor, c->items[0].value, !c->items[0].is_dir);
-        return;
-    }
-
-    // insert the longest common prefix first, if it adds anything
-    size_t common = strlen(c->items[0].value);
-    for (size_t i = 1; i < c->count; ++i) {
-        size_t j = 0;
-        while (j < common && c->items[i].value[j] == c->items[0].value[j]) {
-            ++j;
-        }
-        common = j;
-    }
-    if (common > word_len) {
-        char* prefix = nb_strndup(c->items[0].value, common, &scratch);
-        nb_completion_add(lc, buf, word_start, cursor, prefix, false);
-        return;
-    }
-
-    // otherwise cycle through the candidates with tab
-    for (size_t i = 0; i < c->count; ++i) {
-        nb_completion_add(lc, buf, word_start, cursor, c->items[i].value, !c->items[i].is_dir);
-    }
+    Completion_Source source = {.commands = nb_complete_commands,
+                                .variables = nb_complete_variables,
+                                .arguments = nb_complete_from_bash,
+                                .word_breaks = getenv("NCSH_BASH_WORDBREAKS")};
+    complete_line(buf, (size_t)pos, &source, lc, shell.scratch);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -719,47 +715,35 @@ static bool nb_needs_more_input(const char* cmd)
     while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
     }
 
-    return strstr(output, "unexpected end of file") || strstr(output, "unexpected EOF") ||
-           strstr(output, "here-document");
+    // each message is "bash: line 1: ...". After a syntax error bash prints the line it's in, that isn't searched.
+    bool incomplete = false;
+    for (char* line = strtok(output, "\n"); line; line = strtok(NULL, "\n")) {
+        char* message = strstr(line, ": line ");
+        if (!message) {
+            continue;
+        }
+        message += sizeof(": line ") - 1;
+        message += strspn(message, "0123456789");
+        if (!strncmp(message, ": syntax error near ", 20)) {
+            return false; // more input can't fix it
+        }
+        if (!strncmp(message, ": syntax error: unexpected end of file", 38) ||
+            !strncmp(message, ": unexpected EOF ", 17) || !strncmp(message, ": warning: here-document ", 25)) {
+            incomplete = true;
+        }
+    }
+    return incomplete;
 }
 
 /* nb_history_append
  * Append a command to the ncsh history file shared with ncsh.
- * Appends instead of rewriting so commands from other open shells aren't lost.
  * Multiline commands aren't saved since the history file is one command per line.
  */
-static void nb_history_append(const char* cmd, const char* last_entry)
+static void nb_history_append(const char* cmd)
 {
-    char* file = shell.config.history_file.value;
-    if (!file || !*cmd || *cmd == ' ' || strchr(cmd, '\n') || (last_entry && !strcmp(cmd, last_entry))) {
-        return;
+    if (*cmd != ' ') { // like HISTCONTROL=ignorespace
+        history_file_append(shell.config.history_file.value, cmd);
     }
-
-    size_t len = strlen(cmd);
-    char* line = arena_malloc(&shell.scratch, len + 2, char);
-    memcpy(line, cmd, len);
-    line[len] = '\n';
-
-    int fd = open(file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return;
-    }
-    (void)nb_write_all(fd, line, len + 1);
-
-    struct stat sb;
-    bool compact = !fstat(fd, &sb) && sb.st_size > NB_HISTORY_COMPACT_BYTES;
-    if (compact && flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        // keep the most recent entries (what is loaded in memory) and drop the rest
-        bestlineHistoryAdd(cmd);
-        char tmp[PATH_MAX];
-        int n = snprintf(tmp, sizeof(tmp), "%s.%d.tmp", file, (int)getpid());
-        if (n > 0 && (size_t)n < sizeof(tmp) && !bestlineHistorySave(tmp)) {
-            if (rename(tmp, file) == -1) {
-                remove(tmp);
-            }
-        }
-    }
-    close(fd);
 }
 
 /* history add [--] CMD: add a command to ncsh history */
@@ -783,11 +767,7 @@ static int nb_history(int argc, char** argv, char** envp)
     if (!nb_init(envp)) {
         return NB_EXIT_ERROR;
     }
-    if (shell.config.history_file.value) {
-        bestlineHistoryLoad(shell.config.history_file.value);
-    }
-    unsigned count = bestlineHistoryCount();
-    nb_history_append(argv[i], count ? bestlineHistory()[count - 1] : NULL);
+    nb_history_append(argv[i]);
     return NB_EXIT_OK;
 }
 
@@ -800,9 +780,13 @@ static int nb_readline(int argc, char** argv, char** envp)
 {
     const char* ps1 = "$ ";
     const char* ps2 = "> ";
+    pid_t server_pid = -1;
     for (int i = 0; i < argc; ++i) {
         if (!strcmp(argv[i], "--ps2") && i + 1 < argc) {
             ps2 = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--complete") && i + 1 < argc) { // answers on 3, requests on 4
+            server_pid = (pid_t)strtol(argv[++i], NULL, 10);
         }
         else if (!strcmp(argv[i], "--")) {
             if (i + 1 < argc) {
@@ -827,6 +811,14 @@ static int nb_readline(int argc, char** argv, char** envp)
         return NB_EXIT_ERROR;
     }
 
+    nb_server_init(server_pid, 3, 4, in_fd);
+    bestlineUserIO(nb_tty_read, NULL, nb_tty_poll);
+    const char* typed_before = getenv("NCSH_BASH_TYPED");
+    if (typed_before) {
+        typed.end = strlen(typed_before) < sizeof(typed.keys) ? strlen(typed_before) : sizeof(typed.keys);
+        memcpy(typed.keys, typed_before, typed.end);
+    }
+
     // bestline re-raises SIGINT/SIGQUIT after Ctrl-C/Ctrl-\, catch them so we can exit normally with 130.
     // dying from SIGINT would make bash abort its read/eval loop.
     struct sigaction sa = {0};
@@ -837,6 +829,8 @@ static int nb_readline(int argc, char** argv, char** envp)
     signal(SIGPIPE, SIG_IGN);
     // Ctrl-Z would stop this process while bash waits on it in a command substitution
     bestlineNoSuspendMode(1);
+    const char* tab = getenv("NCSH_TAB");
+    bestlineTabAcceptsMode(tab && !strcmp(tab, "accept"));
 
     current_hint = arena_malloc(&shell.arena, NCSH_MAX_INPUT, char);
     ac_tree = ac_alloc(&shell.arena);
@@ -845,12 +839,6 @@ static int nb_readline(int argc, char** argv, char** envp)
     bestlineSetOnHistoryLoadedCallback(nb_ac_add_on_history_load);
     if (shell.config.history_file.value) {
         bestlineHistoryLoad(shell.config.history_file.value);
-    }
-    unsigned history_count = bestlineHistoryCount();
-    char* last_entry = NULL;
-    if (history_count) {
-        char* last = bestlineHistory()[history_count - 1];
-        last_entry = nb_strndup(last, strlen(last), &shell.arena);
     }
 
     char* prompt = nb_prompt_prepare(ps1, out_fd, &shell.arena);
@@ -862,6 +850,7 @@ static int nb_readline(int argc, char** argv, char** envp)
     size_t cmd_len = strlen(line);
     char* cmd = line;
     char* continuation_prompt = NULL;
+    bool unfinished = false;
     while (nb_needs_more_input(cmd)) {
         if (!continuation_prompt) {
             continuation_prompt = nb_prompt_prepare(ps2, out_fd, &shell.arena);
@@ -872,6 +861,7 @@ static int nb_readline(int argc, char** argv, char** envp)
                 free(cmd);
                 return NB_EXIT_INTERRUPT;
             }
+            unfinished = true;
             break; // EOF: give bash what we have, it reports the syntax error
         }
         size_t next_len = strlen(next);
@@ -887,11 +877,27 @@ static int nb_readline(int argc, char** argv, char** envp)
         free(next);
     }
 
+    // pasted text can end with a newline: without it, it's a single line for the history
+    while (cmd_len > 1 && cmd[cmd_len - 1] == '\n' && cmd[cmd_len - 2] != '\\') {
+        cmd[--cmd_len] = '\0';
+    }
+
     int rv = nb_write_all(STDOUT_FILENO, cmd, cmd_len) ? NB_EXIT_OK : NB_EXIT_ERROR;
+    if (unfinished) { // see __ncsh_bash_read
+        (void)nb_write_all(STDOUT_FILENO, "\n\x1d", 2);
+    }
+    if (loaded_commands[0]) { // see __ncsh_bash_read
+        (void)nb_write_all(STDOUT_FILENO, "\n", 1);
+        (void)nb_write_all(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));
+    }
+    if (typed.start < typed.end) {
+        (void)nb_write_all(STDOUT_FILENO, "\n\x1f", 2);
+        (void)nb_write_all(STDOUT_FILENO, typed.keys + typed.start, typed.end - typed.start);
+    }
     // with history expansion on, bash may rewrite lines containing !, it adds the expanded line with history add
     char* histexpand = getenv("NCSH_BASH_HISTEXPAND");
     if (!(histexpand && *histexpand && strchr(cmd, '!'))) {
-        nb_history_append(cmd, last_entry);
+        nb_history_append(cmd);
     }
     free(cmd);
     return rv;

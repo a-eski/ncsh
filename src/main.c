@@ -16,16 +16,19 @@
 
 #include "eskilib/str.h"
 #include "eskilib/eresult.h"
+#include "interpreter/builtins.h"
 #include "interpreter/exec.h"
 #include "interpreter/interpreter.h"
 #include "interpreter/script.h"
 #include "io/ac.h"
+#include "io/complete.h"
 #include "io/prompt.h"
 #include "io/bestline.h"
 #include "io/bestout.h"
-#include "io/hashset.h"
+#include "io/history.h"
 #include "ttyio/ttyio.h"
 #include "debug.h"
+#include "alias.h"
 #include "arena.h"
 #include "conf.h"
 #include "defines.h"
@@ -46,54 +49,74 @@ Arena* arena_;
 Config* conf_;
 
 /* arena_init
- * Initialize arenas used for the lifteim of the shell.
- * A permanent arena and a scratch arena are allocated.
- * Returns: pointer to start of the memory block allocated.
+ * Initialize arenas used for the lifetime of the shell: a permanent arena and a scratch arena.
+ * These are address ranges, they take memory only for what's used. The size of scratch limits how much one command can
+ * expand to, it's reset for each command. They're not freed: they last until the process ends.
+ * Returns: false when there isn't enough memory.
  */
 [[nodiscard]]
-static char* arena_init(Shell* restrict shell)
+static bool arena_init(Shell* restrict shell)
 {
-    constexpr int arena_capacity = 1 << 24;
-    // the VM resets half of scratch for every command (loops), the other half holds the parsed line.
-    // Untouched pages of the block aren't backed by memory, the size only limits large expansions like $(seq 100000).
-    constexpr int scratch_capacity = 1 << 24;
-    constexpr int total_capacity = arena_capacity + scratch_capacity;
+    constexpr size_t arena_capacity = (size_t)1 << 28;   // 256 MB
+    constexpr size_t scratch_capacity = (size_t)1 << 32; // 4 GB
 
-    char* memory = malloc(total_capacity);
-    if (!memory) {
-        return NULL;
-    }
-
-    shell->arena = (Arena){.start = memory, .end = memory + (arena_capacity)};
-    char* scratch_memory_start = memory + arena_capacity; // was + 1: the end was a byte past the block
-    shell->scratch =
-        (Arena){.start = scratch_memory_start, .end = scratch_memory_start + (scratch_capacity)};
-
-    return memory;
+    return arena_reserve(&shell->arena, arena_capacity) && arena_reserve(&shell->scratch, scratch_capacity);
 }
 
+static Shell* shell_; // for tab completion
+
+static void complete_name(const char* name, const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    if (!strncmp(name, start, len)) {
+        complete_candidate_add(c, name, strlen(name), false, a);
+    }
+}
+
+static void complete_commands(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    const char* name;
+    for (size_t i = 0; (name = exec_name(shell_, i)); ++i) {
+        complete_name(name, start, len, c, a);
+    }
+    for (size_t i = 0; (name = builtins_name(i)); ++i) {
+        if (builtins_is(Str_Get((char*)name))) { // not disabled
+            complete_name(name, start, len, c, a);
+        }
+    }
+    for (size_t i = 0; (name = alias_name(i)); ++i) {
+        complete_name(name, start, len, c, a);
+    }
+}
+
+extern char** environ;
+
+static void complete_variable_names(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+{
+    for (size_t i = 0; i < shell_->vars->capacity; ++i) {
+        Var_Entry* entry = shell_->vars->slots[i];
+        if (entry && entry->var.type != V_EMPTY) {
+            complete_name(entry->name.value, start, len, c, a);
+        }
+    }
+    for (char** env = environ; *env; ++env) {
+        const char* end = strchr(*env, '=');
+        if (end && (size_t)(end - *env) >= len && !strncmp(*env, start, len)) {
+            complete_candidate_add(c, *env, (size_t)(end - *env), false, a);
+        }
+    }
+}
+
+/* tab: complete a command, a variable or a path */
 void completion(const char *buf, int pos, bestlineCompletions *lc)
 {
-    if (pos <= 0 || !buf) {
+    if (!buf || pos < 0) {
         return;
     }
 
-    uint8_t ac_matches_count =
-        ac_first((char*)buf, input_->current_autocompletion, input_->autocompletions_tree, *input_->scratch);
-
-    if (!ac_matches_count) {
-        if (input_->current_autocompletion[0] == '\0') {
-            return;
-        }
-        input_->current_autocompletion[0] = '\0';
-        input_->current_autocompletion_len = 0;
-        return;
-    }
-
-    if (input_->current_autocompletion) {
-        Str* completion = estrcat(&Str((char*)buf, (size_t)(pos + 1)), &Str_Get(input_->current_autocompletion), input_->scratch);
-        bestlineAddCompletion(lc, completion->value);
-    }
+    static const char* const dir_commands[] = {"cd", "z", "rmdir", NULL};
+    static const Completion_Source source = {
+        .commands = complete_commands, .variables = complete_variable_names, .dir_commands = dir_commands};
+    complete_line(buf, (size_t)pos, &source, lc, *input_->scratch);
 }
 
 char *hints(const char *buf, const char **ansi1, const char **ansi2)
@@ -123,80 +146,44 @@ char *hints(const char *buf, const char **ansi1, const char **ansi2)
     return NULL;
 }
 
-void history_clean(char** history, unsigned count)
+/* Load the history file again after lines were removed from it. It has all commands of this session. */
+static void history_reload()
 {
-    if (!history || !count)
-        return;
-
-    tty_print("ncsh history: starting to clean history with %u entries.\n", count);
-
-    bestlineHistorySave(conf_->history_file.value);
-
-    Hashset hset = {0};
-    hashset_malloc(0, input_->scratch, &hset);
-
-    FILE* file = fopen(conf_->history_file.value, "w");
-    if (!file) {
-        tty_perror("ncsh: Could not open .ncsh_history file to clean history");
-        return;
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        if (!history[i] || !*history[i]) {
-            continue;
-        }
-
-        Str entry = Str_Get(history[i]);
-        if (!hashset_exists(entry.value, &hset)) {
-            hashset_set(entry, input_->scratch, &hset);
-
-            if (!fputs(entry.value, file)) {
-                tty_perror("ncsh history: Error writing to file");
-                fclose(file);
-                return;
-            }
-            if (!fputc('\n', file)) {
-                tty_perror("ncsh history: Error writing to file");
-                fclose(file);
-                return;
-            }
-        }
-    }
-
-    fclose(file);
-
+    bestlineHistoryFree(); // loading an empty file doesn't
     bestlineHistoryLoad(conf_->history_file.value);
+}
+
+void history_clean()
+{
+    tty_print("ncsh history: starting to clean history with %u entries.\n", bestlineHistoryCount());
+    if (!history_file_clean(conf_->history_file.value, NULL, NULL)) {
+        tty_perror("ncsh history: could not clean the history file");
+        return;
+    }
+    history_reload();
     tty_print("ncsh history: finished cleaning history, history now has %u entries.\n", bestlineHistoryCount());
 }
 
-// clean history first so there is just 1 entry to remove after (if the entry is found).
-void history_remove(const char* rm, int n, char** history, unsigned count)
+void history_remove(const char* rm)
 {
-    assert(rm); assert(n); assert(history); assert(count);
-
-    Str s = *estrdup(&Str((char*)rm, (size_t)n), arena_);
-
-    history_clean(history, count);
-
-    char **h = bestlineHistory(); // get the reloaded history
-    for (size_t i = 0; i < bestlineHistoryCount(); ++i) {
-        if (estrcmp(Str_Get(h[i]), s)) {
-            free(h[i]);
-            h[i] = NULL;
-            if (i + 1 == count || !count) {
-                return;
-            }
-
-            for (size_t j = i; j < count - 1; ++j) {
-                h[i] = h[i + 1];
-            }
-            bestlineHistoryCountDecrement();
-            tty_print("ncsh history: removed entry: %s\n", s.value);
-            return;
-        }
+    assert(rm);
+    bool found;
+    if (!history_file_clean(conf_->history_file.value, rm, &found)) {
+        tty_perror("ncsh history: could not change the history file");
+        return;
     }
+    history_reload();
+    if (found) {
+        tty_print("ncsh history: removed entry: %s\n", rm);
+    }
+    else {
+        tty_print("ncsh history: entry to remove '%s' was not found\n", rm);
+    }
+}
 
-    tty_print("ncsh history: entry to remove '%s' was not found\n", s.value);
+void history_add(const char* command)
+{
+    history_file_append(conf_->history_file.value, command);
 }
 
 /* hooks into bestline history loading to populate trie used for autocompletions */
@@ -296,6 +283,20 @@ static char* history_join_lines(const char* restrict text, bool* restrict joinab
     }
     out[n] = 0;
     return out;
+}
+
+/* history_save
+ * Add the command that was read to the history file. Called before it runs (see before_run), so that it's saved when the
+ * terminal is closed, or exec replaces the shell, while it runs.
+ */
+static void history_save(Shell* restrict shell, Arena scratch)
+{
+    bool joinable = true;
+    const char* text = shell->input.buffer;
+    if (strchr(text, '\n')) {
+        text = history_join_lines(text, &joinable, &scratch);
+    }
+    history_file_append(shell->config.history_file.value, text);
 }
 
 /* rc_translate_line
@@ -414,14 +415,13 @@ static void rc_run(Shell* restrict shell)
 }
 
 [[nodiscard]]
-static char* init(Shell* restrict shell, char** restrict envp)
+static bool init(Shell* restrict shell, char** restrict envp)
 {
-    char* memory = arena_init(shell);
-    if (!memory) {
+    if (!arena_init(shell)) {
         tty_color_set(TTYIO_RED_ERROR);
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
         tty_color_reset();
-        return NULL;
+        return false;
     }
 
     shell->interactive = true;
@@ -432,7 +432,7 @@ static char* init(Shell* restrict shell, char** restrict envp)
     vars_new(shell);
 
     if (conf_init(shell) != E_SUCCESS) {
-        return NULL;
+        return false;
     }
 
     prompt_init();
@@ -447,14 +447,15 @@ static char* init(Shell* restrict shell, char** restrict envp)
 
     enum z_Result z_result = z_init(&shell->config.location, &shell->z_db, &shell->arena);
     if (z_result != Z_SUCCESS) {
-        return NULL;
+        return false;
     }
 
     if ((shell->pgid = signal_init()) < 0) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: fatal error while initializing signal handlers\n"));
-        return NULL;
+        return false;
     }
 
+    shell_ = shell;
     input_ = &shell->input;
     input_->scratch = &shell->scratch;
     arena_ = &shell->arena;
@@ -465,29 +466,23 @@ static char* init(Shell* restrict shell, char** restrict envp)
     bestlineHistoryLoad(shell->config.history_file.value);
     bestlineSetOnHistoryCleanCallback(history_clean);
     bestlineSetOnHistoryRemoveCallback(history_remove);
+    bestlineSetOnHistoryAddCallback(history_add);
 
     rc_run(shell);
     shell->arena = *arena_;
 
-    return memory;
+    return true;
 }
 
-static void cleanup(char* restrict shell_memory, Shell* restrict shell)
+static void cleanup(Shell* restrict shell)
 {
-    // don't bother cleaning up if no shell memory allocated
-    if (!shell_memory) {
-        return;
-    }
-    if (shell->config.history_file.value) {
-        bestlineHistorySave(shell->config.history_file.value);
-    }
     if (shell->input.buffer) {
         free(shell->input.buffer);
     }
     if (shell->z_db.database_file) {
         z_exit(&shell->z_db);
     }
-    free(shell_memory);
+    vars_free(shell);
 }
 
 static clock_t start;
@@ -503,6 +498,16 @@ static void welcome()
 #endif
 
     bestlineWriteStr(STDOUT_FILENO, Str_Lit(NCSH " version: " NCSH_VERSION "\n"));
+}
+
+/* tab_accepts
+ * If a single tab accepts autocompletions like the right arrow: NCSH_TAB=accept, in ncshrc or at any time.
+ */
+static bool tab_accepts(Shell* restrict shell)
+{
+    Var* var = vars_get(shell->vars, Str_Lit("NCSH_TAB"));
+    const char* value = var ? (var->type == V_STR ? var->val.s.value : NULL) : getenv("NCSH_TAB");
+    return value && !strcmp(value, "accept");
 }
 
 static void startup_time()
@@ -720,8 +725,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     }
 
     Shell shell = {0};
-    char* memory = arena_init(&shell);
-    if (!memory) {
+    if (!arena_init(&shell)) {
         bestlineWriteStr(STDERR_FILENO, Str_Lit("ncsh: could not start up, not enough memory available.\n"));
         free(buffer);
         return EXIT_FAILURE;
@@ -754,7 +758,7 @@ static int noninteractive_start(int argc, char** restrict argv, char** restrict 
     int rv = noninteractive_run(&script, name, &shell);
 
     script_free(&script);
-    free(memory);
+    vars_free(&shell);
     free(buffer);
     return rv;
 }
@@ -790,8 +794,7 @@ int main(int argc, char** argv, char** envp)
     welcome();
 
     Shell shell = {0};
-    char* memory = init(&shell, envp);
-    if (!memory) {
+    if (!init(&shell, envp)) {
         return EXIT_FAILURE;
     }
 
@@ -801,8 +804,10 @@ int main(int argc, char** argv, char** envp)
 
     startup_time();
 
+    constexpr size_t scratch_keep = (size_t)1 << 22; // 4 MB
     Str prompt;
     while ((prompt = prompt_get(&shell.input, &shell.scratch)).value) {
+        bestlineTabAcceptsMode(tab_accepts(&shell));
         shell.input.buffer = bestline(prompt.value);
         if (!shell.input.buffer) {
             // Check if bestline returned NULL due to interrupt (Ctrl+C)
@@ -815,6 +820,7 @@ int main(int argc, char** argv, char** envp)
 
         shell.input.pos = strlen(shell.input.buffer) + 1;
 
+        shell.before_run = history_save;
         int command_result = interpreter_run(&shell, shell.scratch);
         while (command_result == EXIT_INCOMPLETE) { // if without fi, an open quote ...: read more lines
             char* more = bestline("> ");
@@ -844,6 +850,10 @@ int main(int argc, char** argv, char** envp)
             shell.input.pos = len + more_len + 2;
             command_result = interpreter_run(&shell, shell.scratch);
         }
+        if (shell.before_run) { // nothing ran: a syntax error
+            shell.before_run = NULL;
+            history_save(&shell, shell.scratch);
+        }
         if (command_result == EXIT_FAILURE) {
             rv = EXIT_FAILURE;
             break;
@@ -866,6 +876,7 @@ int main(int argc, char** argv, char** envp)
         }
         shell.input.pos = 0;
         free(shell.input.buffer);
+        arena_trim(&shell.scratch, scratch_keep); // a large command's memory doesn't stay in use at the prompt
     }
 
 exit:
@@ -874,7 +885,7 @@ exit:
         rv = shell.status;
     }
     tty_puts("exit");
-    cleanup(memory, &shell);
+    cleanup(&shell);
     tty_deinit_caps();
     return rv;
 }

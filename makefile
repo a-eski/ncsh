@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hashset.o obj/history.o obj/complete.o obj/lex.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -83,7 +83,7 @@ obj/%.o: src/%.c
 # Use with: eval "$$(ncsh-bash init bash)" in ~/.bashrc
 bash_target = ./bin/ncsh-bash
 bash_init_header = ./obj/ncsh_bash_init.h
-bash_sources = ./src/bash/ncsh_bash.c ./src/arena.c ./src/io/ac.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/env.c ./src/alias.c ./src/vars.c ./src/eskilib/efile.c
+bash_sources = ./src/bash/ncsh_bash.c ./src/arena.c ./src/io/ac.c ./src/io/complete.c ./src/io/bestline.c ./src/io/history.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/env.c ./src/alias.c ./src/vars.c ./src/eskilib/efile.c
 
 $(bash_init_header): src/bash/ncsh.bash makefile
 	@mkdir -p obj
@@ -115,6 +115,13 @@ test_ncsh_bash: $(bash_init_header)
 	./bin/ncsh_bash_tests
 tnb:
 	make test_ncsh_bash
+
+# Interactive end to end tests of ncsh-bash: bash in a pseudo-terminal (pasted text, keys typed ahead, traps, jobs)
+.PHONY: test_ncsh_bash_interactive
+test_ncsh_bash_interactive: $(bash_target)
+	python3 ./tests/bash/interactive_bash_tests.py $(bash_target)
+tnbi:
+	make test_ncsh_bash_interactive
 
 # Install ncsh-bash locally to DESTDIR
 .PHONY: install_bash
@@ -173,6 +180,7 @@ check:
 	make test_alias
 	make test_ac
 	make test_hashset
+	make test_history
 	make test_lex
 	make test_script
 	make test_parse
@@ -184,6 +192,7 @@ check:
 	make test_conf
 	make test_z
 	make test_ncsh_bash
+	make test_ncsh_bash_interactive
 	make test_noninteractive
 	make test_compare
 	make test_interactive
@@ -403,6 +412,13 @@ test_hashset:
 	./bin/hashset_tests
 ths:
 	make test_hashset
+
+# Run history file tests
+test_history:
+	$(CC) $(STD) $(test_flags) ./src/io/history.c ./tests/io/history_tests.c -o ./bin/history_tests
+	./bin/history_tests
+thi:
+	make test_history
 
 # Run exec tests: commands run by the executor, checked through the shell's variables and exit status
 test_exec:

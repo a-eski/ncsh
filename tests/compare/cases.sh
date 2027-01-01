@@ -448,6 +448,53 @@ same 'cd; pwd | grep -c home; unset HOME; cd 2>/dev/null; echo $?; cd - 2>/dev/n
 same 'set -- a b; shift 5; echo $?; shift x 2>/dev/null; shift 2; echo $#'
 same 'alias x="echo aliased"; alias x; alias | grep -c x=; x 2>/dev/null; echo $?; unalias x; unalias nosuch 2>/dev/null; echo $?; alias nosuch 2>/dev/null; echo $?'
 
+# expansions that change a variable while they use it
+same 'x=ab; echo ${x#$((x=1))} $x; x=1b; echo ${x#$((x=1))} $x; x=b1; echo ${x%$((x=1))} $x'
+same 'x=ab; echo ${x/a/$((x=1))} $x; x=ab; echo ${x^^$((x=1))} $x'
+same 'x=abcdef; echo ${x:$((x=1)):2} $x; x=abcdef; echo ${x:x=1:2} $x'
+same 'a=(1 2 3); echo "${a[@]/1/$((a[1]=9))}"; a=(1 2 3); echo "${a[@]#$((a[1]=9))}"'
+same 'a=(1 2 3); echo "${a[@]:$((a[5]=9, 1)):9}"; a=(1 2 3); echo "${a[@]/1/$((a[1]=9, a[7]=1, a[8]=1, a[9]=1, a[10]=1, a[11]=1, a[12]=1))}"'
+same 'declare -A m=([x]=1); echo "${m[@]/1/$((m[y]=1))}"; declare -A n=([x]=1); echo "${n[@]:$((n[y]=1,0)):9}"'
+same 'x=12; echo "${x[@]/1/$((x=31))}"'
+same 'x="x=5"; echo $((x)) $x; x="x=5,x"; echo $((x+x)) $x; a=("a[0]=7,a[3]=4"); echo $((a[0])) ${a[@]}'
+same 'declare -A m=([k]="m[k]=3"); echo $((m[k])) ${m[k]}'
+same '{ PS4='"'"'$((PS4=1))+ '"'"'; set -x; echo hi; echo ho; } 2>&1'
+same 'IFS=; x=a:b; set -- $x${IFS:=:}; echo $# "$1"'
+
+# subscripts of NAME=( ) belong to the new array, or to the array with what += added so far
+same 'a=(1 2 3); a+=([-1]=x y); declare -p a; a=(1 2 3); a=([5]=x [-1]=z); declare -p a'
+same 'a=(1 2 3); a=(${a[2]} $((a[0]=5)) ${a[0]}); declare -p a; a=(1 2); a+=($((a[7]=5))); declare -p a'
+same 'i=0; a[i++]=v; echo $i; declare -p a; a=(1 2 3); a[-1]=z; a[-1]+=y; declare -p a; x=q; x=(1 $x 2); declare -p x'
+same 'x="1 2"; a=($x [5]=foo $x [1]=q); declare -p a; a=(1 2); a=([0]+=5); a+=([0]+=5); declare -p a; i=0; a=([i++]=$i [i++]=$i); declare -p a'
+same 'declare -A m=([0]=a); m+=b; echo "${m[0]}"; a=(); echo "[${a[@]:0}]" "[${!a[@]}]"'
+# (not a=([-1]=x y): newer bash versions stop there, 5.2.21 skips the element)
+same 'a=(y); a[-5]=x; echo not reached'
+
+# local and NAME=value cmd restore exactly what was there, and a local starts from nothing
+same 'a=(1); f(){ local a+=(9); declare -p a; }; f; declare -p a; b=(1 2); g(){ local b[1]=z; declare -p b; }; g; declare -p b'
+same 'a=(1 2); a=9 true; declare -p a; f(){ echo "${a[@]}"; a=4; a[7]=1; }; a=9 f; declare -p a'
+same 'x=a; f(){ local x+=b; echo $x; }; f; echo $x; export y=a; g(){ local y+=b; echo $y; env | grep ^y=; }; g; env | grep ^y='
+same 'x=a; f(){ local x=$x-in; echo $x; local x+=z; echo $x; }; f; echo $x; g(){ local x=$((x=5)); echo $x; }; g; echo $x'
+same 'declare -A m=([a]=1); f(){ local m=([x]=1); declare -p m; m[z]=2; }; f; declare -p m; g(){ local -A m=([b]=${m[a]}); declare -p m; }; g; declare -p m'
+same 'a=(1); f(){ local -A a; a[q]=2; declare -p a; }; f; declare -p a; g(){ local -A a=([z]=1); declare -p a; }; g; declare -p a'
+same 'f(){ local v=1; g; echo $v; }; g(){ local v=2; v=3; unset v; v=4; }; v=0; f; echo $v; x=1; x=2 x=3 eval "echo \$x"; echo $x'
+same 'f(){ local n=$1; ((n > 0)) && f $((n - 1)); echo -n "$n "; }; n=x; f 50; echo $n'
+same 'readonly x; f(){ local x=1; echo "in $x"; }; f 2>/dev/null; x=3; echo "[$x]"'
+same 'readonly x=1; f(){ echo in $x; }; x=2 f 2>/dev/null; echo $? $x; f(){ local -r y=2; echo $y; }; y=1; f; y=3; echo $y'
+same 's=; for i in {1..300}; do s+=ab$i; done; echo $s; t=$s$s; s+=$s; [[ $s == $t ]] && echo same; a=; a+=; a+=x; echo $a'
+same 'x=5; x=(1 $x); x=7; echo ${x[@]}; unset x; x=2; echo ${x[@]}; declare -A x=([k]=v) 2>/dev/null; echo ${#x[@]}'
+
+# more variables than the table had room for
+same 'for i in {1..1500}; do eval "v$i=$i"; done; echo $v1 $v700 $v1500; for i in {1..1500}; do unset v$i; done; echo "[$v1$v700$v1500]"; v3=again; echo $v3'
+same 'for i in {1..700}; do export "e$i=$i"; done; env | grep -c "^e[0-9]"; f(){ for i in {1..600}; do local l$i=$i; done; echo $l600; }; l600=out; f; echo $l600'
+
+# positional parameters replaced while they're used
+same 'set -- a b c; for x; do set -- z$x; echo $x $# $1; done; set -- a b c; for x; do shift; echo $x $#; done'
+same 'f(){ set -- x y; shift; echo $1; set -- "$@" "$1$1"; echo $@; for p; do set --; echo $p; done; }; set -- q r; f 1; echo $@'
+same 'set -- a b; shift; set -- "$@" c; echo $@; set -- "$1" "$1$2"; echo $@; set --; echo $#; shift; echo $?'
+same 'echo "set -- in file; echo \$@" > s.sh; set -- a b; . ./s.sh x; . ./s.sh; echo $@; f(){ . ./s.sh; echo $@; }; f z; echo $@'
+same 'f(){ eval "set -- $1 e$1"; echo $@; (set -- sub; echo $@); echo $@; [ $1 -lt 5 ] && f $(($1 + 1)); echo $@; }; f 1; echo $#'
+
 # known differences, see BASH_PARITY.md. Change xfail to same when one is fixed.
 same 'echo ~root'
 same 'if true; then echo a; echo b; fi'

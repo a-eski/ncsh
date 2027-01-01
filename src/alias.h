@@ -15,6 +15,12 @@ typedef struct {
  */
 Str alias_check(Str alias);
 
+/* alias_name
+ * Returns: the name of alias number i, NULL when there are fewer.
+ */
+[[nodiscard]]
+const char* alias_name(size_t i);
+
 /* alias_add
  * Add an alias from a line read from .ncshrc config file.
  * val is in form "cmd=command".

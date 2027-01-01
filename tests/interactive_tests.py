@@ -20,6 +20,8 @@ import sys
 import tempfile
 import termios
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 NCSH = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "./bin/ncsh")
 PROMPT = "❱ "
@@ -133,6 +135,418 @@ def check(name, output, *expected, absent=()):
         passed += 1
 
 
+def interrupt(line, setup=None, presses=1):
+    """Run line in a new shell, press Ctrl-C (again up to presses times when the prompt doesn't come back). Returns what's printed after it, and what the next command prints."""
+    home = tempfile.mkdtemp(prefix="ncsh-interrupt-")
+    sh = Shell(home)
+    try:
+        if setup:
+            sh.send(setup)
+        sh.drain()
+        os.write(sh.fd, line.encode() + b"\r")
+        time.sleep(0.5)
+        sh.drain()  # the echo of the line isn't output
+        out = sh.key(3, timeout=4 if presses == 1 else 1)
+        while PROMPT not in out and presses > 1:
+            presses -= 1
+            out += sh.key(3, timeout=1)
+        return out, sh.send("echo status=$? next", timeout=2)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def ctrl_c_tests():
+    """Ctrl-C stops everything on the line, not only the program that's running."""
+    stops = [
+        ("while loop", "while true; do sleep 30; done"),
+        ("until loop", "until false; do sleep 30; done"),
+        ("for loop", "for i in 1 2 3; do sleep 30; done"),
+        ("C-style for loop", "for ((;;)); do sleep 30; done"),
+        ("nested loops", "while true; do for i in 1 2; do sleep 30; done; done"),
+        ("loop in a function", "f() { while true; do sleep 30; done; }; f"),
+        ("loop of builtins", "while true; do true; done"),
+        ("loop of short programs", "while true; do /bin/true; done"),
+        ("loop of pipelines", "while true; do sleep 30 | cat; done"),
+        ("loop in eval", "eval 'while true; do sleep 30; done'"),
+        ("loop of command substitutions", "while true; do echo $(sleep 30) >/dev/null; done"),
+        ("wait", "sleep 30 & wait"),
+        ("wait for a pid", "sleep 30 & wait $!"),
+        ("read", "read x"),
+        ("mapfile", "mapfile x"),
+    ]
+    skips = [
+        ("; list", "sleep 30; echo SECOND"),
+        ("|| list", "sleep 30 || echo SECOND"),
+        ("if condition", "if sleep 30; then echo SECOND; else echo SECOND; fi"),
+        ("negation", "! sleep 30 && echo SECOND"),
+        ("command with an interrupted substitution", "echo SECOND $(sleep 30)"),
+        ("loop over an interrupted substitution", "for i in 1 $(sleep 30); do echo SECOND; done"),
+    ]
+    # each case has its own shell and spends its time waiting: run several at once
+    with ThreadPoolExecutor(8) as pool, warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
+        # a Ctrl-C that arrives while a program is already exiting is lost, in bash too: press it again
+        stopped = list(pool.map(lambda case: interrupt(case[1], presses=8 if "/bin/true" in case[1] else 1), stops))
+        skipped = list(pool.map(lambda case: interrupt(case[1]), skips))
+        # like bash: with a trap for INT Ctrl-C still ends a loop, but not a list
+        trapped_loop = interrupt("while true; do sleep 30; done", setup="trap 'true' INT")
+        trapped_list = interrupt("sleep 30; echo SECOND", setup="trap 'true' INT")
+    for (name, _), (out, after) in zip(stops, stopped):
+        check(f"Ctrl-C stops: {name}", out, PROMPT)
+        check(f"status and next command after Ctrl-C: {name}", after, "status=130 next")
+    for (name, _), (out, _) in zip(skips, skipped):
+        check(f"Ctrl-C skips the rest: {name}", out, PROMPT, absent=("SECOND",))
+    check("Ctrl-C with a trap for INT ends a loop", trapped_loop[1], "status=130 next")
+    check("Ctrl-C with a trap for INT continues a list", trapped_list[0], "SECOND")
+
+
+def history_tests():
+    """The history file is shared: a session only adds its own commands to it, as they're run."""
+    home = tempfile.mkdtemp(prefix="ncsh-history-")
+    path = os.path.join(home, ".config", "ncsh", "ncsh_history")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as f:
+        f.write("echo old\necho old\necho other\n")
+
+    def saved():
+        with open(path) as f:
+            return f.read()
+
+    shells = []
+
+    def shell():
+        shells.append(Shell(home))
+        return shells[-1]
+
+    try:
+        first, second = shell(), shell()
+        first.send("echo from first")
+        check("a command is saved when it's run", saved(), "echo other\necho from first\n")
+        second.send("echo from second")
+        with open(path, "a") as f:  # like ncsh-bash
+            f.write("echo from bash\n")
+        everything = "echo old\necho old\necho other\necho from first\necho from second\necho from bash\n"
+        for sh in (first, second):
+            os.write(sh.fd, b"exit\r")
+            sh.read_until(lambda t: "exit" in t[t.find("\n"):], 3)
+        check("exit keeps the commands of other sessions", saved(), everything)
+
+        sh = shell()
+        sh.send("echo twice")
+        sh.send("echo twice")
+        check("a repeated command is saved once", saved(), "echo twice\n", absent=("echo twice\necho twice",))
+        sh.send("cat <<EOF", wait_for=CONTINUATION)
+        sh.send("in the here-document", wait_for=CONTINUATION)
+        sh.send("EOF")
+        check("lines of a here-document aren't saved as commands", saved(), absent=("in the here-document", "EOF"))
+        sh.send("eval 'echo in eval'")
+        check("a command in eval isn't saved", saved(), "eval 'echo in eval'\n", absent=("\necho in eval",))
+        sh.send("fi")
+        check("a syntax error is saved", saved(), "\nfi\n")
+        check("history add", sh.send("history add 'echo added'; echo status=$?"), "status=0")
+        check("history add is saved", saved(), "\necho added\n")
+
+        # the terminal is closed while a command runs
+        sh.drain()
+        os.write(sh.fd, b"sleep 5 # closed\r")
+        time.sleep(0.4)
+        os.kill(sh.pid, signal.SIGKILL)
+        check("a command is saved before it ends", saved(), "sleep 5 # closed\n")
+
+        # clean and rm change the file, which has more than this session loaded
+        sh = shell()
+        with open(path, "a") as f:
+            f.write("echo added later\necho from first\n")
+        check("a command after history clean", sh.send("history clean; echo still here"), "\nstill here")
+        text = saved()
+        check("history clean keeps other sessions' commands", text, "echo added later\n")
+        check("history clean removes duplicates", str([text.count(c + "\n") for c in ("echo old", "echo from first")]),
+              "[1, 1]")
+        check("history clean reloads", sh.send("history"), "echo added later\n")
+        with open(path, "a") as f:
+            f.write("echo added last\n")
+        sh.send("history rm 'echo from second'")
+        text = saved()
+        check("history rm", text, "echo added last\n", "echo from first\n", absent=("\necho from second\n",))
+        out = sh.send("history")
+        check("history rm removes it from this session", out, "echo from first\n", "echo added last\n",
+              absent=("\necho from second\n",))
+        check("history rm of what isn't there", sh.send("history rm nothing"), "was not found")
+        check("the shell still works", sh.send("history count; echo fine"), "fine")
+        check("permissions of the history file", oct(os.stat(path).st_mode & 0o777), "0o600")
+        check("nothing else is left next to it", str([n for n in os.listdir(os.path.dirname(path)) if "ncsh_history" in n]),
+              "['ncsh_history']")
+    finally:
+        for sh in shells:
+            sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+PASTE = b"\x1b[200~%s\x1b[201~"
+CTRL_LEFT, CTRL_RIGHT, ALT_DOT = b"\x1b[1;5D", b"\x1b[1;5C", b"\x1b."
+LEFT, RIGHT, END = b"\x1b[D", b"\x1b[C", b"\x1b[F"
+
+
+def editor_checks(name, sh, prompt):
+    """The line editor, in ncsh and in ncsh-bash (tests/bash/interactive_bash_tests.py)."""
+    def typed(keys):
+        sh.drain()
+        os.write(sh.fd, keys)
+        time.sleep(0.2)
+        return sh.send("", wait_for=prompt)
+
+    def output(keys):  # without the line itself: what's after its last redraw
+        out = typed(keys)
+        return out[out.find("\n"):]
+
+    # pasted text is only text: a tab doesn't complete, a newline doesn't run anything
+    out = output(PASTE % b"if true; then\r\techo indented\r\tprintf '<%s>\\n' 'a\tb'\rfi")
+    check(f"{name}: paste with tabs", out, "\nindented\n<a\tb>\n", absent=("command not found",))
+    check(f"{name}: paste one line with a tab", output(PASTE % b"echo 'c\td'"), "\nc\td\n")
+    check(f"{name}: paste Windows line ends", output(PASTE % b"echo 'l1\r\nl2'"), "\nl1\nl2\n")
+    check(f"{name}: paste control characters", output(PASTE % b"echo x\x01\x15\x17y\x1b[Dz"), "\nxyz\n")
+    sh.drain()
+    os.write(sh.fd, PASTE % b"echo not run\r")
+    time.sleep(0.3)
+    sh.drain()
+    check(f"{name}: a pasted newline waits for enter", ANSI.sub("", sh.out[-60:]), absent=("\nnot run",))
+    sh.key(3, wait_for=prompt)
+    sh.send("echo before1", wait_for=prompt)
+    sh.send("echo before2", wait_for=prompt)
+    typed(PASTE % b"true\rtrue\rtrue\r")
+    check(f"{name}: paste keeps the history", output(b"\x12before1"), "\nbefore1\n")
+
+    # typed while a command runs: the terminal makes a newline of enter
+    sh.drain()
+    os.write(sh.fd, b"sleep 0.6\r")
+    time.sleep(0.2)
+    os.write(sh.fd, b"echo ahead$((1+1))\recho again$((1+2))\r")
+    out = sh.read_until(lambda t: "\nagain3\n" in t and t.rstrip(" ").endswith(prompt.strip()), 4)
+    check(f"{name}: commands typed ahead run", out, "\nahead2\n", "\nagain3\n")
+
+    check(f"{name}: Ctrl-Left", output(b"echo aa bb" + CTRL_LEFT + b"X"), "\naa Xbb\n")
+    check(f"{name}: Ctrl-Right", output(b"echo aa bb\x01" + CTRL_RIGHT * 2 + b"X"), "\naaX bb\n")
+    check(f"{name}: Ctrl-Delete", output(b"echo aa bb" + CTRL_LEFT * 2 + b"\x1b[3;5~"), "\nbb\n")
+    check(f"{name}: shift and arrows", output(b"echo ab\x1b[1;2DX"), "\naXb\n")
+
+    sh.send("echo first 'last word'", wait_for=prompt)
+    check(f"{name}: Alt-. inserts the last argument", output(b"echo A " + ALT_DOT), "\nA last word\n")
+    sh.send("echo older", wait_for=prompt)
+    sh.send("echo newer", wait_for=prompt)
+    check(f"{name}: Alt-. again: the command before", output(b"echo B " + ALT_DOT * 2 + b" C"), "\nB older C\n")
+    check(f"{name}: Alt-. in the middle", output(b"echo D  E" + b"\x1b[D" * 2 + ALT_DOT), "\nD C E\n")
+
+    # ghost text: the rest of an earlier command
+    for key, accept in ("Right", RIGHT), ("End", END), ("Ctrl-F", b"\x06"), ("Ctrl-E", b"\x05"):
+        word = "ghost" + key.replace("-", "").lower()
+        sh.send(f"echo {word}s one/two three", wait_for=prompt)
+        check(f"{name}: {key} accepts ghost text", output(f"echo {word}".encode() + accept),
+              f"\n{word}s one/two three\n")
+    sh.send("echo wordghosts one/two three", wait_for=prompt)
+    check(f"{name}: Ctrl-Right accepts a word", output(b"echo wordgh" + CTRL_RIGHT), "\nwordghosts\n")
+    sh.send("echo pathghosts one/two three", wait_for=prompt)
+    check(f"{name}: Ctrl-Right again", output(b"echo pathgh" + CTRL_RIGHT * 2 + b"X"), "\npathghosts oneX\n")
+    sh.send("echo tabghosts one", wait_for=prompt)
+    check(f"{name}: Tab doesn't accept ghost text", output(b"echo tabgh\t"), "\ntabgh\n")
+    sh.send("echo entghosts one", wait_for=prompt)
+    check(f"{name}: Enter doesn't accept ghost text", output(b"echo entgh"), "\nentgh\n")
+    sh.send("echo midghosts one", wait_for=prompt)
+    check(f"{name}: Right in the line only moves", output(b"echo midgh" + LEFT + RIGHT), "\nmidgh\n")
+    check(f"{name}: End in the line only moves", output(b"echo midgh" + LEFT + END), "\nmidgh\n")
+    check(f"{name}: Right without ghost text", output(b"echo nothing_like_it" + RIGHT), "\nnothing_like_it\n")
+
+
+
+TAB, SHIFT_TAB, UP, DOWN, ESC, ENTER = b"\t", b"\x1b[Z", b"\x1b[A", b"\x1b[B", b"\x1b", b"\r"
+
+
+def list_files(home):
+    for name in ["p_alpha", "p_beta", "p_gamma", "lo_ng_one", "lo_ng_two", "é_à1", "é_á2"] + [f"m_{i:02}" for i in range(40)] + \
+            [f"w_{i:02}" for i in range(40)] + ["w_" + "long" * 40, "v_short", "v_" + "long" * 40]:
+        open(os.path.join(home, name), "w").close()
+
+
+def list_checks(name, sh, prompt):
+    """The list of completions, in ncsh and in ncsh-bash. The directory has the files of list_files."""
+    def typed(*keys):  # each at once: like typing fast
+        sh.drain()
+        for k in keys:
+            os.write(sh.fd, k)
+            time.sleep(0.15)
+        return sh.send("", wait_for=prompt, timeout=2)
+
+    def output(*keys):
+        out = typed(*keys)
+        return out[out.find("\n"):]
+
+    line = b"echo p_" + TAB
+    check(f"{name}: list, nothing is chosen", output(line), "\np_\n")
+    sh.drain()
+    os.write(sh.fd, line)
+    check(f"{name}: list is shown", sh.read_until(lambda t: "gamma" in t, 2), "\np_alpha  p_beta   p_gamma")
+    sh.send("", wait_for=prompt)
+    os.write(sh.fd, b"echo w_" + TAB)
+    out = sh.read_until(lambda t: "w_longlong" in t, 2)
+    check(f"{name}: list, a very long name doesn't take the other columns", out, "\nw_00" + " " * 18 + "w_01 ")
+    check(f"{name}: list, a very long name is cut", out, "  w_longlonglonglongl\u2026")
+    check(f"{name}: list, a very long name is chosen", output(SHIFT_TAB + ENTER), "\nw_" + "long" * 40 + "\n")
+    os.write(sh.fd, b"echo v_" + TAB)
+    check(f"{name}: list, a long name is whole when all of them fit", sh.read_until(lambda t: "v_short" in t, 2),
+          "\nv_" + "long" * 40 + "\nv_short")
+    sh.send("", wait_for=prompt)
+    check(f"{name}: list, tab chooses", output(line + TAB + ENTER), "\np_alpha\n")
+    check(f"{name}: list, enter keeps the choice only", output(line + TAB + ENTER, b"x"), "\np_alpha x\n")
+    check(f"{name}: list, tab again", output(line + TAB * 2 + ENTER), "\np_beta\n")
+    check(f"{name}: list, tab slowly", output(line, TAB, TAB, ENTER), "\np_beta\n")
+    check(f"{name}: list, tab after the last", output(line + TAB * 4 + ENTER), "\np_alpha\n")
+    check(f"{name}: list, shift-tab", output(line + TAB * 2 + SHIFT_TAB + ENTER), "\np_alpha\n")
+    check(f"{name}: list, shift-tab first", output(line + SHIFT_TAB + ENTER), "\np_gamma\n")
+    check(f"{name}: list, right and left", output(line + RIGHT * 3 + LEFT + ENTER), "\np_beta\n")
+    check(f"{name}: list, down", output(b"echo m_" + TAB + DOWN * 2 + ENTER), "\nm_33\n")
+    check(f"{name}: list, down in a short row", output(b"echo m_" + TAB + SHIFT_TAB + UP + RIGHT * 5 + DOWN + ENTER),
+          "\nm_39\n")
+    check(f"{name}: list, down after the last row", output(b"echo m_" + TAB + DOWN * 3 + ENTER), "\nm_00\n")
+    check(f"{name}: list, up", output(b"echo m_" + TAB + DOWN * 2 + UP + ENTER), "\nm_00\n")
+    check(f"{name}: list, up from the first row", output(b"echo m_" + TAB + DOWN + UP + ENTER), "\nm_33\n")
+    check(f"{name}: list, up from the first row, short last row",
+          output(b"echo m_" + TAB + DOWN + RIGHT * 9 + UP + ENTER), "\nm_09\n")
+    check(f"{name}: list, escape", output(line + TAB, ESC, b"x"), "\np_x\n")
+    check(f"{name}: list, Ctrl-G", output(line + TAB + b"\x07x"), "\np_x\n")
+    check(f"{name}: list, another key keeps the choice", output(line + TAB + b"x"), "\np_alpha x\n")
+    check(f"{name}: list, typing closes it", output(line + b"al" + TAB), "\np_alpha\n")
+    check(f"{name}: list, the common start is completed", output(b"echo lo" + TAB), "\nlo_ng_\n")
+    check(f"{name}: list, escape keeps the common start", output(b"echo lo" + TAB * 2, ESC), "\nlo_ng_\n")
+    check(f"{name}: list, the common start has whole characters", output("echo é".encode() + TAB), "\né_\n")
+    check(f"{name}: list, in the middle of a line", output(b"echo p_ end" + LEFT * 4 + TAB * 3 + ENTER, b"X"),
+          "\np_beta X end\n")
+    sh.send("echo p_ghost and more", wait_for=prompt)
+    check(f"{name}: list hides ghost text", output(line + RIGHT + ENTER), "\np_alpha\n")
+    sh.drain()
+    os.write(sh.fd, line + TAB)
+    time.sleep(0.15)
+    sh.key(3, wait_for=prompt)
+    check(f"{name}: Ctrl-C in the list", output(b"echo after"), "\nafter\n")
+
+
+def tab_checks(name, sh, prompt):
+    """NCSH_TAB=accept: tab is like the right arrow, twice completes. The directory has the files of list_files."""
+    def output(*keys, wait=0.15):
+        sh.drain()
+        for k in keys:
+            os.write(sh.fd, k)
+            time.sleep(wait)
+        out = sh.send("", wait_for=prompt, timeout=2)
+        return out[out.find("\n"):]
+
+    sh.send("echo p_ghost", wait_for=prompt)
+    check(f"{name}: a tab completes without NCSH_TAB", output(b"echo p_a" + TAB), "\np_alpha\n")
+    sh.send("NCSH_TAB=accept", wait_for=prompt)
+    sh.send("echo ghost_text", wait_for=prompt)
+    sh.send("echo p_ghost", wait_for=prompt)
+    check(f"{name}: a tab accepts ghost text", output(b"echo p_", TAB), "\np_ghost\n")
+    check(f"{name}: a tab doesn't complete", output(b"echo v_s", TAB), "\nv_s\n")
+    check(f"{name}: a tab moves right", output(b"echo xz" + LEFT, TAB, b"y"), "\nxzy\n")
+    check(f"{name}: two tabs complete", output(b"echo p_a", TAB + TAB), "\np_alpha\n")
+    check(f"{name}: two tabs, slower", output(b"echo p_a", TAB, TAB), "\np_alpha\n")
+    check(f"{name}: two tabs complete what was typed, not the ghost text", output(b"echo p_", TAB, TAB, TAB + ENTER),
+          "\np_alpha\n")
+    check(f"{name}: two tabs in a line", output(b"echo p_a end" + LEFT * 4, TAB, TAB, b"X"), "\np_alpha X end\n")
+    check(f"{name}: a late tab doesn't take ghost text back", output(b"echo gho", TAB, TAB, wait=0.8),
+          "\nghost_text\n")
+    check(f"{name}: a late tab completes when the first did nothing", output(b"echo lo_ng_o", TAB, TAB, wait=0.8),
+          "\nlo_ng_one\n")
+    check(f"{name}: another key between two tabs", output(b"echo gho", TAB, b"z", TAB), "\nghost_textz\n")
+    check(f"{name}: tabs in the list", output(b"echo p_", TAB + TAB, TAB, TAB, ENTER), "\np_beta\n")
+    sh.send("unset NCSH_TAB", wait_for=prompt)
+    check(f"{name}: a tab completes after unset NCSH_TAB", output(b"echo p_a" + TAB), "\np_alpha\n")
+
+
+def tab_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-tab-")
+    list_files(home)
+    sh = Shell(home)
+    try:
+        tab_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def list_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-list-")
+    list_files(home)
+    sh = Shell(home)
+    try:
+        list_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def editor_tests():
+    home = tempfile.mkdtemp(prefix="ncsh-editor-")
+    os.mkdir(os.path.join(home, "a_directory"))  # what a tab would complete
+    sh = Shell(home)
+    try:
+        editor_checks("ncsh", sh, PROMPT)
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def completion_tests():
+    """Tab in ncsh: commands, paths and variables. ncsh-bash has bash's completions too, see its tests."""
+    home = tempfile.mkdtemp(prefix="ncsh-completion-")
+    for name in "a file", "unique_file", "only/inside":
+        path = os.path.join(home, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+    for name in "a_directory", "bin", "unique_dir":
+        os.mkdir(os.path.join(home, name))
+    program = os.path.join(home, "bin", "zq_program")
+    with open(program, "w") as f:
+        f.write('#!/bin/sh\necho "program[$*]"\n')
+    os.chmod(program, 0o755)
+    sh = Shell(home)
+
+    def tab(line, after=b""):
+        sh.drain()
+        os.write(sh.fd, line.encode() + b"\t" + after)
+        time.sleep(0.2)
+        out = sh.send("", timeout=2)
+        return out[out.find("\n"):]
+
+    try:
+        sh.send("export PATH=$PATH:$HOME/bin MY_EXPORTED_VAR=exported")
+        sh.send("MY_SHELL_VAR=shell")
+        sh.send("zq_function() { echo \"function[$*]\"; }")
+        sh.send("alias zqalias='echo aliased'")
+        check("complete a program", tab("zq_p", b"x"), "\nprogram[x]\n")
+        check("complete a function", tab("zq_f", b"x"), "\nfunction[x]\n")
+        check("complete an alias", tab("zqa", b"x"), "\naliased x\n")
+        check("complete a builtin", tab("unali", b"zqalias; echo $?"), "\n0\n")
+        check("complete a builtin of the executor", tab("readarr", b"</dev/null; echo $?"), "\n0\n")
+        check("complete after a pipe", tab("true && zq_p", b"y"), "\nprogram[y]\n")
+        check("complete a program by its path", tab("./bin/zq", b"z"), "\nprogram[z]\n")
+        check("complete a file", tab("echo unique_f"), "\nunique_file\n")
+        check("complete a file with a space", tab("echo a\\ f"), "\na file\n")
+        check("complete in quotes", tab("echo 'a f"), "\na file\n")
+        check("complete a directory", tab("echo a_d", b"x"), "\na_directory/x\n")
+        check("complete in a directory", tab("echo ~/only/ins", b"; echo x"), "/only/inside\nx\n")
+        check("complete after a redirection", tab("echo to_file >unique_f", b"; cat unique_file"), "\nto_file\n")
+        check("complete a directory for cd", tab("cd unique_", b"; pwd; cd"), "/unique_dir\n")
+        check("complete a variable", tab("echo $MY_SH"), "\nshell\n")
+        check("complete an exported variable", tab("echo $MY_EX"), "\nexported\n")
+        check("complete a variable in braces", tab("echo ${MY_SH", b"x"), "\nshellx\n")
+        check("complete a variable in quotes", tab('echo "a $MY_SH', b'"'), "\na shell\n")
+        check("complete nothing", tab("echo zzz_nothing"), "\nzzz_nothing\n")
+        check("complete the middle of a line", tab("echo unique_f end" + "\x1b[D" * 4, b"X"), "\nunique_file X end\n")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -237,6 +651,10 @@ def main():
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
+    with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests)]:
+            result.result()
+    ctrl_c_tests()
 
     print(f"interactive tests: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

@@ -5,7 +5,9 @@ extern "C" {
 
 typedef struct bestlineCompletions {
     unsigned long len;
-    char **cvec;
+    char **cvec;   /* the whole line with each completion */
+    char **labels; /* what the list shows for each, 0 for the line */
+    char *common;  /* the line with what several completions start with, 0 when that's no more than what was typed */
 } bestlineCompletions;
 
 typedef void(bestlineCompletionCallback)(const char *, int,
@@ -14,17 +16,21 @@ typedef char *(bestlineHintsCallback)(const char *, const char **, const char **
 typedef void(bestlineFreeHintsCallback)(void *);
 typedef unsigned(bestlineXlatCallback)(unsigned);
 typedef void(bestlineOnHistoryLoadedCallback(const char *, int));
-typedef void(bestlineHistoryCleanCallback(char **, unsigned));
-typedef void(bestlineHistoryRemoveCallback(const char *, int, char **, unsigned));
+typedef void(bestlineHistoryCleanCallback(void));
+typedef void(bestlineHistoryRemoveCallback(const char *));
+typedef void(bestlineHistoryAddCallback(const char *));
 
 void bestlineSetCompletionCallback(bestlineCompletionCallback *);
 void bestlineSetHintsCallback(bestlineHintsCallback *);
 void bestlineSetFreeHintsCallback(bestlineFreeHintsCallback *);
 void bestlineAddCompletion(bestlineCompletions *, const char *);
+void bestlineAddCompletionLabel(bestlineCompletions *, const char *, const char *);
+void bestlineSetCompletionCommon(bestlineCompletions *, const char *);
 void bestlineSetXlatCallback(bestlineXlatCallback *);
 void bestlineSetOnHistoryLoadedCallback(bestlineOnHistoryLoadedCallback *);
 void bestlineSetOnHistoryCleanCallback(bestlineHistoryCleanCallback *);
 void bestlineSetOnHistoryRemoveCallback(bestlineHistoryRemoveCallback *);
+void bestlineSetOnHistoryAddCallback(bestlineHistoryAddCallback *);
 
 char *bestline(const char *);
 char *bestlineInit(const char *, const char *);
@@ -36,10 +42,10 @@ int bestlineHistoryLoad(const char *);
 int bestlineHistorySave(const char *);
 int bestlineHistoryPrint(int fd);
 unsigned bestlineHistoryCount();
-void bestlineHistoryCountDecrement();
 char **bestlineHistory();
 int bestlineHistoryClean();
-int bestlineHistoryRemove(const char *, int);
+int bestlineHistoryRemove(const char *);
+int bestlineHistoryAddSave(const char *);
 void bestlineBalanceMode(char);
 void bestlineEmacsMode(char);
 void bestlineClearScreen(int);
@@ -51,6 +57,7 @@ void bestlineLlamaMode(char);
 void bestlineMaskModeDisable(void);
 void bestlineMaskModeEnable(void);
 void bestlineNoSuspendMode(char);
+void bestlineTabAcceptsMode(char);
 
 void bestlineUserIO(int (*)(int, void *, int), int (*)(int, const void *, int),
                     int (*)(int, int, int));

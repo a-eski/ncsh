@@ -186,10 +186,7 @@ static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, s
             element = i >= 0 ? array_get(var->val.a, i) : NULL;
         }
         else if (idx == 0) {
-            element = var->type == V_STR ? &var->val.s : NULL;
-            if (var->type == V_NUM) {
-                return var->val.n.value.i;
-            }
+            element = &var->val.s;
         }
         if (!element) {
             return 0;
@@ -198,9 +195,6 @@ static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, s
         value_len = element->length ? element->length - 1 : 0;
     }
     else if (var) {
-        if (var->type == V_NUM) {
-            return var->val.n.value.i;
-        }
         value = var->val.s.value;
         value_len = var->val.s.length ? var->val.s.length - 1 : 0;
     }
@@ -221,6 +215,13 @@ static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, s
     if (a->depth >= ARITH_MAX_DEPTH) {
         arith_error(a, "expression recursion level exceeded");
         return 0;
+    }
+    bool number = true;
+    for (size_t i = 0; i < value_len && number; ++i) {
+        number = value[i] >= '0' && value[i] <= '9';
+    }
+    if (!number) { // evaluating the text can change the variable it's from: x="x=5"
+        value = estrdup(&(Str){.value = (char*)value, .length = value_len + 1}, a->scratch)->value;
     }
     Arith inner = {.s = value, .len = value_len, .sh = a->sh, .scratch = a->scratch, .skip = a->skip,
                    .depth = a->depth + 1};
@@ -245,10 +246,14 @@ static void arith_var_set_sub(Arith* restrict a, const char* restrict name, size
     int n = snprintf(num, sizeof(num), "%lld", (long long)value);
     Str key = {.value = (char*)name, .length = name_len + 1};
     Str v = {.value = num, .length = (size_t)n + 1};
-    Assoc* m = vars_assoc_get(a->sh->vars, key);
-    if (m) {
+    if (vars_assoc_get(a->sh->vars, key)) {
+        Assoc* m = vars_assoc(a->sh, key, false);
+        if (!m) {
+            arith_error(a, "readonly variable");
+            return;
+        }
         Str k = has_sub && idx < INT64_MIN + (int64_t)a->nkeys ? a->keys[idx - INT64_MIN] : Str_Lit("0");
-        assoc_set(m, k, v, &a->sh->arena);
+        assoc_set(m, k, v);
         return;
     }
     if (has_sub) {
@@ -264,7 +269,7 @@ static void arith_var_set_sub(Arith* restrict a, const char* restrict name, size
             arith_error(a, "bad array subscript");
             return;
         }
-        array_set(arr, idx, v, &a->sh->arena);
+        array_set(arr, idx, v);
         return;
     }
     if (!vars_set_str(a->sh, key, v)) {

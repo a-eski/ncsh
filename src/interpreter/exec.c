@@ -52,6 +52,9 @@ extern sig_atomic_t vm_child_pid;
 static volatile sig_atomic_t trap_pending[65];
 static volatile sig_atomic_t trap_any;
 
+volatile sig_atomic_t shell_interrupted;
+#define EXIT_INTERRUPTED (128 + SIGINT)
+
 static void exec_trap_handler(int sig)
 {
     if (sig > 0 && sig < 65) {
@@ -74,13 +77,13 @@ typedef struct Func_Table {
 } Func_Table;
 
 /* Saved_Var
- * A variable's value before local or a NAME=value prefix changed it, restored afterwards.
+ * A variable's value before local or a NAME=value prefix changed it, restored afterwards. It owns the value: the
+ * variable doesn't have it in the meantime. On the heap, local runs in a deeper call than the function it's for.
  */
 typedef struct Saved_Var Saved_Var;
 struct Saved_Var {
     Str name;
-    bool had_value;
-    Var value;
+    Var value; // V_EMPTY when it wasn't set
     char* env; // the environment's value when the variable was exported, NULL when it wasn't
     Saved_Var* next;
 };
@@ -104,7 +107,21 @@ typedef struct {
 [[nodiscard]]
 static inline bool exec_stopping(Exec* restrict ex)
 {
-    return ex->breaks || ex->continues || ex->returning || ex->aborted || ex->sh->exit_requested;
+    return shell_interrupted || ex->breaks || ex->continues || ex->returning || ex->aborted || ex->sh->exit_requested;
+}
+
+/* sigint_restart
+ * Whether SIGINT restarts a blocking read or waitpid (the default). It's off while a builtin that blocks runs, so that
+ * Ctrl-C ends it. Only for the shell's own handler (signals.h), a trap for INT keeps its settings.
+ */
+static void sigint_restart(bool restart)
+{
+    struct sigaction sa;
+    if (sigaction(SIGINT, NULL, &sa) || !(sa.sa_flags & SA_SIGINFO)) {
+        return;
+    }
+    sa.sa_flags = restart ? sa.sa_flags | SA_RESTART : sa.sa_flags & ~SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
 }
 
 static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch);
@@ -178,6 +195,33 @@ static int exec_status_normalize(int status)
     return status & 0xFF;
 }
 
+/* Params_Save
+ * The positional parameters while a function or a sourced file has its own.
+ */
+typedef struct {
+    Str* params;
+    size_t count;
+    void* owned;
+} Params_Save;
+
+[[nodiscard]]
+static Params_Save params_replace(Shell* restrict sh, Str* restrict params, size_t count)
+{
+    Params_Save save = {.params = sh->params, .count = sh->params_count, .owned = sh->params_owned};
+    sh->params = params;
+    sh->params_count = count;
+    sh->params_owned = NULL;
+    return save;
+}
+
+static void params_restore(Shell* restrict sh, Params_Save save)
+{
+    free(sh->params_owned); // from a set -- in the function
+    sh->params = save.params;
+    sh->params_count = save.count;
+    sh->params_owned = save.owned;
+}
+
 /* exec_expand_words
  * Brace expansion, then word expansion, of each word into out. Returns: false when expansion failed.
  */
@@ -239,30 +283,36 @@ static int exec_expansion_failed(Exec* restrict ex)
 
 /* Variables */
 
+/* var_save
+ * Move a variable's value to list: the variable is unset until it's assigned, vars_restore_to moves the value back.
+ */
 static void var_save(Exec* restrict ex, Str name, Saved_Var** restrict list)
 {
-    Saved_Var* s = arena_malloc(&ex->sh->arena, 1, Saved_Var);
-    s->name = *estrdup(&name, &ex->sh->arena);
-    Var* v = vars_get(ex->sh->vars, name);
-    s->had_value = v != NULL;
+    Saved_Var* s = heap_malloc(1, Saved_Var);
+    s->name = (Str){.value = heap_malloc(name.length, char), .length = name.length};
+    memcpy(s->name.value, name.value, name.length - 1);
+    Var* v = vars_slot(ex->sh->vars, name);
     if (v) {
-        s->value = *v;
+        s->value = var_take(v);
     }
     const char* env = getenv(s->name.value);
     if (env) {
         size_t len = strlen(env);
-        s->env = arena_malloc(&ex->sh->arena, len + 1, char);
-        memcpy(s->env, env, len + 1);
+        s->env = heap_malloc(len + 1, char);
+        memcpy(s->env, env, len);
     }
     s->next = *list;
     *list = s;
 }
 
+/* var_restore
+ * Put the value back and free s.
+ */
 static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
 {
-    Var* v = vars_add_or_get(ex->sh->vars, s->name, &ex->sh->arena);
+    Var* v = vars_add_or_get(ex->sh->vars, s->name);
     if (v) {
-        *v = s->had_value ? s->value : (Var){0};
+        var_put(v, s->value);
     }
     if (s->env) {
         setenv(s->name.value, s->env, 1);
@@ -270,6 +320,9 @@ static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
     else {
         unsetenv(s->name.value);
     }
+    free(s->env);
+    free(s->name.value);
+    free(s);
 }
 
 /* vars_restore_to
@@ -278,8 +331,9 @@ static void var_restore(Exec* restrict ex, Saved_Var* restrict s)
 static void vars_restore_to(Exec* restrict ex, Saved_Var** restrict list, Saved_Var* mark)
 {
     while (*list && *list != mark) {
-        var_restore(ex, *list);
-        *list = (*list)->next;
+        Saved_Var* s = *list;
+        *list = s->next;
+        var_restore(ex, s);
     }
 }
 
@@ -336,25 +390,256 @@ static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
                   a->value.value[a->value.length - 2] == ')';
 }
 
-static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t count, Fields* restrict out,
-                              Arena* restrict scratch);
+/* Assign_Item
+ * An element of NAME=(...), expanded.
+ */
+typedef struct {
+    enum {
+        ITEM_NEXT,  // word: the index after the previous element
+        ITEM_INDEX, // [sub]=word: idx, negative counts back from the end of the array
+        ITEM_KEY    // of an associative array
+    } type;
+    bool append; // [sub]+=word
+    Str sub;     // the subscript's text
+    int64_t idx;
+    Str key;
+    Str value;
+} Assign_Item;
 
-/* array_index
- * A subscript: an arithmetic expression, negative counts back from the end of the array.
+/* Expanded_Assign
+ * An assignment whose names, subscripts and values are expanded: storing it evaluates nothing.
+ */
+typedef struct {
+    Str name;
+    enum {
+        ASSIGN_SCALAR,  // NAME=value
+        ASSIGN_ELEMENT, // NAME[sub]=value
+        ASSIGN_LIST     // NAME=(...)
+    } type;
+    bool append; // +=
+    bool assoc;  // NAME is an associative array
+    bool fresh;  // a new local variable: += starts from nothing, not from the environment's value
+    Assign_Item element;
+    Assign_Item* items; // the list
+    size_t count;
+    size_t capacity;
+    Str value; // of a scalar
+    Str shown; // what set -x prints
+} Expanded_Assign;
+
+static void assign_item_push(Expanded_Assign* restrict e, Assign_Item item, Arena* restrict scratch)
+{
+    if (e->count == e->capacity) {
+        size_t capacity = e->capacity ? e->capacity * 2 : 8;
+        Assign_Item* items = arena_malloc(scratch, capacity, Assign_Item);
+        if (e->count) {
+            memcpy(items, e->items, e->count * sizeof(Assign_Item));
+        }
+        e->items = items;
+        e->capacity = capacity;
+    }
+    e->items[e->count++] = item;
+}
+
+/* assign_expand_list
+ * The words between the parentheses of NAME=(...): [sub]=value, or words expanded like arguments (split, globbed).
+ * For an associative array [key]=value, or key value key value ... like bash 5.1.
  */
 [[nodiscard]]
-static bool array_index(Shell* restrict sh, Str sub, Array* restrict a, int64_t* restrict idx, Arena* restrict scratch)
+static bool assign_expand_list(Shell* restrict sh, Str text, Expanded_Assign* restrict e, Arena* restrict scratch)
 {
-    if (!word_arith(sub, sh, scratch, idx)) {
+    Str inner = {.value = arena_malloc(scratch, text.length - 2, char), .length = text.length - 2};
+    memcpy(inner.value, text.value + 1, inner.length - 1);
+    Lexemes lexemes = {0};
+    lex(inner, &lexemes, scratch);
+
+    Str pending_key = {0};
+    for (size_t i = 0; i < lexemes.count; ++i) {
+        if (lexemes.ops[i] == T_NEWLINE) {
+            continue;
+        }
+        Str w = lexemes.strs[i];
+        char* close = NULL;
+        if (w.value[0] == '[') {
+            char* set = strstr(w.value, "]=");
+            char* append = strstr(w.value, "]+=");
+            close = set && append ? (set < append ? set : append) : (set ? set : append);
+        }
+        if (close) {
+            size_t sub_len = (size_t)(close - w.value) - 1;
+            Assign_Item item = {.type = e->assoc ? ITEM_KEY : ITEM_INDEX, .append = close[1] == '+'};
+            item.sub = (Str){.value = arena_malloc(scratch, sub_len + 1, char), .length = sub_len + 1};
+            memcpy(item.sub.value, w.value + 1, sub_len);
+            if (e->assoc) { // a string, not arithmetic
+                Str* key = word_expand_str(item.sub, WF_NONE, sh, scratch);
+                if (!key) {
+                    return false;
+                }
+                item.key = *key;
+            }
+            char* start = close + (item.append ? 3 : 2);
+            Str* value = word_expand_str((Str){.value = start, .length = w.length - (size_t)(start - w.value)},
+                                         WF_ASSIGNMENT, sh, scratch);
+            if (!value) {
+                return false;
+            }
+            item.value = *value;
+            assign_item_push(e, item, scratch);
+            continue;
+        }
+        if (e->assoc) {
+            Str* word = word_expand_str(w, WF_NONE, sh, scratch);
+            if (!word) {
+                return false;
+            }
+            if (!pending_key.value) {
+                pending_key = *word;
+                continue;
+            }
+            assign_item_push(e, (Assign_Item){.type = ITEM_KEY, .key = pending_key, .value = *word}, scratch);
+            pending_key = (Str){0};
+            continue;
+        }
+        Fields f = {0};
+        if (!exec_expand_words(sh, &w, 1, &f, scratch)) {
+            return false;
+        }
+        for (size_t k = 0; k < f.count; ++k) {
+            assign_item_push(e, (Assign_Item){.type = ITEM_NEXT, .value = f.strs[k]}, scratch);
+        }
+    }
+    if (pending_key.value) { // a key without its value: an empty value
+        assign_item_push(e, (Assign_Item){.type = ITEM_KEY, .key = pending_key, .value = Str_Lit("")}, scratch);
+    }
+
+    for (size_t i = 0; i < e->count; ++i) { // after all the values, like bash
+        if (e->items[i].type == ITEM_INDEX && !word_arith(e->items[i].sub, sh, scratch, &e->items[i].idx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* assign_expand
+ * The first half of an assignment: everything that can run code or change other variables ($( ), $((x=1)), ${x:=y}).
+ * The variable itself isn't changed, and out has nothing that points to a variable's value.
+ * assoc: the variable is an associative array, or will be one when it's stored.
+ * Returns: false when expansion failed (printed).
+ */
+[[nodiscard]]
+static bool assign_expand(Shell* restrict sh, Str raw, bool assoc, Expanded_Assign* restrict out,
+                          Arena* restrict scratch)
+{
+    Assign a;
+    assign_parse(raw, &a, scratch);
+    *out = (Expanded_Assign){.name = a.name, .append = a.append, .assoc = assoc, .shown = a.value};
+    if (a.compound) {
+        out->type = ASSIGN_LIST;
+        return assign_expand_list(sh, a.value, out, scratch);
+    }
+
+    Str* key = NULL;
+    if (a.has_sub && assoc) { // the key is a string, not arithmetic
+        key = word_expand_str(a.sub, WF_NONE, sh, scratch);
+        if (!key) {
+            return false;
+        }
+    }
+    Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
+    if (!value) {
         return false;
     }
-    if (*idx < 0) {
-        *idx += array_max(a) + 1;
-        if (*idx < 0) {
-            tty_fprintln(stderr, "ncsh: %s: bad array subscript", sub.value);
+    out->value = *value;
+    out->shown = *value;
+    if (!a.has_sub) {
+        out->type = ASSIGN_SCALAR;
+        return true;
+    }
+
+    out->type = ASSIGN_ELEMENT;
+    out->element = (Assign_Item){.type = key ? ITEM_KEY : ITEM_INDEX, .append = a.append, .sub = a.sub, .value = *value};
+    if (key) {
+        out->element.key = *key;
+        return true;
+    }
+    return word_arith(a.sub, sh, scratch, &out->element.idx);
+}
+
+static void assign_store_key(Assoc* restrict m, Assign_Item* restrict item, Arena* restrict scratch)
+{
+    Str* old = item->append ? assoc_get(m, item->key) : NULL;
+    assoc_set(m, item->key, old ? *estrcat(old, &item->value, scratch) : item->value);
+}
+
+/* assign_store_index
+ * next: the index for an element without a subscript, moved to the one after this element.
+ * Returns: false when the subscript is negative and before the start of the array (printed).
+ */
+[[nodiscard]]
+static bool assign_store_index(Array* restrict arr, Assign_Item* restrict item, int64_t* restrict next,
+                               Arena* restrict scratch)
+{
+    int64_t idx = item->type == ITEM_NEXT ? *next : item->idx;
+    if (idx < 0) {
+        idx += array_max(arr) + 1;
+        if (idx < 0) {
+            tty_fprintln(stderr, "ncsh: %s: bad array subscript", item->sub.value);
+            return false;
+        }
+    }
+    Str* old = item->append ? array_get(arr, idx) : NULL;
+    array_set(arr, idx, old ? *estrcat(old, &item->value, scratch) : item->value);
+    *next = idx + 1;
+    return true;
+}
+
+/* assign_store
+ * The second half of an assignment: change the variable. Nothing is expanded or evaluated here.
+ * Returns: false when the variable is readonly or a subscript is bad (printed).
+ */
+[[nodiscard]]
+static bool assign_store(Shell* restrict sh, Expanded_Assign* restrict e, Arena* restrict scratch)
+{
+    if (e->type == ASSIGN_SCALAR) {
+        if (e->append ? !vars_append_str(sh, e->name, e->value, !e->fresh) : !vars_set_str(sh, e->name, e->value)) {
             sh->status = EXIT_FAILURE;
             return false;
         }
+        return true;
+    }
+
+    bool clear = e->type == ASSIGN_LIST && !e->append;
+    if (e->assoc) {
+        Assoc* m = vars_assoc(sh, e->name, clear);
+        if (!m) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        if (e->type == ASSIGN_ELEMENT) {
+            assign_store_key(m, &e->element, scratch);
+            return true;
+        }
+        for (size_t i = 0; i < e->count; ++i) {
+            assign_store_key(m, &e->items[i], scratch);
+        }
+        return true;
+    }
+
+    Array* arr = vars_array(sh, e->name, clear);
+    if (!arr) {
+        sh->status = EXIT_FAILURE;
+        return false;
+    }
+    int64_t next = array_max(arr) + 1;
+    if (e->type == ASSIGN_ELEMENT) {
+        if (!assign_store_index(arr, &e->element, &next, scratch)) {
+            sh->status = EXIT_FAILURE;
+            return false;
+        }
+        return true;
+    }
+    for (size_t i = 0; i < e->count; ++i) {
+        (void)assign_store_index(arr, &e->items[i], &next, scratch); // a bad subscript skips the element, like bash
     }
     return true;
 }
@@ -368,214 +653,12 @@ static bool exec_assign(Shell* restrict sh, Str raw, Arena* restrict scratch, St
 {
     Assign a;
     assign_parse(raw, &a, scratch);
-    *shown = a.value;
-
-    Assoc* assoc = vars_assoc_get(sh->vars, a.name);
-    if (assoc && a.compound) { // m=([key]=value ...), or m=(key value key value ...) like bash 5.1
-        Str inner = {.value = arena_malloc(scratch, a.value.length - 2, char), .length = a.value.length - 2};
-        memcpy(inner.value, a.value.value + 1, inner.length - 1);
-        Lexemes lexemes = {0};
-        lex(inner, &lexemes, scratch);
-        Str* keys = arena_malloc(scratch, lexemes.count + 1, Str);
-        Str* vals = arena_malloc(scratch, lexemes.count + 1, Str);
-        size_t n = 0;
-        Str pending_key = {0};
-        for (size_t i = 0; i < lexemes.count; ++i) {
-            if (lexemes.ops[i] == T_NEWLINE) {
-                continue;
-            }
-            Str w = lexemes.strs[i];
-            char* close = w.value[0] == '[' ? strstr(w.value, "]=") : NULL;
-            if (close) {
-                Str key_raw = {.value = arena_malloc(scratch, (size_t)(close - w.value), char),
-                               .length = (size_t)(close - w.value)};
-                memcpy(key_raw.value, w.value + 1, key_raw.length - 1);
-                Str* key = word_expand_str(key_raw, WF_NONE, sh, scratch);
-                Str value_raw = {.value = close + 2, .length = w.length - (size_t)(close + 2 - w.value)};
-                Str* value = word_expand_str(value_raw, WF_ASSIGNMENT, sh, scratch);
-                if (!key || !value) {
-                    return false;
-                }
-                keys[n] = *key;
-                vals[n++] = *value;
-                continue;
-            }
-            Str* word = word_expand_str(w, WF_NONE, sh, scratch);
-            if (!word) {
-                return false;
-            }
-            if (!pending_key.value) {
-                pending_key = *word;
-            }
-            else {
-                keys[n] = pending_key;
-                vals[n++] = *word;
-                pending_key = (Str){0};
-            }
-        }
-        if (pending_key.value) { // a key without its value: an empty value
-            keys[n] = pending_key;
-            vals[n++] = Str_Lit("");
-        }
-        Assoc* target = vars_assoc(sh, a.name, !a.append);
-        if (!target) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            assoc_set(target, keys[i], vals[i], &sh->arena);
-        }
-        return true;
-    }
-    if (assoc && a.has_sub) { // m[key]=value: the key is a string, not arithmetic
-        Str* key = word_expand_str(a.sub, WF_NONE, sh, scratch);
-        Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
-        if (!key || !value) {
-            return false;
-        }
-        *shown = *value;
-        Assoc* target = vars_assoc(sh, a.name, false);
-        if (!target) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        Str v = *value;
-        Str* old = assoc_get(target, *key);
-        if (a.append && old) {
-            v = *estrcat(old, value, scratch);
-        }
-        assoc_set(target, *key, v, &sh->arena);
-        return true;
-    }
-
-    if (a.compound) {
-        // the words between the parentheses: [sub]=value, or words expanded like arguments (split, globbed)
-        Str inner = {.value = arena_malloc(scratch, a.value.length - 2, char), .length = a.value.length - 2};
-        memcpy(inner.value, a.value.value + 1, inner.length - 1);
-        inner.value[inner.length - 1] = 0;
-        Lexemes lexemes = {0};
-        lex(inner, &lexemes, scratch);
-
-        size_t capacity = lexemes.count + 1;
-        int64_t* idxs = arena_malloc(scratch, capacity, int64_t);
-        Str* vals = arena_malloc(scratch, capacity, Str);
-        size_t n = 0;
-        Array* existing = vars_array_get(sh->vars, a.name);
-        int64_t next = 0;
-        if (a.append) {
-            Var* v = vars_get(sh->vars, a.name);
-            next = existing ? array_max(existing) + 1 : (v ? 1 : 0);
-        }
-        for (size_t i = 0; i < lexemes.count; ++i) {
-            enum Token tok = (enum Token)lexemes.ops[i];
-            if (tok == T_NEWLINE) {
-                continue;
-            }
-            Str w = lexemes.strs[i];
-            char* close = w.value[0] == '[' ? strstr(w.value, "]=") : NULL;
-            if (close) { // [sub]=value
-                Str sub = {.value = w.value + 1, .length = (size_t)(close - w.value)};
-                char* sub_copy = arena_malloc(scratch, sub.length, char);
-                memcpy(sub_copy, sub.value, sub.length - 1);
-                sub_copy[sub.length - 1] = 0;
-                int64_t idx;
-                if (!array_index(sh, (Str){.value = sub_copy, .length = sub.length}, existing, &idx, scratch)) {
-                    return false;
-                }
-                Str raw_value = {.value = close + 2, .length = w.length - (size_t)(close + 2 - w.value)};
-                Str* value = word_expand_str(raw_value, WF_ASSIGNMENT, sh, scratch);
-                if (!value) {
-                    return false;
-                }
-                if (n + 1 >= capacity) {
-                    break;
-                }
-                idxs[n] = idx;
-                vals[n++] = *value;
-                next = idx + 1;
-                continue;
-            }
-            Fields f = {0};
-            if (!exec_expand_words(sh, &w, 1, &f, scratch)) {
-                return false;
-            }
-            for (size_t k = 0; k < f.count; ++k) {
-                if (n + 1 >= capacity) { // a word that expanded to many fields: grow
-                    size_t bigger = capacity * 2 + f.count;
-                    int64_t* gi = arena_malloc(scratch, bigger, int64_t);
-                    Str* gv = arena_malloc(scratch, bigger, Str);
-                    memcpy(gi, idxs, n * sizeof(int64_t));
-                    memcpy(gv, vals, n * sizeof(Str));
-                    idxs = gi;
-                    vals = gv;
-                    capacity = bigger;
-                }
-                idxs[n] = next++;
-                vals[n++] = f.strs[k];
-            }
-        }
-
-        Array* arr = vars_array(sh, a.name, !a.append);
-        if (!arr) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            array_set(arr, idxs[i], vals[i], &sh->arena);
-        }
-        return true;
-    }
-
-    Str* value = word_expand_str(a.value, WF_ASSIGNMENT, sh, scratch);
-    if (!value) {
+    Expanded_Assign e;
+    if (!assign_expand(sh, raw, vars_assoc_get(sh->vars, a.name) != NULL, &e, scratch)) {
         return false;
     }
-    *shown = *value;
-
-    if (a.has_sub) {
-        Array* arr = vars_array(sh, a.name, false);
-        if (!arr) {
-            sh->status = EXIT_FAILURE;
-            return false;
-        }
-        int64_t idx;
-        if (!array_index(sh, a.sub, arr, &idx, scratch)) {
-            return false;
-        }
-        Str v = *value;
-        Str* old = array_get(arr, idx);
-        if (a.append && old) {
-            v = *estrcat(old, value, scratch);
-        }
-        array_set(arr, idx, v, &sh->arena);
-        return true;
-    }
-
-    Str v = *value;
-    if (a.append) { // NAME+=value appends to the string (to element 0 of an array)
-        Var* var = vars_get(sh->vars, a.name);
-        Str old = {0};
-        if (var && var->type == V_STR) {
-            old = var->val.s;
-        }
-        else if (var && var->type == V_NUM) {
-            old = *numtostr(var->val.n, scratch);
-        }
-        else if (var && var->type == V_ARRAY && array_get(var->val.a, 0)) {
-            old = *array_get(var->val.a, 0);
-        }
-        else if (!var && getenv(a.name.value)) {
-            old = Str_Get(getenv(a.name.value));
-        }
-        if (old.value) {
-            v = *estrcat(&old, value, scratch);
-        }
-    }
-    if (!vars_set_str(sh, a.name, v)) {
-        sh->status = EXIT_FAILURE;
-        return false;
-    }
-    return true;
+    *shown = e.shown;
+    return assign_store(sh, &e, scratch);
 }
 
 /* Functions */
@@ -873,7 +956,8 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
 
 /* Foreground jobs
  * With job control (the interactive shell, not in a child), a foreground job gets its own process group and the
- * terminal. SIGINT and SIGQUIT are blocked while forking and waiting: they're meant for the job.
+ * terminal. SIGINT and SIGQUIT are blocked while forking and waiting. Ctrl-C then goes to the job, when it dies from it
+ * the rest of the line doesn't run (exec_wait_job).
  */
 typedef struct {
     bool active;
@@ -915,19 +999,7 @@ static void fg_end(Exec* restrict ex, Fg* restrict fg)
         tcsetattr(STDIN_FILENO, TCSADRAIN, &fg->modes);
     }
 
-    // the signals were meant for the job, not the shell
-    sigset_t block;
-    sigemptyset(&block);
-    sigaddset(&block, SIGINT);
-    sigaddset(&block, SIGQUIT);
-    sigset_t pending;
-    sigpending(&pending);
-    if (sigismember(&pending, SIGINT) || sigismember(&pending, SIGQUIT)) {
-        struct timespec timeout = {0, 0};
-        siginfo_t info;
-        while (sigtimedwait(&block, &info, &timeout) > 0) {
-        }
-    }
+    // the job has its own process group: a SIGINT that arrived here was for the shell, it's delivered now
     sigprocmask(SIG_SETMASK, &fg->old_mask, NULL);
 }
 
@@ -1074,6 +1146,11 @@ static int exec_wait_job(Exec* restrict ex, Fg* restrict fg, pid_t* restrict pid
         int s = WIFEXITED(raw[i]) ? WEXITSTATUS(raw[i]) : WIFSIGNALED(raw[i]) ? 128 + WTERMSIG(raw[i]) : EXIT_FAILURE;
         if (pids[i] <= 0) {
             s = EXIT_FAILURE;
+        }
+        // Ctrl-C: like bash, it ends the line. With a trap for INT it only ends loops.
+        if (fg->active && WIFSIGNALED(raw[i]) && WTERMSIG(raw[i]) == SIGINT &&
+            (!ex->sh->traps[SIGINT].value || ex->loop_depth)) {
+            shell_interrupted = 1;
         }
         if (i < max) {
             ex->sh->pipestatus[i] = s; // $PIPESTATUS
@@ -1260,11 +1337,9 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
     buf[len] = 0;
 
     // arguments after the file are its positional parameters while it runs
-    Str* saved_params = ex->sh->params;
-    size_t saved_count = ex->sh->params_count;
+    Params_Save saved = {0};
     if (argc > 2) {
-        ex->sh->params = argv + 2;
-        ex->sh->params_count = argc - 2;
+        saved = params_replace(ex->sh, argv + 2, argc - 2);
     }
     ++ex->func_depth; // return works in a sourced file
     int status = exec_source_text(ex, (Str){.value = buf, .length = len + 1}, 1, *scratch);
@@ -1274,8 +1349,7 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
         status = ex->return_status;
     }
     if (argc > 2) {
-        ex->sh->params = saved_params;
-        ex->sh->params_count = saved_count;
+        params_restore(ex->sh, saved);
     }
     return status;
 }
@@ -1320,6 +1394,21 @@ static const char* exec_own_builtins[] = {"break", "continue", "return", "local"
                                           "export", "read",    "readonly", "printf", "declare", "typeset",
                                           "jobs",   "fg",      "bg",       "kill",   "disown",  "trap",
                                           "mapfile", "readarray"};
+
+const char* exec_name(Shell* restrict shell, size_t i)
+{
+    constexpr size_t reserved_count = sizeof(exec_reserved_words) / sizeof(exec_reserved_words[0]);
+    constexpr size_t builtin_count = sizeof(exec_own_builtins) / sizeof(exec_own_builtins[0]);
+    if (i < reserved_count) {
+        return exec_reserved_words[i];
+    }
+    i -= reserved_count;
+    if (i < builtin_count) {
+        return exec_own_builtins[i];
+    }
+    i -= builtin_count;
+    return shell->funcs && i < shell->funcs->count ? shell->funcs->names[i].value : NULL;
+}
 
 [[nodiscard]]
 static bool exec_is_own_builtin(Str name)
@@ -1384,6 +1473,9 @@ static int exec_wait_background(Processes* restrict pcs, Job* restrict job)
 {
     for (size_t i = 0; i < job->count; ++i) {
         while (!job->done[i]) {
+            if (shell_interrupted) { // Ctrl-C ends the wait, the job goes on
+                return EXIT_INTERRUPTED;
+            }
             int st;
             pid_t r = waitpid(job->pids[i], &st, 0);
             if (r == -1) {
@@ -1414,7 +1506,7 @@ static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
                 (void)exec_wait_background(pcs, &pcs->jobs[i]);
             }
         }
-        return EXIT_SUCCESS;
+        return shell_interrupted ? EXIT_INTERRUPTED : EXIT_SUCCESS;
     }
     int status = EXIT_SUCCESS;
     for (size_t i = 1; i < argc; ++i) {
@@ -1989,9 +2081,6 @@ static void print_declaration(Shell* restrict sh, Str name, Var* restrict v)
         fputc('=', stdout);
         print_declared_value(v->val.s.value);
     }
-    else if (v && v->type == V_NUM) {
-        printf("=\"%d\"", v->val.n.value.i);
-    }
     else if (!v && exported) {
         fputc('=', stdout);
         print_declared_value(getenv(name.value));
@@ -2068,15 +2157,16 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
         return EXIT_SUCCESS;
     }
     if (i >= argc || (opt_p && kind != DECL_EXPORT && i >= argc)) {
-        for (size_t k = 0; k < var_size; ++k) {
-            Var* v = &sh->vars->vals[k];
-            if (!sh->vars->keys[k].value || (v->type == V_EMPTY && !v->readonly)) {
+        for (size_t k = 0; k < sh->vars->capacity; ++k) {
+            Var_Entry* entry = sh->vars->slots[k];
+            if (!entry || (entry->var.type == V_EMPTY && !entry->var.readonly)) {
                 continue;
             }
+            Var* v = &entry->var;
             if (kind == DECL_READONLY && !v->readonly) {
                 continue;
             }
-            print_declaration(sh, sh->vars->keys[k], v);
+            print_declaration(sh, entry->name, v);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
@@ -2112,45 +2202,46 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
             continue;
         }
 
-        bool saved = false;
+        bool fresh = false; // a new local variable
         if (local) { // saved once per function call: the innermost function's locals come first, up to its marker
+            bool saved = false;
             for (Saved_Var* sv = ex->locals; sv && sv->name.value; sv = sv->next) {
                 if (estrcmp(sv->name, name)) {
                     saved = true;
                     break;
                 }
             }
-            if (!saved) {
-                Var* old = vars_get(sh->vars, name);
-                if (old && old->readonly) {
-                    tty_fprintln(stderr, "ncsh: %s: %s: readonly variable", cmd, name.value);
-                    status = EXIT_FAILURE;
-                    continue;
-                }
-                var_save(ex, name, &ex->locals);
+            fresh = !saved;
+            Var* old = fresh ? vars_slot(sh->vars, name) : NULL;
+            if (old && old->readonly) {
+                tty_fprintln(stderr, "ncsh: %s: %s: readonly variable", cmd, name.value);
+                status = EXIT_FAILURE;
+                continue;
             }
         }
 
-        if (opt_A && vars_array_get(sh->vars, name)) {
+        if (opt_A && !fresh && vars_array_get(sh->vars, name)) {
             tty_fprintln(stderr, "ncsh: %s: %s: cannot convert indexed to associative array", cmd, name.value);
             status = EXIT_FAILURE;
             continue;
+        }
+        Expanded_Assign e;
+        if (assign && !assign_expand(sh, arg, opt_A || (!fresh && vars_assoc_get(sh->vars, name)), &e, scratch)) {
+            status = EXIT_FAILURE;
+            continue;
+        }
+        if (fresh) { // after expanding: local x=$x uses the value that's saved here
+            var_save(ex, name, &ex->locals);
         }
         if (opt_A && !vars_assoc(sh, name, false)) { // declare -A m=(...): an associative array before the assignment
             status = EXIT_FAILURE;
             continue;
         }
         if (assign) {
-            Str shown;
-            if (!exec_assign(sh, arg, scratch, &shown)) {
+            e.fresh = fresh;
+            if (!assign_store(sh, &e, scratch)) {
                 status = EXIT_FAILURE;
                 continue;
-            }
-        }
-        else if (local && !saved) {
-            Var* v = vars_get(sh->vars, name);
-            if (v) {
-                *v = (Var){0}; // local NAME: unset in the function until assigned, like bash
             }
         }
         if (opt_a && !opt_A && !vars_array_get(sh->vars, name) && !vars_array(sh, name, false)) {
@@ -2159,15 +2250,14 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
         }
 
         Var* v = vars_get(sh->vars, name);
-        if (opt_x && v && v->type != V_ARRAY) {
-            Str value = v->type == V_STR ? v->val.s : *numtostr(v->val.n, scratch);
-            setenv(name.value, value.value, 1);
+        if (opt_x && v && v->type == V_STR) {
+            setenv(name.value, v->val.s.value, 1);
         }
         if (unexport) {
             unsetenv(name.value);
         }
         if (opt_r) {
-            Var* slot = vars_add_or_get(sh->vars, name, &sh->arena);
+            Var* slot = vars_add_or_get(sh->vars, name);
             if (slot) {
                 slot->readonly = true;
             }
@@ -2239,6 +2329,9 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
     ssize_t have = 0, at = 0;
     bool eof = false;
     while (!eof && (!max || stored < max)) {
+        if (shell_interrupted) {
+            return EXIT_INTERRUPTED;
+        }
         char c;
         if (max) {
             ssize_t r = read(fd, &c, 1);
@@ -2281,7 +2374,7 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
                     --n;
                 }
                 line[n] = 0;
-                array_set(arr, origin + stored++, (Str){.value = line, .length = n + 1}, &ex->sh->arena);
+                array_set(arr, origin + stored++, (Str){.value = line, .length = n + 1});
             }
             len = 0;
         }
@@ -2333,6 +2426,9 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     bool* escaped = arena_malloc(scratch, capacity, bool); // escaped characters aren't split on
     bool got_newline = false;
     while (true) {
+        if (shell_interrupted) {
+            return EXIT_INTERRUPTED;
+        }
         char c;
         ssize_t r = read(STDIN_FILENO, &c, 1);
         if (r < 0 && errno == EINTR) {
@@ -2373,7 +2469,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
     Str ifs = Str_Lit(" \t\n");
     Var* ifs_var = vars_get(ex->sh->vars, Str_Lit("IFS"));
     if (ifs_var && ifs_var->type == V_STR) {
-        ifs = ifs_var->val.s;
+        ifs = *estrdup(&ifs_var->val.s, scratch); // IFS can be one of the names
     }
     else if (getenv("IFS")) {
         ifs = (Str){.value = getenv("IFS"), .length = strlen(getenv("IFS")) + 1};
@@ -2411,7 +2507,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
             if (pos < len && READ_IS_IFS(pos)) { // one non-whitespace separator
                 ++pos;
             }
-            array_set(arr, idx++, (Str){.value = line + start, .length = end - start + 1}, &ex->sh->arena);
+            array_set(arr, idx++, (Str){.value = line + start, .length = end - start + 1});
         }
         return got_newline ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -2601,10 +2697,7 @@ static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv,
         return EXIT_FAILURE;
     }
     Shell* sh = ex->sh;
-    Str* saved_params = sh->params;
-    size_t saved_count = sh->params_count;
-    sh->params = argv + 1;
-    sh->params_count = argc - 1;
+    Params_Save saved = params_replace(sh, argv + 1, argc - 1);
 
     // a marker for this call's locals: local stops looking for an existing one at it
     Saved_Var* marker = arena_malloc(&scratch, 1, Saved_Var);
@@ -2627,8 +2720,7 @@ static int exec_call(Exec* restrict ex, Node* restrict body, Str* restrict argv,
 
     vars_restore_to(ex, &ex->locals, marker);
     ex->locals = outer;
-    sh->params = saved_params;
-    sh->params_count = saved_count;
+    params_restore(sh, saved);
     return status;
 }
 
@@ -2688,7 +2780,10 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
     }
     Saved_Var* prefixes = NULL;
     for (size_t i = 0; i < assigns; ++i) {
-        var_save(ex, names[i], &prefixes);
+        Var* old = vars_slot(sh->vars, names[i]);
+        if (!old || !old->readonly) { // setting a readonly one fails below
+            var_save(ex, names[i], &prefixes);
+        }
         vars_set_str(sh, names[i], values[i]);
     }
 
@@ -2697,7 +2792,16 @@ static int exec_command(Exec* restrict ex, Str* restrict argv, size_t argc, Str*
         status = exec_call(ex, func, argv, argc, scratch);
     }
     else if (own) {
+        const char* name = argv[0].value;
+        bool blocks = !strcmp(name, "read") || !strcmp(name, "wait") || !strcmp(name, "mapfile") ||
+                      !strcmp(name, "readarray");
+        if (blocks) {
+            sigint_restart(false);
+        }
         (void)exec_own_builtin(ex, argv, argc, &scratch, &status);
+        if (blocks) {
+            sigint_restart(true);
+        }
     }
     else {
         (void)builtins_run(argv, argc, sh, &scratch, &status);
@@ -2745,8 +2849,9 @@ static void xtrace(Exec* restrict ex, const char* restrict prefix, Str* restrict
     Str ps4 = Str_Lit("+ ");
     Var* v = vars_get(ex->sh->vars, Str_Lit("PS4"));
     if (v && v->type == V_STR) {
-        Str* expanded = word_expand_str(v->val.s, WF_NONE, ex->sh, &scratch);
-        ps4 = expanded ? *expanded : v->val.s;
+        ps4 = *estrdup(&v->val.s, &scratch); // expanding it can change PS4
+        Str* expanded = word_expand_str(ps4, WF_NONE, ex->sh, &scratch);
+        ps4 = expanded ? *expanded : ps4;
     }
     fflush(stdout);
     fputs(ps4.value, stderr);
@@ -2847,6 +2952,9 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
             }
             values[i] = *value;
         }
+    }
+    if (shell_interrupted) { // Ctrl-C in a $( ) of this command: its arguments aren't complete
+        return EXIT_INTERRUPTED;
     }
     if (sh->opt.xtrace) {
         xtrace(ex, NULL, names, values, assigns, f.strs, f.count, NULL, scratch);
@@ -2990,6 +3098,9 @@ static int exec_subshell(Exec* restrict ex, Node* restrict n, Arena scratch)
 [[nodiscard]]
 static bool exec_loop_stop(Exec* restrict ex)
 {
+    if (shell_interrupted) {
+        return true;
+    }
     if (ex->breaks) {
         --ex->breaks;
         return true;
@@ -3041,8 +3152,9 @@ static int exec_for(Exec* restrict ex, Node* restrict n, Arena scratch)
         }
     }
     else { // for NAME; do: the positional parameters
-        words.strs = sh->params;
-        words.count = sh->params_count;
+        for (size_t i = 0; i < sh->params_count; ++i) { // copied: set -- in the loop frees them
+            exec_fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
+        }
     }
 
     int status = EXIT_SUCCESS;
@@ -3233,7 +3345,7 @@ static int cond_primary(Cond* restrict c, bool eval)
                         mv[mlen] = 0;
                         m = (Str){.value = mv, .length = mlen + 1};
                     }
-                    array_set(rematch, (int64_t)g, m, &c->ex->sh->arena);
+                    array_set(rematch, (int64_t)g, m);
                 }
             }
             return r;
@@ -3418,6 +3530,9 @@ static int exec_node(Exec* restrict ex, Node* restrict n, Arena scratch)
     if (!n) {
         return EXIT_SUCCESS;
     }
+    if (shell_interrupted) {
+        return EXIT_INTERRUPTED;
+    }
     // redirections on compound commands apply to everything inside them (a subshell applies its own)
     bool redirected = n->redirs && n->type != N_CMD && n->type != N_SUBSHELL && n->type != N_FUNC;
     Redir_Save save = {0};
@@ -3550,12 +3665,12 @@ static bool exec_var_is_set(const char* name)
     if (m) {
         return assoc_get(m, (Str){.value = sub, .length = sub_len + 1}) != NULL;
     }
-    Array* arr = vars_array_get(sh->vars, var_name);
     Arena scratch = sh->scratch;
     int64_t idx;
     if (!word_arith((Str){.value = sub, .length = sub_len + 1}, sh, &scratch, &idx)) {
         return false;
     }
+    Array* arr = vars_array_get(sh->vars, var_name);
     if (arr) {
         if (idx < 0) {
             idx += array_max(arr) + 1;
@@ -3575,7 +3690,16 @@ int exec_run(Node* restrict root, Shell* restrict shell, Arena scratch)
     }
 
     Exec ex = {.sh = shell};
+    shell_interrupted = 0;
     (void)exec_node(&ex, root, scratch);
+    if (shell_interrupted) {
+        shell_interrupted = 0;
+        shell->status = EXIT_INTERRUPTED;
+        if (shell->interactive) {
+            fputc('\n', stdout); // the next prompt goes on the line after ^C
+            fflush(stdout);
+        }
+    }
     if (shell->exit_requested) {
         return EXIT_SUCCESS_END;
     }
