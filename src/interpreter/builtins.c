@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "builtin_options.h"
 #include "builtins.h"
 #include "exec.h"
 #include "jobs.h"
@@ -117,7 +118,7 @@ static int builtins_disable(Str* restrict strs);
 static int builtins_prompt(Str* restrict strs);
 
 #define NCSH_UNSET "unset"
-static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch);
+static int builtins_unset(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch);
 
 /* Types */
 // clang-format off
@@ -815,36 +816,39 @@ static int builtins_prompt(Str* restrict strs)
 }
 
 [[nodiscard]]
-static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch)
+static int builtins_unset(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch)
 {
-    assert(strs); assert(strs->value); assert(shell);
+    assert(argv); assert(argc); assert(shell);
 
     // unset [-v] NAME...: variables, unset -f NAME...: functions
-    Str* args = strs + 1;
     bool functions = false;
+    bool variables = false;
     bool references = false; // unset -n: the reference itself, not the variable it refers to
-    while (args->value && args->value[0] == '-' && args->value[1]) {
-        if (estrcmp(*args, Str_Lit("-f"))) {
-            functions = true;
-        }
-        else if (estrcmp(*args, Str_Lit("-n"))) {
-            references = true;
-        }
-        else if (!estrcmp(*args, Str_Lit("-v"))) {
-            tty_fprintln(stderr, "ncsh: unset: %s: invalid option", args->value);
-            return 2;
-        }
-        ++args;
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "fnv", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        functions |= c == 'f';
+        variables |= c == 'v';
+        references |= c == 'n';
+    }
+    if (o.failed) {
+        return 2;
+    }
+    if (functions && variables) {
+        tty_fprintln(stderr, "ncsh: unset: cannot simultaneously unset a function and a variable");
+        return EXIT_FAILURE;
     }
 
     int status = EXIT_SUCCESS;
-    for (; args->value; ++args) {
+    for (Str* args = argv + o.next; args->value; ++args) {
         if (functions) {
             exec_unset_function(shell, *args);
             continue;
         }
         Var* reference = references ? vars_slot(shell->vars, *args) : NULL;
-        if (reference && reference->attrs.nameref && !reference->readonly) {
+        if (references && (!reference || !reference->attrs.nameref)) { // like bash: a variable stays
+            continue;
+        }
+        if (reference && !reference->readonly) {
             var_clear(reference);
             continue;
         }
@@ -1242,7 +1246,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (estrcmp(argv[0], Str_Lit(NCSH_UNSET))) {
-        *status = builtins_unset(argv, shell, scratch);
+        *status = builtins_unset(argv, argc, shell, scratch);
         return true;
     }
 

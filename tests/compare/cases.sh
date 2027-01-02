@@ -856,3 +856,10 @@ printf "[%s]" b\  c\ '
 same 'eval "printf [%s] a\\ "; x=a\ 
 echo "[$x]"   
 echo done   '
+# options of builtins: -- ends them, letters can be together, ones that don't exist are errors
+same 'sleep 0.1 & jobs -- | grep -c sleep; jobs -p -- | grep -c .; wait; x=1; unset -- x; echo "$? [$x]"'
+same 'f() { echo f; }; f=1; unset -f -- f; echo "$? $f"; f 2>/dev/null; echo $?; unset -fv f; echo $?; unset -z f; echo $? $f; unset -vn f; echo "$? [$f]"'
+same 'command -x ls; echo $?; command -- echo a; command -pv -- cd; command -pVx cd; echo $?; command -p -- echo b; disown -x; echo $?; disown -ax; echo $?; sleep 0.1 & disown -a --; jobs; echo $?'
+# numbers of mapfile that aren't valid
+same 'for o in n O s u c; do mapfile -$o x a <<< 1; echo $?; mapfile -$o -1 a <<< 1; echo $?; mapfile -$o "" a <<< 1; echo $?; done; mapfile -u 77 a; echo $?; echo ${#a[@]}'
+same 'f=1; unset -n f; echo "$? $f"; declare -n r=f; unset -n r; echo "$? $f [$r]"; declare -n q=f; readonly q; unset -n q; echo "$? $f"; unset -n nosuch; echo $?; unset -n -f f; echo $?'

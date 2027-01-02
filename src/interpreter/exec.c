@@ -44,6 +44,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
+#include "builtin_options.h"
 #include "builtins.h"
 #include "exec.h"
 #include "fc.h"
@@ -1669,30 +1670,18 @@ static int exec_builtin_exec(Exec* restrict ex, Str* restrict argv, size_t argc,
 {
     bool clear = false, login = false;
     Str name = {0};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'c') {
-                clear = true;
-            }
-            else if (*c == 'l') {
-                login = true;
-            }
-            else if (*c == 'a' && (c[1] || i + 1 < argc)) {
-                name = c[1] ? Str_Get((char*)c + 1) : argv[++i];
-                break;
-            }
-            else {
-                tty_fprintln(stderr, "ncsh: exec: -%c: %s", *c,
-                             *c == 'a' ? "option requires an argument" : "invalid option");
-                return 2;
-            }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "cla:", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        switch (c) {
+        case 'c': clear = true; break;
+        case 'l': login = true; break;
+        default: name = o.value; break; // a
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
     if (i >= argc) { // only redirections: they stay, handled by exec_command
         return EXIT_SUCCESS;
     }
@@ -1996,22 +1985,16 @@ static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc,
 {
     bool all = false, functions = true;
     char style = 0;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (!strchr("afptP", *c)) {
-                tty_fprintln(stderr, "ncsh: type: -%c: invalid option", *c);
-                return 2;
-            }
-            all |= *c == 'a';
-            functions &= *c != 'f';
-            style = *c == 't' || *c == 'p' || *c == 'P' ? *c : style;
-        }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "afptP", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        all |= c == 'a';
+        functions &= c != 'f';
+        style = c == 't' || c == 'p' || c == 'P' ? c : style;
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     int status = EXIT_SUCCESS;
     for (; i < argc; ++i) {
@@ -2255,27 +2238,18 @@ static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
     Processes* pcs = &ex->sh->pcs;
     bool interrupted = false, next = false;
     Str var = {0};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'n') {
-                next = true;
-            }
-            else if (*c == 'p' && (c[1] || i + 1 < argc)) {
-                var = c[1] ? Str_Get((char*)c + 1) : argv[++i];
-                break;
-            }
-            else if (*c != 'f') { // without it, a job that changes state would also end bash's wait
-                tty_fprintln(stderr, "ncsh: wait: -%c: %s", *c,
-                             *c == 'p' ? "option requires an argument" : "invalid option");
-                return 2;
-            }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "fnp:", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        switch (c) {
+        case 'n': next = true; break;
+        case 'p': var = o.value; break;
+        default: break; // f: without it, a job that changes state would also end bash's wait
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
     if (var.value && (!scan_is_name(var) || !vars_unset(ex->sh, var))) {
         tty_fprintln(stderr, "ncsh: wait: `%s': not a valid identifier", var.value);
         return EXIT_FAILURE;
@@ -2327,21 +2301,15 @@ static int exec_builtin_jobs(Exec* restrict ex, Str* restrict argv, size_t argc)
 {
     Processes* pcs = &ex->sh->pcs;
     bool long_format = false, pids_only = false;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'l') {
-                long_format = true;
-            }
-            else if (*c == 'p') {
-                pids_only = true;
-            }
-            else if (*c != 'r' && *c != 's') {
-                tty_fprintln(stderr, "ncsh: jobs: -%c: invalid option", *c);
-                return 2;
-            }
-        }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "lprs", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        long_format |= c == 'l';
+        pids_only |= c == 'p';
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
     fflush(stdout);
     jobs_poll(pcs);
     int status = EXIT_SUCCESS;
@@ -2466,12 +2434,20 @@ static int exec_builtin_bg(Exec* restrict ex, Str* restrict argv, size_t argc)
 static int exec_builtin_disown(Exec* restrict ex, Str* restrict argv, size_t argc)
 {
     Processes* pcs = &ex->sh->pcs;
-    if (argc > 1 && estrcmp(argv[1], Str_Lit("-a"))) {
+    bool all = false;
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "a", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        all |= c == 'a';
+    }
+    if (o.failed) {
+        return 2;
+    }
+    if (all) {
         jobs_clear(pcs);
         return EXIT_SUCCESS;
     }
     int status = EXIT_SUCCESS;
-    size_t i = 1;
+    size_t i = o.next;
     do {
         Job* job = jobs_find_spec(pcs, i < argc ? argv[i].value : NULL, "disown");
         if (!job) {
@@ -3127,6 +3103,33 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
     return status;
 }
 
+/* exec_number
+ * The value of an option that's a whole number.
+ * Returns: false when it isn't one, or less than min.
+ */
+[[nodiscard]]
+static bool exec_number(Str text, long long min, long long* restrict n)
+{
+    char* end;
+    *n = strtoll(text.value, &end, 10);
+    return end != text.value && !*end && *n >= min;
+}
+
+/* exec_open_fd
+ * The value of an option that's a file descriptor.
+ * Returns: false when it isn't an open one.
+ */
+[[nodiscard]]
+static bool exec_open_fd(Str text, int* restrict fd)
+{
+    long long n;
+    if (!exec_number(text, 0, &n) || n > INT_MAX || fcntl((int)n, F_GETFD) < 0) {
+        return false;
+    }
+    *fd = (int)n;
+    return true;
+}
+
 /* exec_builtin_mapfile
  * mapfile [-d DELIM] [-n COUNT] [-O ORIGIN] [-s COUNT] [-t] [-u FD] [ARRAY], readarray: the lines of the input into
  * ARRAY (MAPFILE by default). -t removes the delimiter, -s skips lines, -n reads at most COUNT, -O starts at ORIGIN
@@ -3138,52 +3141,34 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
     const char* cmd = argv[0].value;
     char delim = '\n';
     long long max = 0, origin = 0, skip = 0, quantum = 5000;
+    int fd = STDIN_FILENO;
     const char* callback = NULL;
     bool strip = false, has_origin = false;
-    int fd = STDIN_FILENO;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        const char* opt = argv[i].value;
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "td:n:O:s:u:C:c:", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        const char* invalid = NULL;
+        switch (c) {
+        case 't': strip = true; break;
+        case 'd': delim = o.value.value[0]; break; // -d '': NUL
+        case 'n': invalid = exec_number(o.value, 0, &max) ? NULL : "invalid line count"; break;
+        case 'O':
+            invalid = exec_number(o.value, 0, &origin) ? NULL : "invalid array origin";
+            has_origin = true;
             break;
+        case 's': invalid = exec_number(o.value, 0, &skip) ? NULL : "invalid line count"; break;
+        case 'u': invalid = exec_open_fd(o.value, &fd) ? NULL : "invalid file descriptor"; break;
+        case 'C': callback = o.value.value; break;
+        default: invalid = exec_number(o.value, 1, &quantum) ? NULL : "invalid callback quantum"; break; // c
         }
-        for (const char* c = opt + 1; *c; ++c) {
-            if (*c == 't') {
-                strip = true;
-                continue;
-            }
-            if (!strchr("dnOsuCc", *c)) {
-                tty_fprintln(stderr, "ncsh: %s: -%c: invalid option", cmd, *c);
-                return 2;
-            }
-            if (!c[1] && i + 1 >= argc) {
-                tty_fprintln(stderr, "ncsh: %s: -%c: option requires an argument", cmd, *c);
-                return 2;
-            }
-            const char* value = c[1] ? c + 1 : argv[++i].value;
-            char* end;
-            switch (*c) {
-            case 'd': delim = value[0]; break; // -d '': NUL
-            case 'n': max = atoll(value); break;
-            case 'O':
-                origin = atoll(value);
-                has_origin = true;
-                break;
-            case 's': skip = atoll(value); break;
-            case 'u': fd = atoi(value); break;
-            case 'C': callback = value; break;
-            case 'c':
-                quantum = strtoll(value, &end, 10);
-                if (*end || quantum < 1) {
-                    tty_fprintln(stderr, "ncsh: %s: %s: invalid callback quantum", cmd, value);
-                    return EXIT_FAILURE;
-                }
-                break;
-            }
-            break;
+        if (invalid) {
+            tty_fprintln(stderr, "ncsh: %s: %s: %s", cmd, o.value.value, invalid);
+            return EXIT_FAILURE;
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
     Str name = i < argc ? argv[i] : Str_Lit("MAPFILE");
     if (!scan_is_name(name)) {
         tty_fprintln(stderr, "ncsh: %s: `%s': not a valid identifier", cmd, name.value);
@@ -3293,72 +3278,49 @@ typedef struct {
 static int read_options_parse(Str* restrict argv, size_t argc, Read_Options* restrict o, size_t* restrict names)
 {
     *o = (Read_Options){.delim = '\n', .max = -1, .timeout_ms = -1, .fd = STDIN_FILENO};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
+    Builtin_Options options = {.argv = argv, .argc = argc, .letters = "ersa:d:p:n:N:t:u:", .next = 1};
+    for (char c; (c = builtin_options_next(&options));) {
+        Str arg = options.value;
+        switch (c) {
+        case 'e': break; // bash: read the line with its line editor
+        case 'r': o->raw = true; break;
+        case 's': o->silent = true; break;
+        case 'a': o->array = arg; break;
+        case 'd': o->delim = arg.value[0]; break; // -d '': NUL
+        case 'p': o->prompt = arg.value; break;
+        case 'n':
+        case 'N':
+            o->exact = c == 'N';
+            if (!exec_number(arg, 0, &o->max)) {
+                tty_fprintln(stderr, "ncsh: read: %s: invalid number", arg.value);
+                return EXIT_FAILURE;
+            }
+            break;
+        case 't': {
+            char* end;
+            double seconds = strtod(arg.value, &end);
+            if (*end || end == arg.value || !(seconds >= 0 && seconds < 1e9)) {
+                tty_fprintln(stderr, "ncsh: read: %s: invalid timeout specification", arg.value);
+                return EXIT_FAILURE;
+            }
+            o->timeout_ms = (long long)(seconds * 1000);
+            if (seconds > 0 && !o->timeout_ms) {
+                o->timeout_ms = 1; // 0 only looks whether there's input
+            }
             break;
         }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'r') {
-                o->raw = true;
-                continue;
+        default: // u
+            if (!exec_open_fd(arg, &o->fd)) {
+                tty_fprintln(stderr, "ncsh: read: %s: invalid file descriptor", arg.value);
+                return EXIT_FAILURE;
             }
-            if (*c == 's') {
-                o->silent = true;
-                continue;
-            }
-            if (*c == 'e') {
-                continue; // bash: read the line with its line editor
-            }
-            if (!strchr("adnNptu", *c)) {
-                tty_fprintln(stderr, "ncsh: read: -%c: invalid option", *c);
-                return 2;
-            }
-            char option = *c;
-            if (!c[1] && i + 1 >= argc) {
-                tty_fprintln(stderr, "ncsh: read: -%c: option requires an argument", option);
-                return 2;
-            }
-            Str arg = c[1] ? Str_Get((char*)c + 1) : argv[++i];
-            char* end = arg.value;
-            switch (option) {
-            case 'a': o->array = arg; break;
-            case 'd': o->delim = arg.value[0]; break; // -d '': NUL
-            case 'p': o->prompt = arg.value; break;
-            case 'n':
-            case 'N':
-                o->exact = option == 'N';
-                o->max = strtoll(arg.value, &end, 10);
-                if (*end || end == arg.value || o->max < 0) {
-                    tty_fprintln(stderr, "ncsh: read: %s: invalid number", arg.value);
-                    return EXIT_FAILURE;
-                }
-                break;
-            case 't': {
-                double seconds = strtod(arg.value, &end);
-                if (*end || end == arg.value || !(seconds >= 0 && seconds < 1e9)) {
-                    tty_fprintln(stderr, "ncsh: read: %s: invalid timeout specification", arg.value);
-                    return EXIT_FAILURE;
-                }
-                o->timeout_ms = (long long)(seconds * 1000);
-                if (seconds > 0 && !o->timeout_ms) {
-                    o->timeout_ms = 1; // 0 only looks whether there's input
-                }
-                break;
-            }
-            default: // u
-                o->fd = (int)strtol(arg.value, &end, 10);
-                if (*end || end == arg.value || fcntl(o->fd, F_GETFD) < 0) {
-                    tty_fprintln(stderr, "ncsh: read: %s: invalid file descriptor", arg.value);
-                    return EXIT_FAILURE;
-                }
-                break;
-            }
-            break; // the argument was the rest of this word, or the next one
+            break;
         }
     }
-    *names = i;
+    if (options.failed) {
+        return 2;
+    }
+    *names = options.next;
     return 0;
 }
 
@@ -3694,17 +3656,16 @@ static bool exec_own_builtin(Exec* restrict ex, Str* restrict argv, size_t argc,
         *status = exec_builtin_type(ex, argv, argc, scratch);
     }
     else if (estrcmp(name, Str_Lit("command"))) { // command NAME ARGS: skip functions (and aliases, already expanded)
-        size_t skip = 1;
         bool describe = false;
-        while (skip < argc && argv[skip].value[0] == '-' && argv[skip].value[1]) {
-            if (estrcmp(argv[skip], Str_Lit("--"))) {
-                ++skip;
-                break;
-            }
-            describe |= strchr(argv[skip].value, 'v') || strchr(argv[skip].value, 'V');
-            ++skip;
+        Builtin_Options o = {.argv = argv, .argc = argc, .letters = "pvV", .next = 1};
+        for (char c; (c = builtin_options_next(&o));) {
+            describe |= c == 'v' || c == 'V';
         }
-        if (skip >= argc) {
+        size_t skip = o.next;
+        if (o.failed) {
+            *status = 2;
+        }
+        else if (skip >= argc) {
             *status = EXIT_SUCCESS;
         }
         else if (describe) {

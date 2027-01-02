@@ -19,6 +19,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
+#include "builtin_options.h"
 #include "builtins.h"
 #include "more.h"
 
@@ -78,21 +79,15 @@ static bool umask_symbolic(const char* restrict text, mode_t* restrict mask)
 static int more_umask(Str* restrict argv, size_t argc)
 {
     bool as_command = false, symbolic = false;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c != 'p' && *c != 'S') {
-                tty_fprintln(stderr, "ncsh: umask: -%c: invalid option", *c);
-                return 2;
-            }
-            as_command |= *c == 'p';
-            symbolic |= *c == 'S';
-        }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "pS", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        as_command |= c == 'p';
+        symbolic |= c == 'S';
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     mode_t mask = umask(0);
     umask(mask);
@@ -263,40 +258,36 @@ static int more_ulimit(Str* restrict argv, size_t argc)
         Str value;
     } wanted[32];
     size_t count = 0;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'S' || *c == 'H' || *c == 'a') {
-                soft |= *c == 'S';
-                hard |= *c == 'H';
-                all |= *c == 'a';
-                continue;
-            }
-            size_t k = 0;
-            while (k < limits_count && limits[k].letter != *c) {
-                ++k;
-            }
-            if (k == limits_count) {
-                tty_fprintln(stderr, "ncsh: ulimit: -%c: invalid option", *c);
-                return 2;
-            }
-            if (count == sizeof(wanted) / sizeof(wanted[0])) {
-                continue;
-            }
-            wanted[count].limit = k;
-            wanted[count].value = Str_Empty;
-            if (!c[1] && i + 1 < argc && argv[i + 1].value[0] != '-') {
-                wanted[count].value = argv[++i];
-                ++count;
-                break;
-            }
-            ++count;
-        }
+    char letters[sizeof(limits) / sizeof(limits[0]) + sizeof("SHa")] = "SHa";
+    for (size_t k = 0; k < limits_count; ++k) {
+        letters[sizeof("SHa") - 1 + k] = limits[k].letter;
     }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = letters, .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        if (c == 'S' || c == 'H' || c == 'a') {
+            soft |= c == 'S';
+            hard |= c == 'H';
+            all |= c == 'a';
+            continue;
+        }
+        if (count == sizeof(wanted) / sizeof(wanted[0])) {
+            continue;
+        }
+        size_t k = 0;
+        while (limits[k].letter != c) {
+            ++k;
+        }
+        wanted[count].limit = k;
+        wanted[count].value = Str_Empty;
+        if (!*o.rest && o.next < argc && argv[o.next].value[0] != '-') { // a limit to set can follow
+            wanted[count].value = argv[o.next++];
+        }
+        ++count;
+    }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     int status = EXIT_SUCCESS;
     if (all) {
@@ -605,32 +596,20 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
 {
     bool list = false, clear = false, forget = false, show = false;
     Str path = {0};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            switch (*c) {
-            case 'l': list = true; break;
-            case 'r': clear = true; break;
-            case 'd': forget = true; break;
-            case 't': show = true; break;
-            case 'p':
-                path = c[1] ? Str_Get((char*)c + 1) : i + 1 < argc ? argv[++i] : Str_Empty;
-                if (!path.value) {
-                    tty_fprintln(stderr, "ncsh: hash: -p: option requires an argument");
-                    return 2;
-                }
-                c = "p"; // the rest of the argument was the path
-                break;
-            default:
-                tty_fprintln(stderr, "ncsh: hash: -%c: invalid option", *c);
-                return 2;
-            }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "lrdtp:", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        switch (c) {
+        case 'l': list = true; break;
+        case 'r': clear = true; break;
+        case 'd': forget = true; break;
+        case 't': show = true; break;
+        default: path = o.value; break; // p
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     Programs* programs = programs_get(shell);
     if (clear) {
