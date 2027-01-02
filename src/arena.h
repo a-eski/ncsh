@@ -75,6 +75,19 @@ void* arena_malloc__(Arena* restrict arena, uintptr_t count, uintptr_t size,
     ATTR_MALLOC
     ATTR_ALLOC_ALIGN(4);
 
+/* arena_grow
+ * Before items[count] is set: when capacity isn't more than count, items becomes a copy with twice the capacity.
+ * An array starts as NULL with capacity 0. What's after its items is zeros.
+ */
+#define arena_grow(arena, items, count, capacity)                                                                      \
+    ((count) < (capacity) ? (void)0                                                                                    \
+                          : (void)((items) = (typeof(items))arena_grow__(arena, items, &(capacity), sizeof(*(items)),  \
+                                                                         _Alignof(typeof(*(items))))))
+
+[[nodiscard]]
+void* arena_grow__(Arena* restrict arena, const void* restrict items, size_t* restrict capacity, size_t size,
+                   size_t alignment);
+
 /* arena_realloc
  * Call to reallocate in the arena.
  * Convience wrapper for arena_realloc__

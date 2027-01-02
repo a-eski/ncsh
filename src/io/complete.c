@@ -34,15 +34,7 @@ void complete_candidate_add(Candidates* restrict c, Candidate candidate, Arena* 
         return;
     }
 
-    if (c->count == c->capacity) {
-        size_t capacity = c->capacity ? c->capacity * 2 : 64;
-        Candidate* grown = arena_malloc(a, capacity, Candidate);
-        if (c->count) {
-            memcpy(grown, c->items, c->count * sizeof(Candidate));
-        }
-        c->items = grown;
-        c->capacity = capacity;
-    }
+    arena_grow(a, c->items, c->count, c->capacity);
     c->items[c->count++] = candidate;
 }
 

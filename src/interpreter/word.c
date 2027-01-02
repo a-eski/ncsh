@@ -2135,22 +2135,6 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
     }
 }
 
-static void fields_push(Fields* restrict out, Str s, Arena* restrict scratch)
-{
-    if (out->count + 1 >= out->cap) {
-        size_t new_cap = out->cap ? out->cap * 2 : 8;
-        if (out->strs) {
-            out->strs = arena_realloc(scratch, new_cap, Str, out->strs, out->cap);
-        }
-        else {
-            out->strs = arena_malloc(scratch, new_cap, Str);
-        }
-        out->cap = new_cap;
-    }
-    out->strs[out->count++] = s;
-    out->strs[out->count] = Str_Empty;
-}
-
 /* field_end
  * A field from b[start, end): glob it when it has unquoted pattern characters, add the result to out.
  */
@@ -2451,15 +2435,7 @@ static void brace_push(Brace_Words* restrict out, const char* restrict s, size_t
     if (out->count >= BRACE_MAX_WORDS) {
         return;
     }
-    if (out->count + 1 >= out->cap) {
-        size_t capacity = out->cap ? out->cap * 2 : 8;
-        Str* v = arena_malloc(out->a, capacity, Str);
-        if (out->count) {
-            memcpy(v, out->v, out->count * sizeof(Str));
-        }
-        out->v = v;
-        out->cap = capacity;
-    }
+    arena_grow(out->a, out->v, out->count + 1, out->cap);
     out->v[out->count++] = estrndup(s, n, out->a);
 }
 

@@ -208,15 +208,7 @@ typedef struct {
 
 static void vec_push(Str_Vec* restrict vec, Str s, Arena* restrict a)
 {
-    if (vec->count + 1 >= vec->cap) {
-        size_t capacity = vec->cap ? vec->cap * 2 : 8;
-        Str* v = arena_malloc(a, capacity, Str);
-        if (vec->count) {
-            memcpy(v, vec->v, vec->count * sizeof(Str));
-        }
-        vec->v = v;
-        vec->cap = capacity;
-    }
+    arena_grow(a, vec->v, vec->count + 1, vec->cap);
     vec->v[vec->count++] = s;
     vec->v[vec->count] = Str_Empty;
 }
@@ -229,15 +221,7 @@ typedef struct {
 
 static void nvec_push(Node_Vec* restrict vec, Node* n, Arena* restrict a)
 {
-    if (vec->count + 1 >= vec->cap) {
-        size_t capacity = vec->cap ? vec->cap * 2 : 8;
-        Node** v = arena_malloc(a, capacity, Node*);
-        if (vec->count) {
-            memcpy(v, vec->v, vec->count * sizeof(Node*));
-        }
-        vec->v = v;
-        vec->cap = capacity;
-    }
+    arena_grow(a, vec->v, vec->count + 1, vec->cap);
     vec->v[vec->count++] = n;
 }
 
@@ -605,14 +589,7 @@ static Node* parse_case(Parser* restrict p)
         }
         ++p->i;
 
-        if (n->case_.count + 1 >= capacity) {
-            capacity = capacity ? capacity * 2 : 8;
-            Case_Item* items = arena_malloc(p->s, capacity, Case_Item);
-            if (n->case_.count) {
-                memcpy(items, n->case_.items, n->case_.count * sizeof(Case_Item));
-            }
-            n->case_.items = items;
-        }
+        arena_grow(p->s, n->case_.items, n->case_.count, capacity);
         Case_Item* item = &n->case_.items[n->case_.count++];
         item->patterns = patterns.v;
         item->count = patterns.count;

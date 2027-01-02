@@ -343,24 +343,6 @@ static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t co
     return true;
 }
 
-/* exec_fields_push
- * Add a word to fields as it is.
- */
-static void exec_fields_push(Fields* restrict f, Str s, Arena* restrict scratch)
-{
-    if (f->count + 1 >= f->cap) {
-        size_t capacity = f->cap ? f->cap * 2 : 8;
-        Str* v = arena_malloc(scratch, capacity, Str);
-        if (f->count) {
-            memcpy(v, f->strs, f->count * sizeof(Str));
-        }
-        f->strs = v;
-        f->cap = capacity;
-    }
-    f->strs[f->count++] = s;
-    f->strs[f->count] = Str_Empty;
-}
-
 /* exec_expansion_failed
  * Like ${X:?message}: the command doesn't run. Scripts stop, the interactive shell skips the rest of the line.
  */
@@ -511,15 +493,7 @@ typedef struct {
 
 static void assign_item_push(Expanded_Assign* restrict e, Assign_Item item, Arena* restrict scratch)
 {
-    if (e->count == e->capacity) {
-        size_t capacity = e->capacity ? e->capacity * 2 : 8;
-        Assign_Item* items = arena_malloc(scratch, capacity, Assign_Item);
-        if (e->count) {
-            memcpy(items, e->items, e->count * sizeof(Assign_Item));
-        }
-        e->items = items;
-        e->capacity = capacity;
-    }
+    arena_grow(scratch, e->items, e->count, e->capacity);
     e->items[e->count++] = item;
 }
 
@@ -4006,7 +3980,7 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
         // local a=(x y), export P="$a b": assignment arguments are expanded by the builtin, as assignments
         for (size_t i = 0; i < n->cmd.count; ++i) {
             if (i && scan_is_assignment(n->cmd.words[i])) {
-                exec_fields_push(&f, n->cmd.words[i], &scratch);
+                fields_push(&f, n->cmd.words[i], &scratch);
             }
             else if (!exec_expand_words(sh, &n->cmd.words[i], 1, &f, &scratch)) {
                 return exec_expansion_failed(ex);
@@ -4269,7 +4243,7 @@ static int exec_for(Exec* restrict ex, Node* restrict n, Arena scratch)
     }
     else { // for NAME; do: the positional parameters
         for (size_t i = 0; i < sh->params_count; ++i) { // copied: set -- in the loop frees them
-            exec_fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
+            fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
         }
     }
 
@@ -4408,7 +4382,7 @@ static int exec_select(Exec* restrict ex, Node* restrict n, Arena scratch)
     Fields words = {0};
     if (!n->for_.has_in) {
         for (size_t i = 0; i < sh->params_count; ++i) {
-            exec_fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
+            fields_push(&words, *estrdup(&sh->params[i], &scratch), &scratch);
         }
     }
     else if (!exec_expand_words(sh, n->for_.words, n->for_.count, &words, &scratch)) {
