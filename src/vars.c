@@ -242,7 +242,7 @@ void vars_export(Shell* restrict shell, Str key, bool exported)
     if (var) {
         if (!exported && var->type == V_EMPTY && env) { // it was only in the environment
             bool readonly = var->readonly;
-            Str copy = estrown((Str){.value = (char*)env, .length = strlen(env) + 1});
+            Str copy = estrown(Str_Get((char*)env));
             var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
             var->readonly = readonly;
         }
@@ -332,7 +332,7 @@ bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
     }
     if (var->type == V_EMPTY) {
         const char* env = from_env ? vars_env_get(shell->vars, key) : NULL;
-        Str joined = str_concat(env ? (Str){.value = (char*)env, .length = strlen(env) + 1} : (Str){0}, value);
+        Str joined = str_concat(env ? Str_Get((char*)env) : (Str){0}, value);
         var_replace(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
     }
     else {

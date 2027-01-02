@@ -86,8 +86,7 @@ static int fc_rerun(const char* restrict text, FILE* restrict shown, Shell* rest
         tty_fprint(shown, "\n");
     }
     fflush(shown);
-    Str command = {.value = arena_malloc(&scratch, strlen(text) + 1, char), .length = strlen(text) + 1};
-    memcpy(command.value, text, command.length);
+    Str command = estrndup(text, strlen(text), &scratch);
     while (command.length > 1 && command.value[command.length - 2] == '\n') {
         command.value[--command.length - 1] = 0;
     }
@@ -131,7 +130,7 @@ static int fc_edit(Str editor, long first, long last, bool reverse, Shell* restr
     size_t size = editor.length + path_size + 4;
     char* command = arena_malloc(&scratch, size, char);
     snprintf(command, size, "%s '%s'", editor.value, path);
-    int status = run(context, (Str){.value = command, .length = strlen(command) + 1}, scratch);
+    int status = run(context, Str_Get(command), scratch);
     file = status ? NULL : fopen(path, "r");
     if (!file) {
         unlink(path);
@@ -195,10 +194,7 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
             tty_fprintln(stderr, "ncsh: fc: no command found");
             return EXIT_FAILURE;
         }
-        size_t size = strlen(bestlineHistory()[k]) + 1;
-        char* copy = arena_malloc(scratch, size, char); // running it changes the history
-        memcpy(copy, bestlineHistory()[k], size);
-        const char* text = copy;
+        const char* text = estrnew(bestlineHistory()[k], scratch)->value; // a copy: running it changes the history
         for (; replacements < i; ++replacements) {
             text = fc_replace(text, argv[replacements].value, scratch);
         }

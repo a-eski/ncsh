@@ -373,23 +373,19 @@ enum z_Result z_database_add(Str* restrict path, char* restrict cwd, size_t cwd_
 
 enum z_Result z_database_file_set([[maybe_unused]] Str* restrict config_file, z_Database* restrict db, Arena* restrict arena)
 {
-    constexpr size_t z_db_file_len = sizeof(Z_DATABASE_FILE);
 #if defined(Z_TEST) || defined(NCSH_IN_PLACE)
-    db->database_file = arena_malloc(arena, z_db_file_len, char);
-    memcpy(db->database_file, Z_DATABASE_FILE, z_db_file_len);
+    db->database_file = estrnew(Z_DATABASE_FILE, arena)->value;
     return Z_SUCCESS;
 #else
     if (!config_file->value || !config_file->length) {
         return Z_NULL_REFERENCE;
     }
 
-    if (config_file->length + z_db_file_len > NCSH_MAX_INPUT) {
+    if (config_file->length + sizeof(Z_DATABASE_FILE) > NCSH_MAX_INPUT) {
         return Z_FILE_LENGTH_TOO_LARGE;
     }
 
-    db->database_file = arena_malloc(arena, config_file->length + z_db_file_len, char);
-    memcpy(db->database_file, config_file->value, config_file->length);
-    memcpy(db->database_file + config_file->length - 1, Z_DATABASE_FILE, z_db_file_len);
+    db->database_file = estrcat(config_file, &Str_Lit(Z_DATABASE_FILE), arena)->value;
 
 #ifdef Z_DEBUG
     tty_println("db->database_file :%s", db->database_file);

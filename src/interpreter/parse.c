@@ -312,8 +312,7 @@ static Redir* parse_redirect(Parser* restrict p)
             fd = atoi(s.value);
         }
         else { // without the { }
-            var = (Str){.value = arena_malloc(p->s, s.length - 2, char), .length = s.length - 2};
-            memcpy(var.value, s.value + 1, s.length - 3);
+            var = estrndup(s.value + 1, s.length - 3, p->s);
         }
         ++p->i;
         if (!p_is_redirection(p_peek(p)) || p_peek(p) == T_IO_NUMBER || p_peek(p) == T_IO_NAME) {
@@ -525,9 +524,7 @@ static Str arith_part(Str expr, size_t* restrict pos, bool* restrict found_semic
     *found_semicolon = i < len;
     *pos = i < len ? i + 1 : len;
 
-    Str part = {.value = arena_malloc(s, i - start + 1, char), .length = i - start + 1};
-    memcpy(part.value, expr.value + start, i - start);
-    return part;
+    return estrndup(expr.value + start, i - start, s);
 }
 
 [[nodiscard]]
@@ -1013,12 +1010,7 @@ Parser_Output parse(Lexemes* restrict lexemes, Arena* restrict scratch)
 [[nodiscard]]
 static Str str_copy(Str s, Arena* restrict a)
 {
-    if (!s.value) {
-        return s;
-    }
-    char* v = arena_malloc(a, s.length, char);
-    memcpy(v, s.value, s.length);
-    return (Str){.value = v, .length = s.length};
+    return s.value ? *estrdup(&s, a) : s;
 }
 
 [[nodiscard]]

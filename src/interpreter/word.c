@@ -260,7 +260,7 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
 
     const char* env = vars_env_get(sh->vars, key);
     if (env) {
-        *value = (Str){.value = (char*)env, .length = strlen(env) + 1};
+        *value = Str_Get((char*)env);
         return true;
     }
     return false;
@@ -2397,7 +2397,7 @@ Str* word_expand_pattern(Str word, Shell* restrict shell, Arena* restrict scratc
     (void)locale_utf8(shell); // for the fnmatch that uses it
     char* pattern = wb_to_pattern(&b, 0, b.len, scratch);
     Str* s = arena_malloc(scratch, 1, Str);
-    *s = (Str){.value = pattern, .length = strlen(pattern) + 1};
+    *s = Str_Get(pattern);
     return s;
 }
 
@@ -2415,7 +2415,7 @@ Str* word_expand_regex(Str word, Shell* restrict shell, Arena* restrict scratch)
     (void)locale_utf8(shell); // for regcomp and regexec
     char* regex = wb_to_regex(&b, scratch);
     Str* s = arena_malloc(scratch, 1, Str);
-    *s = (Str){.value = regex, .length = strlen(regex) + 1};
+    *s = Str_Get(regex);
     return s;
 }
 

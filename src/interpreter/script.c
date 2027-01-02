@@ -115,11 +115,8 @@ static bool script_line_is_empty(const char* restrict line, size_t len)
 [[nodiscard]]
 static bool script_incomplete(const char* restrict text, size_t len, Arena scratch)
 {
-    char* copy = arena_malloc(&scratch, len + 1, char);
-    memcpy(copy, text, len);
-    copy[len] = 0;
     Lexemes lexemes = {0};
-    lex((Str){.value = copy, .length = len + 1}, &lexemes, &scratch);
+    lex(estrndup(text, len, &scratch), &lexemes, &scratch);
     if (lexemes.too_long) {
         return false; // the interpreter reports it
     }
@@ -181,15 +178,12 @@ bool script_next(Script* restrict script, Str* restrict cmd, Arena* restrict scr
     while (len && (script->source.value[start + len - 1] == '\n' || script->source.value[start + len - 1] == '\r')) {
         --len; // the last line's newline
     }
-    char* out = arena_malloc(scratch, len + 1, char);
-    memcpy(out, script->source.value + start, len);
-    out[len] = 0;
+    *cmd = estrndup(script->source.value + start, len, scratch);
 
     script->cmd_line = script->line;
     script->line += lines;
     script->pos = end;
     // a here-document can end at the end of the script, like bash (with a warning)
-    script->unterminated = incomplete && script_incomplete_not_heredoc(out, len, *scratch);
-    *cmd = (Str){.value = out, .length = len + 1};
+    script->unterminated = incomplete && script_incomplete_not_heredoc(cmd->value, len, *scratch);
     return true;
 }

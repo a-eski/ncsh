@@ -716,9 +716,7 @@ Str dirs_get(Shell* restrict shell, long i, Arena* restrict scratch)
         return shell->dirs[i - 1];
     }
     char cwd[PATH_MAX];
-    Str dir = {.value = getcwd(cwd, sizeof(cwd)) ? cwd : ".", .length = 0};
-    dir.length = strlen(dir.value) + 1;
-    return *estrdup(&dir, scratch);
+    return *estrnew(getcwd(cwd, sizeof(cwd)) ? cwd : ".", scratch);
 }
 
 /* dirs_index

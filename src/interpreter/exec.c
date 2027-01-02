@@ -385,17 +385,14 @@ static int exec_expansion_failed(Exec* restrict ex)
 static void var_save(Exec* restrict ex, Str name, Saved_Var** restrict list)
 {
     Saved_Var* s = heap_malloc(1, Saved_Var);
-    s->name = (Str){.value = heap_malloc(name.length, char), .length = name.length};
-    memcpy(s->name.value, name.value, name.length - 1);
+    s->name = estrown(name);
     Var* v = vars_slot(ex->sh->vars, name);
     if (v) {
         s->value = var_take(v);
     }
-    const char* env = getenv(s->name.value);
+    char* env = getenv(s->name.value);
     if (env) {
-        size_t len = strlen(env);
-        s->env = heap_malloc(len + 1, char);
-        memcpy(s->env, env, len);
+        s->env = estrown(Str_Get(env)).value;
     }
     s->next = *list;
     *list = s;
@@ -456,9 +453,7 @@ static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
     while (i < len && raw.value[i] != '[' && raw.value[i] != '=' && raw.value[i] != '+') {
         ++i;
     }
-    char* name = arena_malloc(scratch, i + 1, char);
-    memcpy(name, raw.value, i);
-    a->name = (Str){.value = name, .length = i + 1};
+    a->name = estrndup(raw.value, i, scratch);
     if (i < len && raw.value[i] == '[') {
         size_t start = ++i;
         int depth = 0;
@@ -470,9 +465,7 @@ static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
                 break;
             }
         }
-        char* sub = arena_malloc(scratch, i - start + 1, char);
-        memcpy(sub, raw.value + start, i - start);
-        a->sub = (Str){.value = sub, .length = i - start + 1};
+        a->sub = estrndup(raw.value + start, i - start, scratch);
         a->has_sub = true;
         ++i;
     }
@@ -544,10 +537,8 @@ static void assign_item_push(Expanded_Assign* restrict e, Assign_Item item, Aren
 [[nodiscard]]
 static bool assign_expand_list(Shell* restrict sh, Str text, Expanded_Assign* restrict e, Arena* restrict scratch)
 {
-    Str inner = {.value = arena_malloc(scratch, text.length - 2, char), .length = text.length - 2};
-    memcpy(inner.value, text.value + 1, inner.length - 1);
     Lexemes lexemes = {0};
-    lex(inner, &lexemes, scratch);
+    lex(estrndup(text.value + 1, text.length - 3, scratch), &lexemes, scratch);
 
     Str pending_key = {0};
     for (size_t i = 0; i < lexemes.count; ++i) {
@@ -562,10 +553,8 @@ static bool assign_expand_list(Shell* restrict sh, Str text, Expanded_Assign* re
             close = set && append ? (set < append ? set : append) : (set ? set : append);
         }
         if (close) {
-            size_t sub_len = (size_t)(close - w.value) - 1;
             Assign_Item item = {.type = e->assoc ? ITEM_KEY : ITEM_INDEX, .append = close[1] == '+'};
-            item.sub = (Str){.value = arena_malloc(scratch, sub_len + 1, char), .length = sub_len + 1};
-            memcpy(item.sub.value, w.value + 1, sub_len);
+            item.sub = estrndup(w.value + 1, (size_t)(close - w.value) - 1, scratch);
             if (e->assoc) { // a string, not arithmetic
                 Str* key = word_expand_str(item.sub, WF_NONE, sh, scratch);
                 if (!key) {
@@ -1184,10 +1173,7 @@ static bool redirs_apply(Exec* restrict ex, Redir* restrict redirs, Arena* restr
         target = *expanded;
 
         if (r->type == R_HERESTRING) {
-            Str with_newline = {.value = arena_malloc(scratch, target.length + 1, char), .length = target.length + 1};
-            memcpy(with_newline.value, target.value, target.length - 1);
-            with_newline.value[target.length - 1] = '\n';
-            int fd = redir_content(with_newline);
+            int fd = redir_content(*estrcat(&target, &Str_Lit("\n"), scratch));
             if (fd < 0) {
                 tty_perror("ncsh: here-string");
                 return false;
@@ -2580,9 +2566,7 @@ static void trap_set(Exec* restrict ex, int index, const char* restrict cmd)
     }
     trap_forget(sh, index);
     if (cmd && *cmd) {
-        size_t size = strlen(cmd) + 1;
-        sh->traps[index] = (Str){.value = heap_malloc(size, char), .length = size};
-        memcpy(sh->traps[index].value, cmd, size);
+        sh->traps[index] = estrown(Str_Get((char*)cmd));
     }
     else if (cmd) {
         sh->traps[index] = Str_Lit("");
@@ -3630,8 +3614,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
             if (pos < len && READ_IS_IFS(pos)) { // one non-whitespace separator
                 ++pos;
             }
-            Str value = {.value = arena_malloc(scratch, end - start + 1, char), .length = end - start + 1};
-            memcpy(value.value, line + start, end - start);
+            Str value = estrndup(line + start, end - start, scratch);
             if (!word_attributes(o.array, &value, ex->sh, scratch)) {
                 return EXIT_FAILURE;
             }
@@ -3673,10 +3656,7 @@ static int exec_builtin_read(Exec* restrict ex, Str* restrict argv, size_t argc,
                 --end;
             }
         }
-        char* v = arena_malloc(scratch, end - start + 1, char);
-        memcpy(v, line + start, end - start);
-        v[end - start] = 0;
-        int set = exec_assign_to(ex->sh, name, (Str){.value = v, .length = end - start + 1}, scratch);
+        int set = exec_assign_to(ex->sh, name, estrndup(line + start, end - start, scratch), scratch);
         if (set) {
             if (set == 2) {
                 tty_fprintln(stderr, "ncsh: read: `%s': not a valid identifier", name.value);
@@ -4797,11 +4777,8 @@ static int cond_primary(Cond* restrict c, bool eval)
                 for (size_t g = 0; g < ngroups; ++g) {
                     Str m = Str_Lit("");
                     if (groups[g].rm_so >= 0) {
-                        size_t mlen = (size_t)(groups[g].rm_eo - groups[g].rm_so);
-                        char* mv = arena_malloc(c->scratch, mlen + 1, char);
-                        memcpy(mv, left.value + groups[g].rm_so, mlen);
-                        mv[mlen] = 0;
-                        m = (Str){.value = mv, .length = mlen + 1};
+                        m = estrndup(left.value + groups[g].rm_so, (size_t)(groups[g].rm_eo - groups[g].rm_so),
+                                     c->scratch);
                     }
                     array_set(rematch, (int64_t)g, m);
                 }

@@ -469,9 +469,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
 
     char path[32];
     int n = snprintf(path, sizeof(path), "/dev/fd/%d", shell_end);
-    char* v = arena_malloc(scratch, (size_t)n + 1, char);
-    memcpy(v, path, (size_t)n + 1);
-    return (Str){.value = v, .length = (size_t)n + 1};
+    return estrndup(path, (size_t)n, scratch);
 }
 
 void interpreter_process_substitutions_end(Shell* restrict shell, size_t mark)

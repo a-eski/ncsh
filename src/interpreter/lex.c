@@ -241,10 +241,7 @@ static void lexer_push(Lexer* restrict lx, const char* restrict value, size_t le
     }
     lexemes->lines[lexemes->count] = lx->line_count;
 
-    Str* s = &lexemes->strs[lexemes->count];
-    s->length = len + 1;
-    s->value = arena_malloc(lx->scratch, len + 1, char);
-    memcpy(s->value, value, len);
+    lexemes->strs[lexemes->count] = estrndup(value, len, lx->scratch);
     lexemes->ops[lexemes->count] = (uint8_t)tok;
     ++lexemes->count;
 }

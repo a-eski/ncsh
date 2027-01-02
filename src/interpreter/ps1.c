@@ -143,9 +143,7 @@ static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restric
             return 0;
         }
         size_t n = (size_t)(end - s) - 2;
-        char* format = arena_malloc(p->scratch, n + 1, char);
-        memcpy(format, s + 2, n);
-        ps1_add_time(p, n ? format : "%X");
+        ps1_add_time(p, n ? estrndup(s + 2, n, p->scratch).value : "%X");
         return n + 3;
     }
     case 'u': {

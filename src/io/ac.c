@@ -101,9 +101,7 @@ void ac_match(Autocompletion* restrict matches, Autocompletion_Node* restrict tr
     }
 
     if (tree->is_end_of_a_word && *ac_buffer) {
-        matches[ac_match_pos].value = arena_malloc(scratch, ac_buffer_len + 1, char);
-        memcpy(matches[ac_match_pos].value, ac_buffer, ac_buffer_len);
-        matches[ac_match_pos].value[ac_buffer_len] = '\0';
+        matches[ac_match_pos].value = estrndup(ac_buffer, ac_buffer_len, scratch).value;
         matches[ac_match_pos].weight = tree->weight;
         ++ac_match_pos;
     }

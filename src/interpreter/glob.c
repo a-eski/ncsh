@@ -55,9 +55,7 @@ static void glob_add(Glob* restrict g, const char* restrict path, size_t len)
         g->files = files;
         g->capacity = capacity;
     }
-    char* copy = arena_malloc(g->scratch, len + 1, char);
-    memcpy(copy, path, len);
-    g->files[g->count++] = (Str){.value = copy, .length = len + 1};
+    g->files[g->count++] = estrndup(path, len, g->scratch);
 }
 
 /* glob_is_pattern
@@ -142,10 +140,7 @@ static size_t glob_names(Glob* restrict g, const char* restrict dir, const char*
             *names = v;
             capacity = grown;
         }
-        size_t len = strlen(name);
-        char* copy = arena_malloc(scratch, len + 1, char);
-        memcpy(copy, name, len);
-        (*names)[count++] = (Str){.value = copy, .length = len + 1};
+        (*names)[count++] = estrndup(name, strlen(name), scratch);
     }
     closedir(stream);
     if (count) {

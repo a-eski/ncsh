@@ -120,10 +120,7 @@ static void arith_subscript_name(Arith* restrict a, const char* restrict name, s
             arith_error(a, "missing `]'");
             return;
         }
-        size_t klen = a->pos - start;
-        char* k = arena_malloc(a->scratch, klen + 1, char);
-        memcpy(k, a->s + start, klen);
-        a->keys[a->nkeys] = (Str){.value = k, .length = klen + 1};
+        a->keys[a->nkeys] = estrndup(a->s + start, a->pos - start, a->scratch);
         *idx = INT64_MIN + (int64_t)a->nkeys++;
         ++a->pos;
         *has_sub = true;

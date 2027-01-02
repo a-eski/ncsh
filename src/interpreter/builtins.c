@@ -354,10 +354,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
             status = EXIT_FAILURE;
             continue;
         }
-        char* name = arena_malloc(arena, name_len + 1, char);
-        memcpy(name, args->value, name_len);
-        Str value = {.value = eq + 1, .length = args->length - name_len - 1};
-        alias_set((Str){.value = name, .length = name_len + 1}, value);
+        alias_set(estrndup(args->value, name_len, arena), Str_Get(eq + 1));
     }
     return status;
 }
@@ -971,20 +968,9 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
         char* bracket = strchr(args->value, '[');
         size_t len = args->length - 1;
         if (bracket && len > 2 && args->value[len - 1] == ']') { // unset 'a[i]': one element
-            Str name = {.value = args->value, .length = (size_t)(bracket - args->value) + 1};
-            char name_buf[256];
-            if (name.length > sizeof(name_buf)) {
-                status = EXIT_FAILURE;
-                continue;
-            }
-            memcpy(name_buf, name.value, name.length - 1);
-            name_buf[name.length - 1] = 0;
-            name.value = name_buf;
-            Str sub = {.value = bracket + 1, .length = len - (size_t)(bracket - args->value) - 1};
-            char* sub_buf = arena_malloc(scratch, sub.length, char);
-            memcpy(sub_buf, sub.value, sub.length - 1);
-            sub_buf[sub.length - 1] = 0;
-            sub.value = sub_buf;
+            size_t name_len = (size_t)(bracket - args->value);
+            Str name = estrndup(args->value, name_len, scratch);
+            Str sub = estrndup(bracket + 1, len - name_len - 2, scratch);
             Var* var = vars_get(shell->vars, name);
             if (var && var->readonly) {
                 tty_fprintln(stderr, "ncsh: unset: %s: cannot unset: readonly variable", name.value);
