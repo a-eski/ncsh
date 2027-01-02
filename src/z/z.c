@@ -5,7 +5,6 @@
 #endif                  /* ifndef _DEFAULT_SOURCE */
 
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <linux/limits.h>
 #include <stdlib.h>
@@ -411,65 +410,6 @@ enum z_Result z_init(Str* restrict config_file, z_Database* restrict db, Arena* 
 }
 
 [[nodiscard]]
-bool z_is_dir(struct dirent* restrict dir)
-{
-#ifdef _DIRENT_HAVE_D_TYPE
-    if (dir->d_type != DT_UNKNOWN) {
-        return dir->d_type == DT_DIR;
-    }
-#endif /* ifdef _DIRENT_HAVE_D_TYPE */
-
-    struct stat sb;
-    return !stat(dir->d_name, &sb) && S_ISDIR(sb.st_mode);
-}
-
-enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd, Str* restrict output,
-                                       Arena* restrict scratch)
-{
-    assert(target); assert(cwd); assert(target->length > 0);
-
-    struct dirent* dir;
-    DIR* current_dir = opendir(cwd);
-    if (!current_dir) {
-        tty_perror("z: could not open directory");
-        return Z_FAILURE;
-    }
-
-    size_t dir_len;
-    while ((dir = readdir(current_dir))) {
-        if (dir->d_name[0] == '\0' && dir->d_type) {
-            continue;
-        }
-
-#ifdef _DIRENT_HAVE_D_RECLEN
-        dir_len = dir->d_reclen + 1;
-#else
-        dir_len = strlen(dir->d_name) + 1;
-#endif /* _DIRENT_HAVE_D_RECLEN */
-
-        if (z_is_dir(dir) && estrcmp_s(*target, dir->d_name, dir_len)) {
-            output->value = arena_malloc(scratch, dir_len, char);
-            output->length = dir_len;
-            memcpy(output->value, dir->d_name, dir_len);
-
-            if ((closedir(current_dir)) == EOF) {
-                tty_perror("z: could not close directory");
-                return Z_FAILURE;
-            }
-
-            return Z_SUCCESS;
-        }
-    }
-
-    if ((closedir(current_dir)) == EOF) {
-        tty_perror("z: could not close directory");
-        return Z_FAILURE;
-    }
-
-    return Z_MATCH_NOT_FOUND;
-}
-
-[[nodiscard]]
 static bool z_is_accessible_dir(char* restrict path)
 {
     struct stat sb;
@@ -534,25 +474,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
     }
 
     size_t cwd_length = strlen(cwd) + 1;
-    Str subdir = {0};
     z_Directory* match = z_match_find(target, cwd, cwd_length, db, &scratch);
-
-    // a subdirectory of cwd matching target exactly wins unless the database has a match
-    if (z_directory_match_exists(target, cwd, &subdir, &scratch) == Z_SUCCESS) {
-#ifdef Z_DEBUG
-        tty_println("dir matches %s", subdir.value);
-#endif /* ifdef Z_DEBUG */
-
-        if (!match) {
-            if (!z_is_accessible_dir(subdir.value)) {
-                tty_perror("z: couldn't change directory (3)");
-                return Z_FAILURE;
-            }
-            z_database_add(&subdir, cwd, cwd_length, db, arena);
-            *output = subdir;
-            return Z_SUCCESS;
-        }
-    }
 
     if (match && match->path.value) {
         // try the match first, if that doesn't work try target
