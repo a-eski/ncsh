@@ -13,18 +13,17 @@
 #include <ctype.h>
 #include <fnmatch.h>
 #include <langinfo.h>
-#include <limits.h>
 #include <locale.h>
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
 
+#include "../eskilib/chars.h"
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
@@ -99,6 +98,12 @@ static void wb_push_n(Wbuf* restrict b, const char* restrict s, size_t n, uint8_
 }
 
 [[nodiscard]]
+static inline size_t word_str_len(Str s)
+{
+    return s.length ? s.length - 1 : 0;
+}
+
+[[nodiscard]]
 static inline bool word_is_digit(char c)
 {
     return c >= '0' && c <= '9';
@@ -112,12 +117,6 @@ static inline bool word_is_special_param(char c)
 
 static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict w, size_t len, bool in_dq,
                         bool tilde);
-
-[[nodiscard]]
-static inline size_t word_str_len(Str s)
-{
-    return s.length ? s.length - 1 : 0;
-}
 
 Str word_ifs(Shell* restrict sh)
 {
@@ -1137,18 +1136,17 @@ static void quote_value(Wbuf* restrict out, Str value)
         wb_push_n(out, "\\'", 2, M_QUOTED);
         return;
     }
-    wb_push_n(out, "$'", 2, control ? M_QUOTED : M_NOP);
     if (!control) {
-        wb_push(out, '\'', M_QUOTED);
+        Str quoted = estrquote((Str){.value = value.value, .length = len + 1}, out->scratch);
+        wb_push_n(out, quoted.value, quoted.length - 1, M_QUOTED);
+        return;
     }
+    wb_push_n(out, "$'", 2, M_QUOTED);
     for (size_t i = 0; i < len; ++i) {
         char c = value.value[i];
         static const char escaped[] = "\a\b\t\n\v\f\r\033", names[] = "abtnvfrE";
         const char* escape = strchr(escaped, c);
-        if (!control) {
-            wb_push_n(out, c == '\'' ? "'\\''" : &c, c == '\'' ? 4 : 1, M_QUOTED);
-        }
-        else if (escape || c == '\'' || c == '\\') {
+        if (escape || c == '\'' || c == '\\') {
             wb_push(out, '\\', M_QUOTED);
             wb_push(out, escape ? names[escape - escaped] : c, M_QUOTED);
         }
@@ -1450,6 +1448,339 @@ static void push_names(Wctx* restrict ctx, Wbuf* restrict out, const char* restr
     push_param_list(ctx, out, names, count, which, in_dq, dq_marker);
 }
 
+static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict b, size_t n, bool in_dq,
+                         size_t dq_marker);
+
+/* Param_Exp
+ * A ${ ... } while it's expanded.
+ */
+typedef struct {
+    Wctx* ctx;
+    Wbuf* out;
+    const char* b; // what's between the braces, n characters
+    size_t n;
+    size_t p;      // the next one
+    bool in_dq;
+    size_t dq_marker;
+    Param_Ref ref;
+} Param_Exp;
+
+/* param_push_list
+ * Push values, one for each of ref's.
+ */
+static void param_push_list(Param_Exp* restrict x, Str* restrict values)
+{
+    push_param_list(x->ctx, x->out, values, x->ref.count, x->ref.which, x->in_dq, x->dq_marker);
+}
+
+/* param_ended
+ * Returns: false when there's more between the braces, that's an error (printed).
+ */
+[[nodiscard]]
+static bool param_ended(Param_Exp* restrict x)
+{
+    if (x->p != x->n) {
+        bad_substitution(x->ctx, x->b, x->n);
+    }
+    return x->p == x->n;
+}
+
+/* param_subscript
+ * The [...] of ${a[...]}, at x->p.
+ * Returns: false on an error (printed).
+ */
+[[nodiscard]]
+static bool param_subscript(Param_Exp* restrict x)
+{
+    Wctx* ctx = x->ctx;
+    Param_Ref* ref = &x->ref;
+    size_t close = x->p + 1;
+    int depth = 0;
+    for (; close < x->n; ++close) {
+        if (x->b[close] == '[') {
+            ++depth;
+        }
+        else if (x->b[close] == ']' && !depth--) {
+            break;
+        }
+        else {
+            close = brace_skip_quote(x->b, x->n, close);
+        }
+    }
+    if (close >= x->n) {
+        bad_substitution(ctx, x->b, x->n);
+        return false;
+    }
+
+    const char* sub = x->b + x->p + 1;
+    size_t sub_len = close - x->p - 1;
+    x->p = close + 1;
+    if (sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) { // ${a[@]}: the values, ${!a[@]} the indices or keys
+        ref->list = true;
+        ref->which = sub[0];
+        ref_list_load(ctx, ref);
+        return true;
+    }
+    if (vars_assoc_get(ctx->sh->vars, estrndup(ref->name, ref->name_len, ctx->scratch))) {
+        // ${m[key]}: the key is expanded like a word in double quotes, not evaluated
+        Wbuf key;
+        wb_init(&key, ctx->scratch, sub_len + 1);
+        expand_text(ctx, &key, sub, sub_len, false, true);
+        if (ctx->failed) {
+            return false;
+        }
+        ref->has_key = true;
+        ref->key = wb_to_str(&key, ctx->scratch);
+        return true;
+    }
+    ref->has_sub = true;
+    return arith_text(ctx, sub, sub_len, &ref->sub);
+}
+
+/* param_reference
+ * The parameter at x->p, with its subscript.
+ * Returns: false on an error (printed).
+ */
+[[nodiscard]]
+static bool param_reference(Param_Exp* restrict x)
+{
+    const char* b = x->b;
+    size_t start = x->p;
+    if (scan_is_name_start(b[x->p])) {
+        while (x->p < x->n && scan_is_name_char(b[x->p])) {
+            ++x->p;
+        }
+    }
+    else if (word_is_digit(b[x->p])) {
+        while (x->p < x->n && word_is_digit(b[x->p])) {
+            ++x->p;
+        }
+    }
+    else if (word_is_special_param(b[x->p])) {
+        ++x->p;
+    }
+    else {
+        bad_substitution(x->ctx, b, x->n);
+        return false;
+    }
+
+    x->ref = (Param_Ref){.name = b + start, .name_len = x->p - start};
+    if (x->ref.name_len == 1 && (b[start] == '@' || b[start] == '*')) {
+        x->ref.list = true;
+        x->ref.which = b[start];
+        ref_list_load(x->ctx, &x->ref);
+    }
+    else if (scan_is_name_start(b[start]) && x->p < x->n && b[x->p] == '[') {
+        return param_subscript(x);
+    }
+    return true;
+}
+
+/* param_indirect
+ * ${!a[@]}: the indices or keys, ${!prefix*}: the names of variables, ${!name}: the variable whose name is name's
+ * value.
+ */
+static void param_indirect(Param_Exp* restrict x)
+{
+    Wctx* ctx = x->ctx;
+    Param_Ref* ref = &x->ref;
+    if (ref->list && ref->keys) {
+        if (param_ended(x)) {
+            param_push_list(x, ref->keys);
+        }
+        return;
+    }
+    if (ref->list && ref->idx) {
+        if (!param_ended(x)) {
+            return;
+        }
+        Str* keys = arena_malloc(ctx->scratch, ref->count + 1, Str);
+        for (size_t i = 0; i < ref->count; ++i) {
+            keys[i] = estrnum((long long)ref->idx[i], ctx->scratch);
+        }
+        param_push_list(x, keys);
+        return;
+    }
+    size_t rest_len = x->n - x->p;
+    const char* rest = x->b + x->p;
+    if (rest_len == 1 && (*rest == '*' || *rest == '@') && scan_is_name_start(ref->name[0]) && !ref->list) {
+        push_names(ctx, x->out, ref->name, ref->name_len, *rest, x->in_dq, x->dq_marker);
+        return;
+    }
+    Str name = estrndup(ref->name, ref->name_len, ctx->scratch);
+    Var* slot = ref->list || ref->has_sub || rest_len ? NULL : vars_slot(ctx->sh->vars, name);
+    if (slot && slot->attrs.nameref && slot->type == V_STR) { // ${!ref}: the name it refers to
+        push_value(x->out, slot->val.s, x->in_dq);
+        return;
+    }
+
+    Str target;
+    if (ref->list || !ref_get(ctx, ref, &target, true) || !word_str_len(target)) {
+        if (!ctx->failed) {
+            tty_fprintln(stderr, "ncsh: %.*s: invalid indirect expansion", (int)ref->name_len, ref->name);
+            ctx->failed = true;
+        }
+        return;
+    }
+    if (++ctx->depth > 16) {
+        bad_substitution(ctx, x->b, x->n);
+        return;
+    }
+    // the rest of the expansion is done on the variable
+    size_t target_len = word_str_len(target);
+    char* text = arena_malloc(ctx->scratch, target_len + rest_len + 1, char);
+    memcpy(text, target.value, target_len);
+    memcpy(text + target_len, rest, rest_len);
+    expand_brace(ctx, x->out, text, target_len + rest_len, x->in_dq, x->dq_marker);
+    --ctx->depth;
+}
+
+/* param_pattern
+ * ${X#p} ${X%p} ${X/p/r} ${X^p} ${X,p}, and the ones with the operator twice. x->p is after op.
+ */
+static void param_pattern(Param_Exp* restrict x, char op)
+{
+    Wctx* ctx = x->ctx;
+    const char* b = x->b;
+    size_t n = x->n;
+    size_t p = x->p;
+    Transform t = {.op = op, .pattern = "", .utf8 = locale_utf8(ctx->sh),
+                   .flags = glob_flags(ctx->sh, false, op == '/'),
+                   .ampersand = ctx->sh->shopt[SHOPT_PATSUB_REPLACEMENT]};
+    if (op != '/' && p < n && b[p] == op) {
+        t.doubled = true;
+        ++p;
+    }
+    Str value = Str_Lit("");
+    if (!x->ref.list) {
+        ref_get_copy(ctx, &x->ref, &value);
+        if (ctx->failed) {
+            return;
+        }
+    }
+    size_t pattern_end = n;
+    Wbuf r;
+    if (op == '/') {
+        t.mode = SUB_FIRST;
+        if (p < n && (b[p] == '/' || b[p] == '#' || b[p] == '%')) {
+            t.mode = b[p] == '/' ? SUB_ALL : (b[p] == '#' ? SUB_PREFIX : SUB_SUFFIX);
+            ++p;
+        }
+        pattern_end = find_unquoted(b, n, p, '/');
+        wb_init(&r, ctx->scratch, 16);
+        if (pattern_end < n) {
+            // expanded like outside of quotes even in "${X/p/r}": quoting & keeps it from being the match
+            expand_text(ctx, &r, b + pattern_end + 1, n - pattern_end - 1, false, true);
+        }
+        t.replacement = &r;
+    }
+    // a pattern even in "${X#p}": only quotes inside it make characters match themselves
+    Wbuf w;
+    wb_init(&w, ctx->scratch, pattern_end - p + 1);
+    expand_text(ctx, &w, b + p, pattern_end - p, false, true);
+    if (ctx->failed) {
+        return;
+    }
+    t.pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
+
+    if (!x->ref.list) {
+        push_value(x->out, transform_apply(value, &t, ctx->scratch), x->in_dq);
+        return;
+    }
+    ref_list_load(ctx, &x->ref);
+    Str* list = arena_malloc(ctx->scratch, x->ref.count + 1, Str);
+    for (size_t i = 0; i < x->ref.count; ++i) {
+        list[i] = transform_apply(x->ref.values[i], &t, ctx->scratch);
+    }
+    param_push_list(x, list);
+}
+
+/* param_assign
+ * ${X=word}: set the variable or the element to value.
+ * Returns: false when it can't be set (printed).
+ */
+[[nodiscard]]
+static bool param_assign(Wctx* restrict ctx, const Param_Ref* restrict ref, Str* restrict value)
+{
+    Str name = estrndup(ref->name, ref->name_len, ctx->scratch);
+    if (!word_attributes(name, value, ctx->sh, ctx->scratch)) {
+        return false;
+    }
+    if (ref->has_key) {
+        Assoc* m = vars_assoc(ctx->sh, name, false);
+        if (m) {
+            assoc_set(m, ref->key, *value);
+        }
+        return m;
+    }
+    if (ref->has_sub) {
+        Array* a = vars_array(ctx->sh, name, false);
+        if (a) {
+            array_set(a, ref->sub, *value);
+        }
+        return a;
+    }
+    return vars_set_str(ctx->sh, name, *value);
+}
+
+/* param_default
+ * ${X-word} ${X=word} ${X?word} ${X+word}: word is for when X isn't set, or with a colon when it's empty too (the
+ * opposite for +). x->p is after op.
+ */
+static void param_default(Param_Exp* restrict x, char op, bool colon)
+{
+    Wctx* ctx = x->ctx;
+    Param_Ref* ref = &x->ref;
+    Str value;
+    bool set;
+    if (ref->list) {
+        set = ref->count > 0;
+        value = list_joined(ctx, ref);
+    }
+    else {
+        set = ref_get(ctx, ref, &value, false);
+    }
+    bool missing = !set || (colon && !word_str_len(value));
+    if (op == '+' ? missing : !missing) {
+        if (op == '-' && ref->list) {
+            param_push_list(x, ref->values);
+        }
+        else if (op != '+') {
+            push_value(x->out, value, x->in_dq);
+        }
+        return;
+    }
+    if (op == '=' && (!scan_is_name_start(ref->name[0]) || ref->list)) {
+        tty_fprintln(stderr, "ncsh: $%.*s: cannot assign in this way", (int)ref->name_len, ref->name);
+        ctx->failed = true;
+        return;
+    }
+
+    Wbuf w;
+    wb_init(&w, ctx->scratch, x->n - x->p + 1);
+    expand_text(ctx, &w, x->b + x->p, x->n - x->p, x->in_dq, true);
+    if (op == '-' || op == '+') {
+        for (size_t i = 0; i < w.len; ++i) {
+            // the word's own unquoted text is the result of an expansion now: it gets split
+            wb_push(x->out, w.c[i], !x->in_dq && w.m[i] == M_LIT ? M_EXP : w.m[i]);
+        }
+        return;
+    }
+    Str word = wb_to_str(&w, ctx->scratch);
+    if (op == '=') {
+        if (!param_assign(ctx, ref, &word)) {
+            ctx->failed = true;
+            return;
+        }
+        push_value(x->out, word, x->in_dq);
+        return;
+    }
+    tty_fprintln(stderr, "ncsh: %.*s: %s", (int)ref->name_len, ref->name,
+                 word_str_len(word) ? word.value : (colon ? "parameter null or not set" : "parameter not set"));
+    ctx->failed = true;
+    ctx->status = 127; // like bash
+}
+
 /* expand_brace
  * ${ ... }: b is what's between the braces.
  */
@@ -1461,370 +1792,65 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
         return;
     }
 
-    bool length = false;
-    bool bang = false;
-    size_t p = 0;
-    if (b[0] == '#' && n > 1) { // ${#X}, but ${#} is $#
-        length = true;
-        p = 1;
-    }
-    else if (b[0] == '!' && n > 1) { // ${!name} indirection, ${!a[@]} the indices
-        bang = true;
-        p = 1;
-    }
-
-    size_t name_start = p;
-    if (scan_is_name_start(b[p])) {
-        while (p < n && scan_is_name_char(b[p])) {
-            ++p;
-        }
-    }
-    else if (word_is_digit(b[p])) {
-        while (p < n && word_is_digit(b[p])) {
-            ++p;
-        }
-    }
-    else if (word_is_special_param(b[p])) {
-        ++p;
-    }
-    else {
-        bad_substitution(ctx, b, n);
+    bool length = b[0] == '#' && n > 1; // ${#X}, but ${#} is $#
+    bool bang = b[0] == '!' && n > 1;
+    Param_Exp x = {.ctx = ctx, .out = out, .b = b, .n = n, .p = length || bang, .in_dq = in_dq, .dq_marker = dq_marker};
+    if (!param_reference(&x)) {
         return;
     }
-
-    Param_Ref ref = {.name = b + name_start, .name_len = p - name_start};
-    if (ref.name_len == 1 && (ref.name[0] == '@' || ref.name[0] == '*')) {
-        ref.list = true;
-        ref.which = ref.name[0];
-        ref_list_load(ctx, &ref);
-    }
-    else if (scan_is_name_start(ref.name[0]) && p < n && b[p] == '[') { // ${a[...]}
-        size_t close = p + 1;
-        int depth = 0;
-        for (; close < n; ++close) {
-            if (b[close] == '[') {
-                ++depth;
-            }
-            else if (b[close] == ']' && !depth--) {
-                break;
-            }
-            else {
-                close = brace_skip_quote(b, n, close);
-            }
-        }
-        if (close >= n) {
-            bad_substitution(ctx, b, n);
-            return;
-        }
-        const char* sub = b + p + 1;
-        size_t sub_len = close - p - 1;
-        p = close + 1;
-        if (sub_len == 1 && (sub[0] == '@' || sub[0] == '*')) { // ${a[@]}: the values, ${!a[@]} the indices or keys
-            ref.list = true;
-            ref.which = sub[0];
-            ref_list_load(ctx, &ref);
-        }
-        else if (vars_assoc_get(ctx->sh->vars, estrndup(ref.name, ref.name_len, ctx->scratch))) {
-            // ${m[key]}: the key is expanded like a word in double quotes, not evaluated
-            Wbuf kb;
-            wb_init(&kb, ctx->scratch, sub_len + 1);
-            expand_text(ctx, &kb, sub, sub_len, false, true);
-            if (ctx->failed) {
-                return;
-            }
-            ref.has_key = true;
-            ref.key = wb_to_str(&kb, ctx->scratch);
-        }
-        else {
-            ref.has_sub = true;
-            if (!arith_text(ctx, sub, sub_len, &ref.sub)) {
-                return;
-            }
-        }
-    }
-
     if (bang) {
-        if (ref.list && ref.keys) { // ${!m[@]}: the keys
-            if (p != n) {
-                bad_substitution(ctx, b, n);
-                return;
-            }
-            push_param_list(ctx, out, ref.keys, ref.count, ref.which, in_dq, dq_marker);
-            return;
-        }
-        if (ref.list && ref.idx) { // ${!a[@]}: the indices
-            if (p != n) {
-                bad_substitution(ctx, b, n);
-                return;
-            }
-            Str* keys = arena_malloc(ctx->scratch, ref.count + 1, Str);
-            for (size_t i = 0; i < ref.count; ++i) {
-                keys[i] = estrnum((long long)ref.idx[i], ctx->scratch);
-            }
-            push_param_list(ctx, out, keys, ref.count, ref.which, in_dq, dq_marker);
-            return;
-        }
-        if (p + 1 == n && (b[p] == '*' || b[p] == '@') && scan_is_name_start(ref.name[0]) && !ref.list) {
-            push_names(ctx, out, ref.name, ref.name_len, b[p], in_dq, dq_marker);
-            return;
-        }
-        Str name = estrndup(ref.name, ref.name_len, ctx->scratch);
-        Var* slot = ref.list || ref.has_sub || p != n ? NULL : vars_slot(ctx->sh->vars, name);
-        if (slot && slot->attrs.nameref && slot->type == V_STR) { // ${!ref}: the name it refers to
-            push_value(out, slot->val.s, in_dq);
-            return;
-        }
-        // ${!name}: the variable whose name is name's value, then the rest of the expansion on it
-        Str target;
-        if (ref.list || !ref_get(ctx, &ref, &target, true) || !word_str_len(target)) {
-            if (!ctx->failed) {
-                tty_fprintln(stderr, "ncsh: %.*s: invalid indirect expansion", (int)ref.name_len, ref.name);
-                ctx->failed = true;
-            }
-            return;
-        }
-        if (++ctx->depth > 16) {
-            bad_substitution(ctx, b, n);
-            return;
-        }
-        size_t tlen = word_str_len(target);
-        char* text = arena_malloc(ctx->scratch, tlen + (n - p) + 1, char);
-        memcpy(text, target.value, tlen);
-        memcpy(text + tlen, b + p, n - p);
-        expand_brace(ctx, out, text, tlen + (n - p), in_dq, dq_marker);
-        --ctx->depth;
+        param_indirect(&x);
         return;
     }
-
-    if (length) {
-        if (p != n) {
-            bad_substitution(ctx, b, n);
+    if (length && !param_ended(&x)) {
+        return;
+    }
+    if (x.p == n) { // ${X}, ${#X}
+        if (x.ref.list && length) {
+            push_value(out, estrnum((long long)x.ref.count, ctx->scratch), in_dq);
             return;
         }
-        if (ref.list) {
-            push_value(out, estrnum((long long)ref.count, ctx->scratch), in_dq);
+        if (x.ref.list) {
+            param_push_list(&x, x.ref.values);
             return;
         }
         Str value;
-        (void)ref_get(ctx, &ref, &value, true);
-        push_value(out, estrnum((long long)char_count(value, locale_utf8(ctx->sh)), ctx->scratch), in_dq);
-        return;
-    }
-
-    if (p == n) { // ${X}
-        if (ref.list) {
-            push_param_list(ctx, out, ref.values, ref.count, ref.which, in_dq, dq_marker);
-            return;
+        (void)ref_get(ctx, &x.ref, &value, true);
+        if (length) {
+            value = estrnum((long long)char_count(value, locale_utf8(ctx->sh)), ctx->scratch);
         }
-        Str value;
-        (void)ref_get(ctx, &ref, &value, true);
         push_value(out, value, in_dq);
         return;
     }
 
-    bool colon = b[p] == ':';
+    bool colon = b[x.p] == ':';
     if (colon) {
-        ++p;
-        if (p >= n || (b[p] != '-' && b[p] != '=' && b[p] != '?' && b[p] != '+')) {
-            substring(ctx, out, &ref, b, p, n, in_dq, dq_marker);
+        ++x.p;
+        if (x.p >= n || !strchr("-=?+", b[x.p])) {
+            substring(ctx, out, &x.ref, b, x.p, n, in_dq, dq_marker);
             return;
         }
     }
-    char op = b[p++];
-
-    if (op == '@' && !colon && p + 1 == n && strchr("QEPAaKkUuL", b[p])) {
-        expand_transform(ctx, out, &ref, b[p], in_dq, dq_marker);
-        return;
-    }
-
-    if (op == '#' || op == '%' || op == '/' || op == '^' || op == ',') {
-        Transform t = {.op = op, .pattern = "", .utf8 = locale_utf8(ctx->sh),
-                       .flags = glob_flags(ctx->sh, false, op == '/'),
-                       .ampersand = ctx->sh->shopt[SHOPT_PATSUB_REPLACEMENT]};
-        if (op != '/' && p < n && b[p] == op) {
-            t.doubled = true;
-            ++p;
-        }
-        Str value = Str_Lit("");
-        if (!ref.list) {
-            ref_get_copy(ctx, &ref, &value);
-            if (ctx->failed) {
-                return;
-            }
-        }
-        size_t pattern_end = n;
-        Wbuf r;
-        if (op == '/') {
-            t.mode = SUB_FIRST;
-            if (p < n && (b[p] == '/' || b[p] == '#' || b[p] == '%')) {
-                t.mode = b[p] == '/' ? SUB_ALL : (b[p] == '#' ? SUB_PREFIX : SUB_SUFFIX);
-                ++p;
-            }
-            pattern_end = find_unquoted(b, n, p, '/');
-            wb_init(&r, ctx->scratch, 16);
-            if (pattern_end < n) {
-                // expanded like outside of quotes even in "${X/p/r}": quoting & keeps it from being the match
-                expand_text(ctx, &r, b + pattern_end + 1, n - pattern_end - 1, false, true);
-            }
-            t.replacement = &r;
-        }
-        // a pattern even in "${X#p}": only quotes inside it make characters match themselves
-        Wbuf w;
-        wb_init(&w, ctx->scratch, pattern_end - p + 1);
-        expand_text(ctx, &w, b + p, pattern_end - p, false, true);
-        if (ctx->failed) {
-            return;
-        }
-        t.pattern = wb_to_pattern(&w, 0, w.len, ctx->scratch);
-
-        if (ref.list) {
-            ref_list_load(ctx, &ref);
-            Str* list = arena_malloc(ctx->scratch, ref.count + 1, Str);
-            for (size_t i = 0; i < ref.count; ++i) {
-                list[i] = transform_apply(ref.values[i], &t, ctx->scratch);
-            }
-            push_param_list(ctx, out, list, ref.count, ref.which, in_dq, dq_marker);
-            return;
-        }
-        push_value(out, transform_apply(value, &t, ctx->scratch), in_dq);
-        return;
-    }
-
-    if (op != '-' && op != '=' && op != '?' && op != '+') {
-        bad_substitution(ctx, b, n);
-        return;
-    }
-
-    Str value;
-    bool set;
-    if (ref.list) {
-        set = ref.count > 0;
-        value = list_joined(ctx, &ref);
-    }
-    else {
-        set = ref_get(ctx, &ref, &value, false);
-    }
-    bool use_word = !set || (colon && !word_str_len(value)); // for - = ?, the opposite for +
-
-    const char* word = b + p;
-    size_t word_len = n - p;
-    Wbuf w;
-    wb_init(&w, ctx->scratch, word_len + 1);
-    const char* name = ref.name;
-    size_t name_len = ref.name_len;
-
+    char op = b[x.p++];
     switch (op) {
+    case '#':
+    case '%':
+    case '/':
+    case '^':
+    case ',': param_pattern(&x, op); return;
     case '-':
-    case '+': {
-        if (op == '+' ? use_word : !use_word) {
-            if (op == '-') {
-                if (ref.list) {
-                    push_param_list(ctx, out, ref.values, ref.count, ref.which, in_dq, dq_marker);
-                }
-                else {
-                    push_value(out, value, in_dq);
-                }
-            }
+    case '=':
+    case '?':
+    case '+': param_default(&x, op, colon); return;
+    case '@':
+        if (x.p + 1 == n && strchr("QEPAaKkUuL", b[x.p])) {
+            expand_transform(ctx, out, &x.ref, b[x.p], in_dq, dq_marker);
             return;
         }
-        expand_text(ctx, &w, word, word_len, in_dq, true);
-        for (size_t i = 0; i < w.len; ++i) {
-            // the word's own unquoted text is the result of an expansion now: it gets split
-            wb_push(out, w.c[i], !in_dq && w.m[i] == M_LIT ? M_EXP : w.m[i]);
-        }
-        return;
+        break;
+    default: break;
     }
-    case '=': {
-        if (!use_word) {
-            push_value(out, value, in_dq);
-            return;
-        }
-        if (!scan_is_name_start(name[0]) || ref.list) {
-            tty_fprintln(stderr, "ncsh: $%.*s: cannot assign in this way", (int)name_len, name);
-            ctx->failed = true;
-            return;
-        }
-        expand_text(ctx, &w, word, word_len, in_dq, true);
-        Str assigned = wb_to_str(&w, ctx->scratch);
-        Str key = estrndup(name, name_len, ctx->scratch);
-        if (!word_attributes(key, &assigned, ctx->sh, ctx->scratch)) {
-            ctx->failed = true;
-            return;
-        }
-        if (ref.has_key) {
-            Assoc* m = vars_assoc(ctx->sh, key, false);
-            if (!m) {
-                ctx->failed = true;
-                return;
-            }
-            assoc_set(m, ref.key, assigned);
-        }
-        else if (ref.has_sub) {
-            Array* a = vars_array(ctx->sh, key, false);
-            if (!a) {
-                ctx->failed = true;
-                return;
-            }
-            array_set(a, ref.sub, assigned);
-        }
-        else if (!vars_set_str(ctx->sh, key, assigned)) {
-            ctx->failed = true;
-            return;
-        }
-        push_value(out, assigned, in_dq);
-        return;
-    }
-    default: { // ?
-        if (!use_word) {
-            push_value(out, value, in_dq);
-            return;
-        }
-        expand_text(ctx, &w, word, word_len, in_dq, true);
-        Str msg = wb_to_str(&w, ctx->scratch);
-        tty_fprintln(stderr, "ncsh: %.*s: %s", (int)name_len, name,
-                     word_str_len(msg) ? msg.value : (colon ? "parameter null or not set" : "parameter not set"));
-        ctx->failed = true;
-        ctx->status = 127; // like bash
-        return;
-    }
-    }
-}
-
-[[nodiscard]]
-static int word_hex_value(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-static void push_utf8(Wbuf* restrict out, uint32_t cp)
-{
-    if (cp < 0x80) {
-        wb_push(out, (char)cp, M_QUOTED);
-    }
-    else if (cp < 0x800) {
-        wb_push(out, (char)(0xC0 | (cp >> 6)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
-    else if (cp < 0x10000) {
-        wb_push(out, (char)(0xE0 | (cp >> 12)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
-    else if (cp < 0x110000) {
-        wb_push(out, (char)(0xF0 | (cp >> 18)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 12) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
+    bad_substitution(ctx, b, n);
 }
 
 /* expand_ansi_quote
@@ -1877,7 +1903,7 @@ static size_t expand_ansi_quote(Wbuf* restrict out, const char* restrict w, size
             int max = c == 'x' ? 2 : (c == 'u' ? 4 : 8);
             int digits = 0;
             int h;
-            while (digits < max && j + 1 < end && (h = word_hex_value(w[j + 1])) >= 0) {
+            while (digits < max && j + 1 < end && (h = char_hex_value(w[j + 1])) >= 0) {
                 v = v * 16 + (uint32_t)h;
                 ++j;
                 ++digits;
@@ -1914,7 +1940,8 @@ static size_t expand_ansi_quote(Wbuf* restrict out, const char* restrict w, size
             continue;
         }
         if (code_point) {
-            push_utf8(out, v);
+            char utf8[CHAR_UTF8_MAX];
+            wb_push_n(out, utf8, char_to_utf8(v, utf8), M_QUOTED);
         }
         else {
             wb_push(out, (char)v, M_QUOTED);
@@ -2169,22 +2196,6 @@ static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* rest
             }
         }
     }
-}
-
-static void fields_push(Fields* restrict out, Str s, Arena* restrict scratch)
-{
-    if (out->count + 1 >= out->cap) {
-        size_t new_cap = out->cap ? out->cap * 2 : 8;
-        if (out->strs) {
-            out->strs = arena_realloc(scratch, new_cap, Str, out->strs, out->cap);
-        }
-        else {
-            out->strs = arena_malloc(scratch, new_cap, Str);
-        }
-        out->cap = new_cap;
-    }
-    out->strs[out->count++] = s;
-    out->strs[out->count] = Str_Empty;
 }
 
 /* field_end
@@ -2466,261 +2477,4 @@ bool word_needs_expansion(Str s)
         }
     }
     return false;
-}
-
-/* Brace expansion
- * {a,b} and {1..5}, on the raw word before any other expansion, like bash. Quoted and escaped braces, and braces in
- * ${ }, $( ) and ` `, don't count. Each resulting word is then expanded on its own.
- */
-
-#define BRACE_MAX_WORDS 100000
-
-typedef struct {
-    Str* v;
-    size_t count;
-    size_t cap;
-    Arena* a;
-} Brace_Words;
-
-static void brace_push(Brace_Words* restrict out, const char* restrict s, size_t n)
-{
-    if (out->count >= BRACE_MAX_WORDS) {
-        return;
-    }
-    if (out->count + 1 >= out->cap) {
-        size_t capacity = out->cap ? out->cap * 2 : 8;
-        Str* v = arena_malloc(out->a, capacity, Str);
-        if (out->count) {
-            memcpy(v, out->v, out->count * sizeof(Str));
-        }
-        out->v = v;
-        out->cap = capacity;
-    }
-    out->v[out->count++] = estrndup(s, n, out->a);
-}
-
-/* brace_skip
- * At w[i]: when it starts a quote or an expansion braces don't count in, the index of its last character.
- */
-[[nodiscard]]
-static size_t brace_skip(const char* restrict w, size_t len, size_t i)
-{
-    char c = w[i];
-    if (c == '\\') {
-        return i + 1 < len ? i + 1 : i;
-    }
-    if (c == '\'') {
-        return scan_single_quote_end(w, len, i);
-    }
-    if (c == '"') {
-        return scan_double_quote_end(w, len, i);
-    }
-    if (c == '`') {
-        for (++i; i < len && w[i] != '`'; ++i) {
-            if (w[i] == '\\') {
-                ++i;
-            }
-        }
-        return i;
-    }
-    if (c == '$' && i + 1 < len) {
-        if (w[i + 1] == '{') {
-            return scan_brace_end(w, len, i + 1);
-        }
-        if (w[i + 1] == '(') {
-            return scan_substitution_end(w, len, i + 1);
-        }
-        if (w[i + 1] == '\'') {
-            return scan_ansi_quote_end(w, len, i + 1);
-        }
-    }
-    return i;
-}
-
-[[nodiscard]]
-static bool brace_integer(const char* restrict s, size_t n, long long* restrict out, size_t* restrict width)
-{
-    size_t i = 0;
-    bool negative = false;
-    if (i < n && (s[i] == '-' || s[i] == '+')) {
-        negative = s[i] == '-';
-        ++i;
-    }
-    if (i >= n || n - i > 18) {
-        return false;
-    }
-    long long v = 0;
-    for (size_t k = i; k < n; ++k) {
-        if (s[k] < '0' || s[k] > '9') {
-            return false;
-        }
-        v = v * 10 + (s[k] - '0');
-    }
-    *out = negative ? -v : v;
-    // a leading zero pads every number to the same width: {05..10}
-    bool padded = n - i > 1 && s[i] == '0';
-    *width = padded ? n : 0;
-    return true;
-}
-
-static void brace_expand_text(const char* restrict w, size_t len, Brace_Words* restrict out, int depth);
-
-/* brace_sequence
- * {X..Y} and {X..Y..INCR} for numbers or single letters. Returns: false when body isn't a sequence.
- */
-[[nodiscard]]
-static bool brace_sequence(const char* restrict pre, size_t pre_len, const char* restrict body, size_t n,
-                           const char* restrict post, size_t post_len, Brace_Words* restrict out, int depth)
-{
-    const char* dots = NULL;
-    for (size_t i = 0; i + 1 < n; ++i) {
-        if (body[i] == '.' && body[i + 1] == '.') {
-            dots = body + i;
-            break;
-        }
-    }
-    if (!dots) {
-        return false;
-    }
-    const char* x = body;
-    size_t x_len = (size_t)(dots - body);
-    const char* y = dots + 2;
-    size_t y_len = n - x_len - 2;
-    const char* z = NULL;
-    size_t z_len = 0;
-    for (size_t i = 0; i + 1 < y_len; ++i) {
-        if (y[i] == '.' && y[i + 1] == '.') {
-            z = y + i + 2;
-            z_len = y_len - i - 2;
-            y_len = i;
-            break;
-        }
-    }
-
-    long long incr = 1;
-    size_t ignored;
-    if (z) {
-        if (!brace_integer(z, z_len, &incr, &ignored)) {
-            return false;
-        }
-        if (!incr) {
-            incr = 1; // {1..5..0} is {1..5}, like bash
-        }
-    }
-    if (incr < 0) {
-        incr = -incr;
-    }
-
-    long long a, b;
-    size_t wa, wb;
-    bool letters = false;
-    if (brace_integer(x, x_len, &a, &wa) && brace_integer(y, y_len, &b, &wb)) {
-    }
-    else if (x_len == 1 && y_len == 1 &&
-             ((x[0] >= 'a' && x[0] <= 'z') || (x[0] >= 'A' && x[0] <= 'Z')) &&
-             ((y[0] >= 'a' && y[0] <= 'z') || (y[0] >= 'A' && y[0] <= 'Z'))) {
-        letters = true;
-        a = x[0];
-        b = y[0];
-        wa = wb = 0;
-    }
-    else {
-        return false;
-    }
-    size_t width = wa > wb ? wa : wb;
-
-    long long step = a <= b ? incr : -incr;
-    char* buf = arena_malloc(out->a, pre_len + post_len + 32, char);
-    for (long long v = a; (step > 0 ? v <= b : v >= b) && out->count < BRACE_MAX_WORDS; v += step) {
-        memcpy(buf, pre, pre_len);
-        int k;
-        if (letters) {
-            buf[pre_len] = (char)v;
-            k = 1;
-        }
-        else if (width) {
-            k = v < 0 ? snprintf(buf + pre_len, 32, "-%0*lld", (int)width - 1, -v)
-                      : snprintf(buf + pre_len, 32, "%0*lld", (int)width, v);
-        }
-        else {
-            k = snprintf(buf + pre_len, 32, "%lld", v);
-        }
-        memcpy(buf + pre_len + (size_t)k, post, post_len);
-        brace_expand_text(buf, pre_len + (size_t)k + post_len, out, depth + 1);
-    }
-    return true;
-}
-
-static void brace_expand_text(const char* restrict w, size_t len, Brace_Words* restrict out, int depth)
-{
-    if (depth > 64) {
-        brace_push(out, w, len);
-        return;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        if (w[i] != '{') {
-            i = brace_skip(w, len, i);
-            continue;
-        }
-        // the matching }, and the commas at this level
-        size_t commas[256];
-        size_t ncommas = 0;
-        int level = 0;
-        size_t close = len;
-        for (size_t k = i + 1; k < len; ++k) {
-            char c = w[k];
-            if (c == '{') {
-                ++level;
-            }
-            else if (c == '}') {
-                if (!level) {
-                    close = k;
-                    break;
-                }
-                --level;
-            }
-            else if (c == ',' && !level && ncommas < sizeof(commas) / sizeof(commas[0])) {
-                commas[ncommas++] = k;
-            }
-            else {
-                k = brace_skip(w, len, k);
-            }
-        }
-        if (close == len) {
-            brace_push(out, w, len); // no }: nothing to expand
-            return;
-        }
-
-        const char* post = w + close + 1;
-        size_t post_len = len - close - 1;
-        if (!ncommas) {
-            if (brace_sequence(w, i, w + i + 1, close - i - 1, post, post_len, out, depth)) {
-                return;
-            }
-            continue; // {a} and {} stay as they are, a later brace can still expand
-        }
-
-        // pre + each alternative + post, expanded again: the alternatives and post can have braces too
-        size_t start = i + 1;
-        for (size_t c = 0; c <= ncommas && out->count < BRACE_MAX_WORDS; ++c) {
-            size_t end = c < ncommas ? commas[c] : close;
-            size_t n = i + (end - start) + post_len;
-            char* buf = arena_malloc(out->a, n + 1, char);
-            memcpy(buf, w, i);
-            memcpy(buf + i, w + start, end - start);
-            memcpy(buf + i + (end - start), post, post_len);
-            brace_expand_text(buf, n, out, depth + 1);
-            start = end + 1;
-        }
-        return;
-    }
-    brace_push(out, w, len);
-}
-
-size_t word_braces(Str word, Arena* restrict scratch, Str** restrict out)
-{
-    Brace_Words words = {.a = scratch};
-    brace_expand_text(word.value, word_str_len(word), &words, 0);
-    *out = words.v;
-    return words.count;
 }

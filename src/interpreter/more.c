@@ -19,6 +19,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
+#include "builtin_options.h"
 #include "builtins.h"
 #include "more.h"
 
@@ -75,24 +76,18 @@ static bool umask_symbolic(const char* restrict text, mode_t* restrict mask)
  * umask [-p] [-S] [MODE]: show or set which permissions new files don't get.
  */
 [[nodiscard]]
-static int more_umask(Str* restrict argv, size_t argc)
+static int more_umask(Str* restrict argv, size_t argc, Shell*, Arena*)
 {
     bool as_command = false, symbolic = false;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c != 'p' && *c != 'S') {
-                tty_fprintln(stderr, "ncsh: umask: -%c: invalid option", *c);
-                return 2;
-            }
-            as_command |= *c == 'p';
-            symbolic |= *c == 'S';
-        }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "pS", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        as_command |= c == 'p';
+        symbolic |= c == 'S';
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     mode_t mask = umask(0);
     umask(mask);
@@ -255,7 +250,7 @@ static int limit_set(size_t k, Str text, bool soft, bool hard)
  * ulimit [-SHa] [-LETTER [LIMIT]]...: show or set the limits of the shell and what it runs. -f without a letter.
  */
 [[nodiscard]]
-static int more_ulimit(Str* restrict argv, size_t argc)
+static int more_ulimit(Str* restrict argv, size_t argc, Shell*, Arena*)
 {
     bool soft = false, hard = false, all = false;
     struct {
@@ -263,40 +258,36 @@ static int more_ulimit(Str* restrict argv, size_t argc)
         Str value;
     } wanted[32];
     size_t count = 0;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'S' || *c == 'H' || *c == 'a') {
-                soft |= *c == 'S';
-                hard |= *c == 'H';
-                all |= *c == 'a';
-                continue;
-            }
-            size_t k = 0;
-            while (k < limits_count && limits[k].letter != *c) {
-                ++k;
-            }
-            if (k == limits_count) {
-                tty_fprintln(stderr, "ncsh: ulimit: -%c: invalid option", *c);
-                return 2;
-            }
-            if (count == sizeof(wanted) / sizeof(wanted[0])) {
-                continue;
-            }
-            wanted[count].limit = k;
-            wanted[count].value = Str_Empty;
-            if (!c[1] && i + 1 < argc && argv[i + 1].value[0] != '-') {
-                wanted[count].value = argv[++i];
-                ++count;
-                break;
-            }
-            ++count;
-        }
+    char letters[sizeof(limits) / sizeof(limits[0]) + sizeof("SHa")] = "SHa";
+    for (size_t k = 0; k < limits_count; ++k) {
+        letters[sizeof("SHa") - 1 + k] = limits[k].letter;
     }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = letters, .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        if (c == 'S' || c == 'H' || c == 'a') {
+            soft |= c == 'S';
+            hard |= c == 'H';
+            all |= c == 'a';
+            continue;
+        }
+        if (count == sizeof(wanted) / sizeof(wanted[0])) {
+            continue;
+        }
+        size_t k = 0;
+        while (limits[k].letter != c) {
+            ++k;
+        }
+        wanted[count].limit = k;
+        wanted[count].value = Str_Empty;
+        if (!*o.rest && o.next < argc && argv[o.next].value[0] != '-') { // a limit to set can follow
+            wanted[count].value = argv[o.next++];
+        }
+        ++count;
+    }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     int status = EXIT_SUCCESS;
     if (all) {
@@ -325,7 +316,7 @@ static int more_ulimit(Str* restrict argv, size_t argc)
  * times: the processor time of the shell, and of what it ran.
  */
 [[nodiscard]]
-static int more_times()
+static int more_times(Str*, size_t, Shell*, Arena*)
 {
     struct tms t;
     long ticks = sysconf(_SC_CLK_TCK);
@@ -347,7 +338,7 @@ static int more_times()
  * in OPTARG. OPTIND is the next argument to look at. Status 1 when there are no more.
  */
 [[nodiscard]]
-static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
+static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*)
 {
     size_t first = argc > 1 && estrcmp(argv[1], Str_Lit("--")) ? 2 : 1;
     if (argc < first + 2) {
@@ -605,32 +596,20 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
 {
     bool list = false, clear = false, forget = false, show = false;
     Str path = {0};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            switch (*c) {
-            case 'l': list = true; break;
-            case 'r': clear = true; break;
-            case 'd': forget = true; break;
-            case 't': show = true; break;
-            case 'p':
-                path = c[1] ? Str_Get((char*)c + 1) : i + 1 < argc ? argv[++i] : Str_Empty;
-                if (!path.value) {
-                    tty_fprintln(stderr, "ncsh: hash: -p: option requires an argument");
-                    return 2;
-                }
-                c = "p"; // the rest of the argument was the path
-                break;
-            default:
-                tty_fprintln(stderr, "ncsh: hash: -%c: invalid option", *c);
-                return 2;
-            }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "lrdtp:", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        switch (c) {
+        case 'l': list = true; break;
+        case 'r': clear = true; break;
+        case 'd': forget = true; break;
+        case 't': show = true; break;
+        default: path = o.value; break; // p
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     Programs* programs = programs_get(shell);
     if (clear) {
@@ -924,48 +903,49 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
     return EXIT_SUCCESS;
 }
 
-static const Str more_names[] = {
-    Str_Init("umask"), Str_Init("ulimit"), Str_Init("times"), Str_Init("getopts"), Str_Init("let"),
-    Str_Init("hash"), Str_Init("pushd"), Str_Init("popd"), Str_Init("dirs"),
+typedef struct {
+    Str name;
+    int (*run)(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch);
+} More_Builtin;
+
+static const More_Builtin more_builtins[] = {
+    {Str_Init("umask"), more_umask},     {Str_Init("ulimit"), more_ulimit}, {Str_Init("times"), more_times},
+    {Str_Init("getopts"), more_getopts}, {Str_Init("let"), more_let},       {Str_Init("hash"), more_hash},
+    {Str_Init("pushd"), more_pushd},     {Str_Init("popd"), more_pushd},    {Str_Init("dirs"), more_dirs},
 };
+constexpr size_t more_builtins_count = sizeof(more_builtins) / sizeof(more_builtins[0]);
 
 Str more_name(size_t i)
 {
-    return i < sizeof(more_names) / sizeof(more_names[0]) ? more_names[i] : Str_Empty;
+    return i < more_builtins_count ? more_builtins[i].name : Str_Empty;
 }
 
-/* more_index
- * Returns: the number of the builtin name, the count of them when it isn't one.
+/* more_find
+ * Returns: NULL when there's no builtin with the name here.
  */
 [[nodiscard]]
-static size_t more_index(Str name)
+static const More_Builtin* more_find(Str name)
 {
-    size_t i = 0;
-    while (more_name(i).value && !estrcmp(more_name(i), name)) {
-        ++i;
+    for (size_t i = 0; i < more_builtins_count; ++i) {
+        if (estrcmp(name, more_builtins[i].name)) {
+            return &more_builtins[i];
+        }
     }
-    return i;
+    return NULL;
 }
 
 bool more_is(Str name)
 {
-    return more_name(more_index(name)).value;
+    return more_find(name);
 }
 
 bool more_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch, int* restrict status)
 {
-    switch (more_index(argv[0])) {
-    case 0: *status = more_umask(argv, argc); break;
-    case 1: *status = more_ulimit(argv, argc); break;
-    case 2: *status = more_times(); break;
-    case 3: *status = more_getopts(argv, argc, shell); break;
-    case 4: *status = more_let(argv, argc, shell, scratch); break;
-    case 5: *status = more_hash(argv, argc, shell, scratch); break;
-    case 6:
-    case 7: *status = more_pushd(argv, argc, shell, scratch); break;
-    case 8: *status = more_dirs(argv, argc, shell, scratch); break;
-    default: return false;
+    const More_Builtin* builtin = more_find(argv[0]);
+    if (!builtin) {
+        return false;
     }
+    *status = builtin->run(argv, argc, shell, scratch);
     return true;
 }
 

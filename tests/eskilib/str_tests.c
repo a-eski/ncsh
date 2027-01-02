@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../etest.h"
+#include "../../src/eskilib/chars.h"
 #include "../../src/eskilib/str.h"
 #include "../lib/arena_test_helper.h"
 
@@ -1113,6 +1114,19 @@ void estrnum_test()
     EXACTLY_TEARDOWN;
 }
 
+void estrquote_test()
+{
+    char* cases[][2] = {{"", "''"}, {"a b", "'a b'"}, {"it's", "'it'\\''s'"}, {"''", "''\\'''\\'''"}, {"$x\\", "'$x\\'"}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        EXACTLY(str, estrquote(Str_Get(cases[i][0]), &s));
+        eassert(is(str, cases[i][1]));
+        EXACTLY_TEARDOWN;
+    }
+    EXACTLY(str, estrquote(Str_Empty, &s));
+    eassert(is(str, "''"));
+    EXACTLY_TEARDOWN;
+}
+
 void sbuf_empty_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
@@ -1165,8 +1179,7 @@ static Str sbuf_of_file(FILE* file, const char* before, Arena* restrict a)
     rewind(file);
     Str_Buffer b = {.arena = a};
     sbuf_add(&b, before, strlen(before));
-    sbuf_read(&b, file);
-    return sbuf_str(&b);
+    return sbuf_read(&b, file) ? sbuf_str(&b) : Str_Empty;
 }
 
 void sbuf_read_test()
@@ -1197,6 +1210,44 @@ void sbuf_read_after_add_test()
     eassert(is(str, "text of the file\n"));
     EXACTLY_TEARDOWN;
     fclose(file);
+}
+
+void sbuf_read_directory_test()
+{
+    FILE* file = fopen("/", "r"); // opens, but can't be read
+    eassert(file);
+    SCRATCH_ARENA_TEST_SETUP;
+    Str_Buffer b = {.arena = &s};
+    eassert(!sbuf_read(&b, file));
+    eassert(sbuf_str(&b).length == 1);
+    SCRATCH_ARENA_TEST_TEARDOWN;
+    fclose(file);
+}
+
+void char_hex_value_test()
+{
+    const char* digits = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        eassert(char_hex_value(digits[i]) == i);
+    }
+    eassert(char_hex_value('A') == 10 && char_hex_value('F') == 15);
+    eassert(char_hex_value('g') == -1 && char_hex_value('G') == -1 && char_hex_value('/') == -1);
+    eassert(char_hex_value(':') == -1 && char_hex_value(0) == -1 && char_hex_value('`') == -1);
+}
+
+void char_to_utf8_test()
+{
+    struct {
+        uint32_t cp;
+        const char* utf8;
+    } cases[] = {{'a', "a"},           {0x7F, "\x7F"},         {0x80, "\xC2\x80"},         {0x7FF, "\xDF\xBF"},
+                 {0x800, "\xE0\xA0\x80"}, {0xFFFF, "\xEF\xBF\xBF"}, {0x10000, "\xF0\x90\x80\x80"},
+                 {0x10FFFF, "\xF4\x8F\xBF\xBF"}, {0x110000, ""},       {UINT32_MAX, ""}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char out[CHAR_UTF8_MAX];
+        size_t n = char_to_utf8(cases[i].cp, out);
+        eassert(n == strlen(cases[i].utf8) && !memcmp(out, cases[i].utf8, n));
+    }
 }
 
 void str_tests()
@@ -1305,11 +1356,15 @@ void str_tests()
     etest_run(estrsjoin_empty_parts_test);
     etest_run(estrisnum_not_numbers_test);
     etest_run(estrnum_test);
+    etest_run(estrquote_test);
     etest_run(sbuf_empty_test);
     etest_run(sbuf_add_test);
     etest_run(sbuf_grows_test);
     etest_run(sbuf_read_test);
     etest_run(sbuf_read_after_add_test);
+    etest_run(sbuf_read_directory_test);
+    etest_run(char_hex_value_test);
+    etest_run(char_to_utf8_test);
 
     etest_run(numtostr_test);
     etest_run(numtostr_long_double_test);

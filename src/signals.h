@@ -17,7 +17,7 @@ extern sig_atomic_t vm_child_pid;
 extern volatile int sigwinch_caught;
 
 /* shell_interrupted: set by Ctrl-C while the interactive shell runs a command line, the rest of the line doesn't run.
- * Defined and cleared in exec.c.
+ * Defined in exec_trap.c, cleared in exec.c.
  */
 extern volatile sig_atomic_t shell_interrupted;
 

@@ -261,51 +261,6 @@ static inline bool lex_is_operator(char c)
     return c == PIPE || c == AMP || c == SEMICOLON || c == O_PARAN || c == C_PARAN || c == LT || c == GT;
 }
 
-/* is_assignment
- * NAME=... where NAME is a valid variable name (not quoted, so the = comes before any quote).
- */
-[[nodiscard]]
-static size_t lex_assignment_eq(const char* restrict word, size_t len);
-
-static bool lex_is_assignment(const char* restrict word, size_t len)
-{
-    return lex_assignment_eq(word, len) < len;
-}
-
-/* lex_assignment_eq
- * NAME=, NAME+=, NAME[sub]= and NAME[sub]+=: the index of the =, len when word doesn't start like an assignment.
- */
-[[nodiscard]]
-static size_t lex_assignment_eq(const char* restrict word, size_t len)
-{
-    if (!len || !scan_is_name_start(word[0])) {
-        return len;
-    }
-    size_t i = 1;
-    while (i < len && scan_is_name_char(word[i])) {
-        ++i;
-    }
-    if (i < len && word[i] == O_BRACKET) { // a subscript, up to the matching ]
-        int depth = 0;
-        for (++i; i < len; ++i) {
-            if (word[i] == O_BRACKET) {
-                ++depth;
-            }
-            else if (word[i] == C_BRACKET && !depth--) {
-                break;
-            }
-        }
-        if (i >= len) {
-            return len;
-        }
-        ++i;
-    }
-    if (i < len && word[i] == PLUS) {
-        ++i;
-    }
-    return i < len && word[i] == EQ ? i : len;
-}
-
 [[nodiscard]]
 static bool lex_is_reserved(enum Token tok)
 {
@@ -584,7 +539,7 @@ static void word_end(Lexer* restrict lx)
         lx->regex_next = true;
     }
 
-    if (lx->cmd_pos && lex_is_assignment(w, len)) {
+    if (lx->cmd_pos && scan_assignment_eq(w, len) < len) {
         tok = T_ASSIGNMENT;
     }
     else if (lx->word_expands) {
@@ -916,7 +871,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
 
             // NAME=( ... ): an array assignment, the list is part of the word (also after local and declare)
             if (c == O_PARAN && lx.word_started && lx.word_len &&
-                lex_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {
+                scan_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {
                 lx.word_expands = true;
                 word_add_expansion(&lx, scan_list_end(line.value, end, lx.pos));
                 continue;

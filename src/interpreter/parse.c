@@ -54,46 +54,6 @@ static inline Str p_text(Parser* restrict p)
     return p->lx->strs[p->i];
 }
 
-/* p_is_word
- * Lexemes that are words: everything but operators.
- */
-[[nodiscard]]
-static bool p_is_word(enum Token tok)
-{
-    switch (tok) {
-    case T_NONE:
-    case T_O_PARAN:
-    case T_C_PARAN:
-    case T_SEMIC:
-    case T_PIPE:
-    case T_PIPE_AND:
-    case T_AMP:
-    case T_GT:
-    case T_LT:
-    case T_NEWLINE:
-    case T_AND_IF:
-    case T_OR_IF:
-    case T_DSEMI:
-    case T_SEMI_AND:
-    case T_DGREAT:
-    case T_DLESS:
-    case T_DLESSDASH:
-    case T_TLESS:
-    case T_GREATAND:
-    case T_LESSAND:
-    case T_ANDGREAT:
-    case T_ANDDGREAT:
-    case T_LESSGREAT:
-    case T_CLOBBER:
-    case T_IO_NUMBER:
-    case T_IO_NAME:
-    case T_ARITH:
-        return false;
-    default:
-        return true;
-    }
-}
-
 [[nodiscard]]
 static bool p_is_redirection(enum Token tok)
 {
@@ -128,7 +88,7 @@ static bool p_is_kw(Parser* restrict p, const char* restrict kw)
         return false;
     }
     enum Token tok = p_peek(p);
-    if (!p_is_word(tok)) {
+    if (!lex_is_word(tok)) {
         return false;
     }
     Str s = p_text(p);
@@ -208,15 +168,7 @@ typedef struct {
 
 static void vec_push(Str_Vec* restrict vec, Str s, Arena* restrict a)
 {
-    if (vec->count + 1 >= vec->cap) {
-        size_t capacity = vec->cap ? vec->cap * 2 : 8;
-        Str* v = arena_malloc(a, capacity, Str);
-        if (vec->count) {
-            memcpy(v, vec->v, vec->count * sizeof(Str));
-        }
-        vec->v = v;
-        vec->cap = capacity;
-    }
+    arena_grow(a, vec->v, vec->count + 1, vec->cap);
     vec->v[vec->count++] = s;
     vec->v[vec->count] = Str_Empty;
 }
@@ -229,51 +181,8 @@ typedef struct {
 
 static void nvec_push(Node_Vec* restrict vec, Node* n, Arena* restrict a)
 {
-    if (vec->count + 1 >= vec->cap) {
-        size_t capacity = vec->cap ? vec->cap * 2 : 8;
-        Node** v = arena_malloc(a, capacity, Node*);
-        if (vec->count) {
-            memcpy(v, vec->v, vec->count * sizeof(Node*));
-        }
-        vec->v = v;
-        vec->cap = capacity;
-    }
+    arena_grow(a, vec->v, vec->count + 1, vec->cap);
     vec->v[vec->count++] = n;
-}
-
-/* p_is_assignment
- * NAME=value, NAME+=value, NAME[sub]=value, NAME=(...): the name has no quotes, so the = comes before any of them.
- */
-[[nodiscard]]
-static bool p_is_assignment(Str s)
-{
-    size_t len = s.length ? s.length - 1 : 0;
-    if (!len || !scan_is_name_start(s.value[0])) {
-        return false;
-    }
-    size_t i = 1;
-    while (i < len && scan_is_name_char(s.value[i])) {
-        ++i;
-    }
-    if (i < len && s.value[i] == '[') {
-        int depth = 0;
-        for (++i; i < len; ++i) {
-            if (s.value[i] == '[') {
-                ++depth;
-            }
-            else if (s.value[i] == ']' && !depth--) {
-                break;
-            }
-        }
-        if (i >= len) {
-            return false;
-        }
-        ++i;
-    }
-    if (i < len && s.value[i] == '+') {
-        ++i;
-    }
-    return i < len && s.value[i] == '=';
 }
 
 /* p_at_list_end
@@ -326,7 +235,7 @@ static Redir* parse_redirect(Parser* restrict p)
         p->err = "syntax error near unexpected token `newline'";
         return NULL;
     }
-    if (p_end(p) || !p_is_word(p_peek(p))) {
+    if (p_end(p) || !lex_is_word(p_peek(p))) {
         p_error(p, "a file name after the redirection");
         return NULL;
     }
@@ -406,11 +315,11 @@ static Node* parse_simple(Parser* restrict p)
             tail = &r->next;
             continue;
         }
-        if (!p_is_word(tok)) {
+        if (!lex_is_word(tok)) {
             break;
         }
         Str s = p_text(p);
-        if (!words.count && p_is_assignment(s)) {
+        if (!words.count && scan_is_assignment(s)) {
             vec_push(&assigns, s, p->s);
         }
         else {
@@ -565,7 +474,7 @@ static Node* parse_for(Parser* restrict p, enum Node_Type type)
         return p->err ? NULL : n;
     }
 
-    if (p_end(p) || !p_is_word(p_peek(p)) || !scan_is_name(p_text(p))) {
+    if (p_end(p) || !lex_is_word(p_peek(p)) || !scan_is_name(p_text(p))) {
         p_error(p, type == N_FOR ? "a variable name after for" : "a variable name after select");
         return NULL;
     }
@@ -578,7 +487,7 @@ static Node* parse_for(Parser* restrict p, enum Node_Type type)
         ++p->i;
         n->for_.has_in = true;
         Str_Vec words = {0};
-        while (!p_end(p) && p_is_word(p_peek(p))) {
+        while (!p_end(p) && lex_is_word(p_peek(p))) {
             vec_push(&words, p_text(p), p->s);
             ++p->i;
         }
@@ -601,7 +510,7 @@ static Node* parse_for(Parser* restrict p, enum Node_Type type)
 static Node* parse_case(Parser* restrict p)
 {
     ++p->i;
-    if (p_end(p) || !p_is_word(p_peek(p))) {
+    if (p_end(p) || !lex_is_word(p_peek(p))) {
         p_error(p, "a word after case");
         return NULL;
     }
@@ -623,7 +532,7 @@ static Node* parse_case(Parser* restrict p)
         }
         Str_Vec patterns = {0};
         while (true) {
-            if (p_end(p) || !p_is_word(p_peek(p))) {
+            if (p_end(p) || !lex_is_word(p_peek(p))) {
                 p_error(p, "a pattern");
                 return NULL;
             }
@@ -640,14 +549,7 @@ static Node* parse_case(Parser* restrict p)
         }
         ++p->i;
 
-        if (n->case_.count + 1 >= capacity) {
-            capacity = capacity ? capacity * 2 : 8;
-            Case_Item* items = arena_malloc(p->s, capacity, Case_Item);
-            if (n->case_.count) {
-                memcpy(items, n->case_.items, n->case_.count * sizeof(Case_Item));
-            }
-            n->case_.items = items;
-        }
+        arena_grow(p->s, n->case_.items, n->case_.count, capacity);
         Case_Item* item = &n->case_.items[n->case_.count++];
         item->patterns = patterns.v;
         item->count = patterns.count;
@@ -806,7 +708,7 @@ static Node* parse_command(Parser* restrict p)
     enum Token tok = p_peek(p);
     if (p_is_kw(p, "function")) { // function name [()] body
         ++p->i;
-        if (p_end(p) || !p_is_word(p_peek(p))) {
+        if (p_end(p) || !lex_is_word(p_peek(p))) {
             p_error(p, "a function name");
         }
         else {
@@ -818,7 +720,7 @@ static Node* parse_command(Parser* restrict p)
             n = parse_function_body(p, name);
         }
     }
-    else if (p_is_word(tok) && tok != T_WORD && !p_is_closer(p) && !p_is_kw(p, "{") && !p_is_kw(p, "if") &&
+    else if (lex_is_word(tok) && tok != T_WORD && !p_is_closer(p) && !p_is_kw(p, "{") && !p_is_kw(p, "if") &&
              !p_is_kw(p, "while") && !p_is_kw(p, "until") && !p_is_kw(p, "!") && !p_is_kw(p, "time") && p->i + 1 < p->lx->count &&
              p->lx->ops[p->i + 1] == T_O_PARAN) { // name ( ) body
         Str name = p_text(p);
@@ -861,7 +763,7 @@ static Node* parse_pipeline(Parser* restrict p)
             ++p->i;
         }
         enum Token next = p_end(p) ? T_SEMIC : p_peek(p);
-        if (!p_is_word(next) && next != T_O_PARAN && next != T_ARITH && !p_is_redirection(next)) {
+        if (!lex_is_word(next) && next != T_O_PARAN && next != T_ARITH && !p_is_redirection(next)) {
             n->time.child = NULL;
             return n;
         }

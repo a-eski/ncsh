@@ -118,6 +118,20 @@ To see what is in your z database, use the 'z print' command:
 z print
 ```
 
+The absolute path of a directory always goes to that directory: `z /usr/bin` never goes to another match, like `/usr/local/bin`.
+
+#### Size of the database
+
+The z database keeps 200 directories. When it's full, a new one replaces the one with the lowest z score. To keep more (up to 10000), set `NCSH_Z_MAX` in ncshrc, or in `~/.bashrc` for ncsh-bash:
+
+``` sh
+NCSH_Z_MAX=1000
+```
+
+Use the same number in both, they share the database. A lower number doesn't remove directories that are already in the database, it only stops it from growing.
+
+Shells that are open at the same time don't overwrite each other's changes. ncsh saves its changes to the database when it exits, and sees the changes of other shells when it starts.
+
 #### z fzf?
 
 z utilizes a native implementation of fzf based on [telescope-fzf-native.nvim](https://github.com/nvim-telescope/telescope-fzf-native.nvim).
@@ -264,6 +278,7 @@ What you get:
 Options:
 * `NCSH_BASH_NO_READLINE=1` (set before the eval line): only add z, keep bash's own line editor.
 * `NCSH_TAB=accept` (at any time, usually in `~/.bashrc`): a single tab does what the right arrow does, two in quick succession complete.
+* `NCSH_Z_MAX=1000` (at any time): the number of directories the z database keeps, see [z](#size-of-the-database).
 * `NCSH_BASH_DISABLE=1` (at any time): switch to bash's own line editor, `unset NCSH_BASH_DISABLE` to switch back.
 
 How it works: bash's line editor can't draw ghost text, so a read/eval loop runs from `PROMPT_COMMAND`.

@@ -497,3 +497,39 @@ size_t scan_list_end(const char* restrict s, size_t len, size_t i)
 {
     return scan_commands_limited(s, len, i, true);
 }
+
+size_t scan_subscript_end(const char* restrict s, size_t len, size_t i)
+{
+    int depth = 0;
+    for (++i; i < len; ++i) {
+        if (s[i] == '[') {
+            ++depth;
+        }
+        else if (s[i] == ']' && !depth--) {
+            break;
+        }
+    }
+    return i;
+}
+
+size_t scan_assignment_eq(const char* restrict s, size_t len)
+{
+    if (!len || !scan_is_name_start(s[0])) {
+        return len;
+    }
+    size_t i = 1;
+    while (i < len && scan_is_name_char(s[i])) {
+        ++i;
+    }
+    if (i < len && s[i] == '[') {
+        i = scan_subscript_end(s, len, i);
+        if (i >= len) {
+            return len;
+        }
+        ++i;
+    }
+    if (i < len && s[i] == '+') {
+        ++i;
+    }
+    return i < len && s[i] == '=' ? i : len;
+}

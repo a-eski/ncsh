@@ -32,7 +32,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -99,23 +98,6 @@ static bool nb_init(char** envp)
     return true;
 }
 
-[[nodiscard]]
-static bool nb_write_all(int fd, const char* buf, size_t len)
-{
-    while (len) {
-        ssize_t n = write(fd, buf, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        buf += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* init                                                                                                             */
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -136,17 +118,9 @@ static int nb_init_script(int argc, char** argv)
         self[len] = '\0';
     }
 
-    // single quote the path for bash, ' becomes '\''
-    printf("__ncsh_bash_bin='");
-    for (char* c = self; *c; ++c) {
-        if (*c == '\'') {
-            fputs("'\\''", stdout);
-        }
-        else {
-            putchar(*c);
-        }
-    }
-    printf("'\n");
+    char quoted[PATH_MAX * 4 + 3]; // a ' is 4 characters
+    Arena scratch = {.start = quoted, .end = quoted + sizeof(quoted)};
+    printf("__ncsh_bash_bin=%s\n", estrquote(Str_Get(self), &scratch).value);
     for (const char* const* line = ncsh_bash_init_script; *line; ++line) {
         fputs(*line, stdout);
     }
@@ -169,18 +143,6 @@ static int nb_z(int argc, char** argv, char** envp)
 
     if (!nb_init(envp)) {
         return NB_EXIT_ERROR;
-    }
-
-    // serialize access to the z database between shells
-    char lock_file[PATH_MAX];
-    int lock_len = snprintf(lock_file, sizeof(lock_file), "%s/z.lock", shell.config.location.value);
-    int lock_fd = -1;
-    if (lock_len > 0 && (size_t)lock_len < sizeof(lock_file)) {
-        lock_fd = open(lock_file, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (lock_fd >= 0) {
-            while (flock(lock_fd, LOCK_EX) == -1 && errno == EINTR) {
-            }
-        }
     }
 
     // a missing or empty database is normal for a new user, don't print z's messages about creating it on every call.
@@ -214,8 +176,10 @@ static int nb_z(int argc, char** argv, char** envp)
         return NB_EXIT_ERROR;
     }
 
+    char* max = getenv("NCSH_Z_MAX");
+    z_max_set(max ? Str_Get(max) : Str_Empty, &db);
+
     int rv = NB_EXIT_OK;
-    bool modified = false;
     Str arg0 = argc > 0 ? Str_Get(argv[0]) : Str_Empty;
 
     if (argc == 1 && !strcmp(argv[0], "print")) {
@@ -227,12 +191,10 @@ static int nb_z(int argc, char** argv, char** envp)
     else if (argc == 2 && !strcmp(argv[0], "add")) {
         Str path = Str_Get(argv[1]);
         rv = z_add(&path, &db, &shell.arena) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
-        modified = rv == NB_EXIT_OK;
     }
     else if (argc == 2 && (!strcmp(argv[0], "rm") || !strcmp(argv[0], "remove"))) {
         Str path = Str_Get(argv[1]);
-        rv = z_remove(&path, &db) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
-        modified = rv == NB_EXIT_OK;
+        rv = z_remove(&path, &db, &shell.arena) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
     }
     else if (argc <= 1) {
         char cwd[PATH_MAX] = {0};
@@ -244,8 +206,8 @@ static int nb_z(int argc, char** argv, char** envp)
         Str output = {0};
         if (z_resolve(argc ? &arg0 : NULL, cwd, &db, &shell.arena, shell.scratch, &output) == Z_SUCCESS &&
             output.value) {
-            modified = true;
-            if (!nb_write_all(result_fd, output.value, strlen(output.value)) || !nb_write_all(result_fd, "\n", 1)) {
+            if (tty_dwrite(result_fd, output.value, strlen(output.value)) == EOF ||
+                tty_dwrite(result_fd, "\n", 1) == EOF) {
                 rv = NB_EXIT_ERROR;
             }
         }
@@ -258,13 +220,10 @@ static int nb_z(int argc, char** argv, char** envp)
         rv = NB_EXIT_ERROR;
     }
 
-    if (modified && z_exit(&db) != Z_SUCCESS) {
+    if (z_exit(&db, shell.arena) != Z_SUCCESS) {
         rv = NB_EXIT_ERROR;
     }
 
-    if (lock_fd >= 0) {
-        close(lock_fd);
-    }
     close(result_fd);
     return rv;
 }
@@ -276,7 +235,7 @@ static int nb_z(int argc, char** argv, char** envp)
 static void nb_ac_add_on_history_load(const char* in, int n)
 {
     assert(n > 0);
-    ac_add((char*)in, (size_t)n, ac_tree, &shell.arena);
+    ac_add(Str((char*)in, (size_t)n), ac_tree, &shell.arena);
 }
 
 /* ghost text: the most used history entry starting with what has been typed so far */
@@ -286,8 +245,7 @@ static char* nb_hints(const char* buf, const char** ansi1, const char** ansi2)
         return NULL;
     }
 
-    if (!ac_first((char*)buf, current_hint, ac_tree, shell.scratch) || !current_hint[0]) {
-        current_hint[0] = '\0';
+    if (!ac_first(buf, current_hint, ac_tree)) {
         return NULL;
     }
 
@@ -384,7 +342,7 @@ static size_t nb_server_ask(const char* request, size_t len, char** restrict ans
     if (server.pid <= 0) {
         return 0;
     }
-    if (!nb_write_all(server.out, request, len)) {
+    if (tty_dwrite(server.out, request, len) == EOF) {
         nb_server_stop();
         return 0;
     }
@@ -458,17 +416,17 @@ static size_t nb_field_add(char* restrict request, size_t pos, const char* restr
     return pos + len + 1;
 }
 
-static void nb_complete_variables(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+static void nb_complete_variables(Str start, Candidates* restrict c, Arena* restrict a)
 {
-    char* request = arena_malloc(a, len + 8, char);
+    char* request = arena_malloc(a, start.length + 8, char);
     size_t n = nb_field_add(request, 0, "v", 1);
-    n = nb_field_add(request, n, start, len);
+    n = nb_field_add(request, n, start.value, start.length - 1);
     char* answer;
     size_t size = nb_server_ask(request, n, &answer);
     for (size_t i = size ? strlen(answer) + 1 : 0; i < size && answer[i]; i += strlen(answer + i) + 1) {
         // names of ncsh.bash only when asked for
-        if (strncmp(answer + i, "__ncsh_bash_", 12) || len >= 3) {
-            complete_candidate_add(c, answer + i, strlen(answer + i), false, a);
+        if (strncmp(answer + i, "__ncsh_bash_", 12) || start.length > 3) {
+            complete_candidate_add(c, (Candidate){.value = estrndup(answer + i, strlen(answer + i), a)}, a);
         }
     }
     free(answer);
@@ -479,16 +437,16 @@ static void nb_complete_variables(const char* start, size_t len, Candidates* res
  * Returns: false when files are to be completed instead.
  */
 [[nodiscard]]
-static bool nb_complete_from_bash(const char* line, size_t len, const Command_Line* restrict command,
-                                  Candidates* restrict c, Arena* restrict a)
+static bool nb_complete_from_bash(Str line, const Command_Line* restrict command, Candidates* restrict c,
+                                  Arena* restrict a)
 {
     if (server.pid <= 0) {
         return false;
     }
 
-    size_t max = 64 + 2 * (len + 1);
+    size_t max = 64 + 2 * line.length;
     for (size_t i = 0; i < command->count; ++i) {
-        max += strlen(command->words[i]) + 1;
+        max += command->words[i].length;
     }
     char* request = arena_malloc(a, max, char);
     char count[24];
@@ -496,10 +454,10 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
     size_t n = nb_field_add(request, 0, "c", 1);
     n = nb_field_add(request, n, count, (size_t)count_len);
     for (size_t i = 0; i < command->count; ++i) {
-        n = nb_field_add(request, n, command->words[i], strlen(command->words[i]));
+        n = nb_field_add(request, n, command->words[i].value, command->words[i].length - 1);
     }
-    n = nb_field_add(request, n, line + command->text_start, len - command->text_start);
-    n = nb_field_add(request, n, line + command->start, len - command->start);
+    n = nb_field_add(request, n, line.value + command->text_start, line.length - 1 - command->text_start);
+    n = nb_field_add(request, n, line.value + command->start, line.length - 1 - command->start);
 
     char* answer;
     size_t size = nb_server_ask(request, n, &answer);
@@ -511,15 +469,12 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
     bool filenames = strchr(answer, 'f');
     bool no_space = strchr(answer, 'n');
     bool files = strchr(answer, 'd');
-    if (strchr(answer, 'l') && strlen(loaded_commands) + strlen(command->words[0]) + 2 < sizeof(loaded_commands)) {
+    if (strchr(answer, 'l') && strlen(loaded_commands) + command->words[0].length + 1 < sizeof(loaded_commands)) {
         strcat(loaded_commands, "\x1e");
-        strcat(loaded_commands, command->words[0]);
+        strcat(loaded_commands, command->words[0].value);
     }
 
     for (size_t i = strlen(answer) + 1; i < size && answer[i]; i += strlen(answer + i) + 1) {
-        if (c->count >= COMPLETE_MAX) {
-            break;
-        }
         const char* value = answer + i;
         size_t value_len = strlen(value);
         bool is_dir = false;
@@ -536,7 +491,9 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
             }
         }
         bool has_space = !filenames && value[value_len - 1] == ' ';
-        c->items[c->count++] = (Candidate){.value = copy, .is_dir = is_dir || no_space || has_space, .as_is = !filenames};
+        Candidate candidate = {
+            .value = Str_Get(copy), .is_dir = is_dir || no_space || has_space, .as_is = !filenames};
+        complete_candidate_add(c, candidate, a);
     }
     free(answer);
     return !files;
@@ -547,7 +504,7 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 /* functions, aliases, builtins and keywords, passed from bash in NCSH_BASH_CMDS */
-static void nb_complete_commands(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
+static void nb_complete_commands(Str word, Candidates* restrict c, Arena* restrict a)
 {
     char* cmds = getenv("NCSH_BASH_CMDS");
     if (cmds) {
@@ -555,8 +512,9 @@ static void nb_complete_commands(const char* word, size_t word_len, Candidates* 
             char* end = strchr(line, '\n');
             size_t len = end ? (size_t)(end - line) : strlen(line);
             // skip helper functions like _git or __ncsh_bash_read unless explicitly asked for
-            if (len >= word_len && !strncmp(line, word, word_len) && (line[0] != '_' || word[0] == '_')) {
-                complete_candidate_add(c, line, len, false, a);
+            if (len >= word.length - 1 && !strncmp(line, word.value, word.length - 1) &&
+                (line[0] != '_' || word.value[0] == '_')) {
+                complete_candidate_add(c, (Candidate){.value = estrndup(line, len, a)}, a);
             }
             if (!end) {
                 break;
@@ -593,7 +551,7 @@ static char* nb_prompt_prepare(const char* raw, int out_fd, Arena* restrict a)
     char* direct = arena_malloc(a, size, char); // printed before bestline takes over
     memcpy(prompt, raw, size);
     bestlinePromptSplit(prompt, direct);
-    (void)nb_write_all(out_fd, direct, strlen(direct));
+    (void)tty_dwrite(out_fd, direct, strlen(direct));
     return prompt;
 }
 
@@ -656,8 +614,8 @@ static bool nb_needs_more_input(const char* cmd)
 
     close(in[0]);
     close(err[1]);
-    (void)nb_write_all(in[1], cmd, len);
-    (void)nb_write_all(in[1], "\n", 1);
+    (void)tty_dwrite(in[1], cmd, len);
+    (void)tty_dwrite(in[1], "\n", 1);
     close(in[1]);
 
     char output[4096];
@@ -846,17 +804,17 @@ static int nb_readline(int argc, char** argv, char** envp)
         cmd[--cmd_len] = '\0';
     }
 
-    int rv = nb_write_all(STDOUT_FILENO, cmd, cmd_len) ? NB_EXIT_OK : NB_EXIT_ERROR;
+    int rv = tty_dwrite(STDOUT_FILENO, cmd, cmd_len) != EOF ? NB_EXIT_OK : NB_EXIT_ERROR;
     if (unfinished) { // see __ncsh_bash_read
-        (void)nb_write_all(STDOUT_FILENO, "\n\x1d", 2);
+        (void)tty_dwrite(STDOUT_FILENO, "\n\x1d", 2);
     }
     if (loaded_commands[0]) { // see __ncsh_bash_read
-        (void)nb_write_all(STDOUT_FILENO, "\n", 1);
-        (void)nb_write_all(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));
+        (void)tty_dwrite(STDOUT_FILENO, "\n", 1);
+        (void)tty_dwrite(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));
     }
     if (typed.start < typed.end) {
-        (void)nb_write_all(STDOUT_FILENO, "\n\x1f", 2);
-        (void)nb_write_all(STDOUT_FILENO, typed.keys + typed.start, typed.end - typed.start);
+        (void)tty_dwrite(STDOUT_FILENO, "\n\x1f", 2);
+        (void)tty_dwrite(STDOUT_FILENO, typed.keys + typed.start, typed.end - typed.start);
     }
     // with history expansion on, bash may rewrite lines containing !, it adds the expanded line with history add
     char* histexpand = getenv("NCSH_BASH_HISTEXPAND");

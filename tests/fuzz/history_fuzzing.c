@@ -20,7 +20,7 @@ static Arena* tree_arena;
 
 static void on_history_loaded(const char* in, int n)
 {
-    ac_add((char*)in, (size_t)n, tree, tree_arena);
+    ac_add(Str((char*)in, (size_t)n), tree, tree_arena);
 }
 
 static void cleanup(void)
@@ -70,7 +70,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         size_t prefix_len = len / 2 + 1;
         memcpy(prefix, history[i], prefix_len);
         prefix[prefix_len] = '\0';
-        ac_first(prefix, match, tree, scratch_arena);
+        (void)!ac_first(prefix, match, tree);
     }
     bestlineHistoryFree();
 

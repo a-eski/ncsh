@@ -17,8 +17,6 @@
 #include "debug.h"
 #endif /* ifdef NCSH_DEBUG */
 
-#include "eskilib/efile.c"
-
 #ifndef TERMINFO_DIRS
 #define TERMINFO_DIRS "" // this is defined at compile time.
 #endif /* ifndef TERMINFO_DIRS */
@@ -39,11 +37,13 @@
 #include "interpreter/parse.c"
 #include "interpreter/script.c"
 #include "interpreter/word.c"
+#include "interpreter/brace.c"
 #include "interpreter/arith.c"
 
 #include "io/bestline.c"
 #include "io/ac.c"
 #include "io/complete.c"
+#include "io/complete_programs.c"
 #include "io/history.c"
 #include "io/prompt.c"
 
@@ -52,6 +52,11 @@
 #include "interpreter/printf.c"
 #include "interpreter/jobs.c"
 #include "interpreter/exec.c"
+#include "interpreter/exec_declare.c"
+#include "interpreter/exec_jobs.c"
+#include "interpreter/exec_read.c"
+#include "interpreter/exec_trap.c"
+#include "interpreter/cond.c"
 #include "interpreter/fc.c"
 #include "interpreter/glob.c"
 #include "interpreter/more.c"
@@ -65,4 +70,9 @@
 #include "hash.c"
 #include "vars.c"
 
+#include "io/history_join.c"
+#include "io/line_callbacks.c"
+#include "options.c"
+#include "startup.c"
+#include "noninteractive.c"
 #include "main.c"

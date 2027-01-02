@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/efile.o obj/hash.o obj/history.o obj/complete.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/options.o obj/startup.o obj/noninteractive.o obj/line_callbacks.o obj/history_join.o obj/bestline.o obj/arena.o obj/exec.o obj/exec_declare.o obj/exec_jobs.o obj/exec_read.o obj/exec_trap.o obj/cond.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/brace.o obj/arith.o obj/parse.o obj/prompt.o obj/hash.o obj/history.o obj/complete.o obj/complete_programs.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -70,9 +70,6 @@ obj/%.o: src/io/%.c
 obj/%.o: src/interpreter/%.c
 	$(cc_with_flags) -MMD -MP -c $< -o $@
 
-obj/%.o: src/eskilib/%.c
-	$(cc_with_flags) -MMD -MP -c $< -o $@
-
 obj/%.o: src/z/%.c
 	$(cc_with_flags) -MMD -MP -c $< -o $@
 
@@ -83,7 +80,7 @@ obj/%.o: src/%.c
 # Use with: eval "$$(ncsh-bash init bash)" in ~/.bashrc
 bash_target = ./bin/ncsh-bash
 bash_init_header = ./obj/ncsh_bash_init.h
-bash_sources = ./src/bash/ncsh_bash.c ./src/arena.c ./src/io/ac.c ./src/io/complete.c ./src/io/bestline.c ./src/io/history.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/env.c ./src/hash.c ./src/alias.c ./src/vars.c ./src/eskilib/efile.c
+bash_sources = ./src/bash/ncsh_bash.c ./src/arena.c ./src/io/ac.c ./src/io/complete.c ./src/io/complete_programs.c ./src/io/bestline.c ./src/io/history.c ./src/z/fzf.c ./src/z/z.c ./src/conf.c ./src/env.c ./src/hash.c ./src/alias.c ./src/vars.c
 
 $(bash_init_header): src/bash/ncsh.bash makefile
 	@mkdir -p obj
@@ -179,6 +176,8 @@ check:
 	make test_arena
 	make test_alias
 	make test_ac
+	make test_complete
+	make test_prompt
 	make test_hash
 	make test_history
 	make test_lex
@@ -250,6 +249,28 @@ test_ac:
 	 ./bin/ac_tests
 tac:
 	make test_ac
+
+# Run prompt tests
+.PHONY: test_prompt
+test_prompt:
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/io/prompt.c ./tests/io/prompt_tests.c -o ./bin/prompt_tests
+	./bin/prompt_tests
+
+# Run tab completion tests
+.PHONY: test_complete
+test_complete:
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/io/complete.c ./src/io/complete_programs.c ./src/io/bestline.c ./tests/io/complete_tests.c -o ./bin/complete_tests
+	./bin/complete_tests
+tco:
+	make test_complete
+
+# Run completion benchmarks: the time of autocompletions and of tab completion, with your PATH
+.PHONY: bench_complete
+bench_complete:
+	$(CC) $(STD) $(release_flags) ./src/arena.c ./src/io/ac.c ./src/io/complete.c ./src/io/complete_programs.c ./src/io/bestline.c ./tests/bench/complete_bench.c -o ./bin/complete_bench
+	./bin/complete_bench
+bco:
+	make bench_complete
 
 # Run autocompletion fuzzer
 fuzz_ac:
@@ -342,10 +363,18 @@ bp:
 
 # Run z tests
 test_z:
-	$(CC) $(STD) $(test_flags) -DZ_TEST $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/z/z_tests.c -o ./bin/z_tests
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/z/z_tests.c -o ./bin/z_tests
 	./bin/z_tests
 tz:
 	make test_z
+
+# Run z benchmarks: the time of each part of z with a full database
+.PHONY: bench_z
+bench_z:
+	$(CC) $(STD) $(release_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/bench/z_bench.c -o ./bin/z_bench
+	./bin/z_bench
+bz:
+	make bench_z
 
 # Run z fuzzer
 fuzz_z:
@@ -417,7 +446,7 @@ ths:
 
 # Run history file tests
 test_history:
-	$(CC) $(STD) $(test_flags) ./src/io/history.c ./tests/io/history_tests.c -o ./bin/history_tests
+	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/io/history.c ./tests/io/history_tests.c -o ./bin/history_tests
 	./bin/history_tests
 thi:
 	make test_history
@@ -464,7 +493,7 @@ ten:
 
 # Run conf tests
 test_conf:
-	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/hash.c ./src/vars.c ./src/conf.c ./src/eskilib/efile.c ./tests/conf_tests.c -o ./bin/conf_tests
+	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/arena.c ./src/alias.c ./src/env.c ./src/hash.c ./src/vars.c ./src/conf.c ./tests/conf_tests.c -o ./bin/conf_tests
 	./bin/conf_tests
 tc:
 	make test_conf
@@ -497,7 +526,7 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/eskilib/efile.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/hash.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/fc.c ./src/interpreter/glob.c ./src/interpreter/more.c ./src/interpreter/ps1.c ./src/interpreter/shopt.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/hash.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/exec_declare.c ./src/interpreter/exec_jobs.c ./src/interpreter/exec_read.c ./src/interpreter/exec_trap.c ./src/interpreter/cond.c ./src/interpreter/fc.c ./src/interpreter/glob.c ./src/interpreter/more.c ./src/interpreter/ps1.c ./src/interpreter/shopt.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/brace.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:
@@ -517,15 +546,6 @@ fuzz_vm_math:
 fvm:
 	make fuzz_vm_math
 
-# Run rc file (ncshrc) processing fuzzer
-fuzz_conf:
-	chmod +x ./create_corpus_dirs.sh
-	./create_corpus_dirs.sh
-	clang-19 $(STD) $(fuzz_flags) $(TTYIO_IN) ./tests/fuzz/conf_fuzzing.c ./src/arena.c ./src/alias.c ./src/env.c ./src/hash.c ./src/vars.c ./src/conf.c ./src/eskilib/efile.c -o ./bin/conf_fuzz
-	./bin/conf_fuzz tests/fuzz/corpus/conf/ -detect_leaks=0 -rss_limit_mb=8192 $(FUZZ_ARGS)
-fcf:
-	make fuzz_conf
-
 # Build every fuzzer and run each one briefly, catches fuzzers that stopped building and shallow crashes.
 # FUZZ_TIME: seconds per fuzzer.
 FUZZ_TIME ?= 10
@@ -540,7 +560,6 @@ fuzz_smoke:
 	make fuzz_ncsh_bash FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 	make fuzz_expand FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 	make fuzz_vm_math FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
-	make fuzz_conf FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 	make fuzz_script FUZZ_ARGS="-max_total_time=$(FUZZ_TIME)"
 fs:
 	make fuzz_smoke
@@ -562,7 +581,7 @@ checksec:
 
 .PHONY: dumpdot
 dumpdot:
-	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/alias.c ./src/env.c ./src/hash.c ./src/eskilib/efile.c ./src/arena.c ./src/io/ac.c ./src/conf.c ./tests/io/ac_dump_dot.c -o ./bin/ac_dump_dot
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/io/ac.c ./src/io/bestline.c ./tests/io/ac_dump_dot.c -o ./bin/ac_dump_dot
 	./bin/ac_dump_dot
 	dot -Tpng trie -o trie.png
 	dot -Tsvg trie -o trie.svg

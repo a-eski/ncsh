@@ -18,6 +18,12 @@ def for_expansion_test(row)
   row += 1
   @tty.assert_row(row, 'src/main.c')
   row += 1
+  @tty.assert_row(row, 'src/noninteractive.c')
+  row += 1
+  @tty.assert_row(row, 'src/options.c')
+  row += 1
+  @tty.assert_row(row, 'src/startup.c')
+  row += 1
   @tty.assert_row(row, 'src/unity.c')
   row += 1
   @tty.assert_row(row, 'src/vars.c')
@@ -41,6 +47,12 @@ def for_expansion_ending_semic_test(row)
   @tty.assert_row(row, 'src/hash.c')
   row += 1
   @tty.assert_row(row, 'src/main.c')
+  row += 1
+  @tty.assert_row(row, 'src/noninteractive.c')
+  row += 1
+  @tty.assert_row(row, 'src/options.c')
+  row += 1
+  @tty.assert_row(row, 'src/startup.c')
   row += 1
   @tty.assert_row(row, 'src/unity.c')
   row += 1

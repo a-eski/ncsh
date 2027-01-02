@@ -36,22 +36,6 @@ const char* alias_name(size_t i)
     return i < aliases.count ? aliases.keys[i].value : NULL;
 }
 
-void alias_add(Str alias)
-{
-    assert(alias.value); assert(strlen(alias.value) + 1 == alias.length);
-    debugf("trying to add alias: %s\n", alias.value);
-
-    const char* equals = strchr(alias.value, '=');
-    if (!equals || equals == alias.value) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
-        return;
-    }
-    Str name = estrown(alias);
-    name.value[equals - alias.value] = '\0';
-    name.length = (size_t)(equals - alias.value) + 1;
-    alias_set(name, Str_Get((char*)equals + 1));
-    free(name.value);
-}
-
 bool alias_remove(Str alias)
 {
     Str* command = hash_get(&aliases, alias);
@@ -79,29 +63,19 @@ void alias_delete()
     hash_free(&aliases);
 }
 
-void alias_print(void)
+void alias_print(Arena scratch)
 {
     for (size_t i = 0; i < aliases.count; ++i) {
-        (void)alias_print_one(aliases.keys[i]);
+        (void)alias_print_one(aliases.keys[i], scratch);
     }
 }
 
-bool alias_print_one(Str name)
+bool alias_print_one(Str name, Arena scratch)
 {
     Str value = alias_check(name);
     if (!value.value) {
         return false;
     }
-    // alias name='value', with ' written as '\'' like bash
-    tty_print("alias %s='", name.value);
-    for (const char* c = value.value; *c; ++c) {
-        if (*c == '\'') {
-            tty_print("'\\''");
-        }
-        else {
-            tty_print("%c", *c);
-        }
-    }
-    tty_print("'\n");
+    tty_print("alias %s=%s\n", name.value, estrquote(value, &scratch).value);
     return true;
 }

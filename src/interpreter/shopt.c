@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "../ttyio/ttyio.h"
+#include "builtin_options.h"
 #include "builtins.h"
 #include "lex.h"
 #include "shopt.h"
@@ -91,25 +92,20 @@ static bool shopt_set_o(Shell* restrict shell, Str name, bool* restrict on)
 int shopt_builtin(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     bool set = false, unset = false, print = false, quiet = false, set_o = false;
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
-        }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            switch (*c) {
-            case 's': set = true; break;
-            case 'u': unset = true; break;
-            case 'p': print = true; break;
-            case 'q': quiet = true; break;
-            case 'o': set_o = true; break;
-            default:
-                tty_fprintln(stderr, "ncsh: shopt: -%c: invalid option", *c);
-                return 2;
-            }
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "supqo", .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        switch (c) {
+        case 's': set = true; break;
+        case 'u': unset = true; break;
+        case 'p': print = true; break;
+        case 'q': quiet = true; break;
+        default: set_o = true; break; // o
         }
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
     if (set && unset) {
         tty_fprintln(stderr, "ncsh: shopt: cannot set and unset shell options simultaneously");
         return EXIT_FAILURE;

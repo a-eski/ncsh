@@ -236,6 +236,8 @@ printf 'if true; then\n' > login/.profile
 check "a profile with a syntax error" "on" 0 in_home "$NCSH" -lc 'echo on'
 printf 'PATH+=":$HOME/a"\nPATH+="$HOME/b"\nPATH+=/old/c\nPATH+=~/d\n' > login/.config/ncsh/ncshrc
 check "PATH+= in ncshrc" "$TMP/login/a:$TMP/login/b:/old/c:$TMP/login/d" 0 in_home "$NCSH" -ic 'echo ${PATH#"'"$PATH"':"}'
+printf 'ALIAS\r\nALIAS ll=echo "it'"'"'s"\r\nALIAS g=echo last' > login/.config/ncsh/ncshrc
+check "ALIAS in an ncshrc with Windows line ends" $'it'"'"$'s\nlast' 0 in_home bash -c "printf 'll\ng\n' | \"$NCSH\" -i 2>/dev/null"
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
 
@@ -256,6 +258,11 @@ check "printf \\u without digits" '\u' 0 "$NCSH" -c 'printf "\u"'
 check "version builtin" "ncsh $("$NCSH" --version | head -1 | sed "s/.*: //")" 0 "$NCSH" -c 'version | head -1'
 check "help builtin" "0" 0 "$NCSH" -c 'help > /dev/null; echo $?'
 check "pwd builtin" "$TMP" 0 "$NCSH" -c "cd $TMP; pwd"
+check "disable a builtin that changes the shell" $'[1]\n[]' 0 "$NCSH" -c \
+    'x=1; disable unset >/dev/null; unset x 2>/dev/null; echo "[$x]"; enable unset >/dev/null; unset x; echo "[$x]"'
+check "disable set and shift" $'127 127\n2' 0 "$NCSH" -c \
+    'set -- 1 2; disable set >/dev/null; disable shift >/dev/null; set -- 3 2>/dev/null; a=$?; shift 2>/dev/null; echo $a $?; echo $#'
+check "disable alias" 127 0 "$NCSH" -c 'disable alias >/dev/null; alias a=b 2>/dev/null; echo $?'
 check "disable and enable a builtin" "disabled-echo" 0 "$NCSH" -c 'disable echo >/dev/null; echo disabled-echo; enable echo >/dev/null'
 check "enable lists builtins" "1" 0 "$NCSH" -c 'enable | grep -cx exit'
 check "z needs interactive mode" "" 1 "$NCSH" -c 'z'

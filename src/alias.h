@@ -15,12 +15,6 @@ Str alias_check(Str alias);
 [[nodiscard]]
 const char* alias_name(size_t i);
 
-/* alias_add
- * Add an alias from a line read from .ncshrc config file.
- * val is in form "cmd=command".
- */
-void alias_add(Str alias);
-
 /* alias_remove
  * Remove the alias named alias. Returns: false when there's no such alias.
  */
@@ -34,7 +28,7 @@ void alias_set(Str name, Str value);
 /* alias_print_one
  * Print alias name='value'. Returns: false when there's no such alias.
  */
-bool alias_print_one(Str name);
+bool alias_print_one(Str name, Arena scratch);
 
 /* alias_delete
  * Delete all aliases.
@@ -44,4 +38,4 @@ void alias_delete();
 /* alias_print
  * Print all the aliases, alias name='value' like bash.
  */
-void alias_print(void);
+void alias_print(Arena scratch);

@@ -18,26 +18,13 @@ void alias_check_no_alias_test()
 
 void alias_add_then_check_alias_found_test()
 {
-    Str alias = Str_Lit("n=nvim");
-    alias_add(alias);
+    alias_set(Str_Lit("n"), Str_Lit("nvim"));
 
     Str result = alias_check(Str_Lit("n"));
 
     char expected_result[] = "nvim";
     eassert(result.length == sizeof(expected_result));
     eassert(!memcmp(result.value, expected_result, sizeof(expected_result)));
-}
-
-// found by fuzz_conf: 'ALIAS ll' in ncshrc stored a NULL alias, alias_check crashed on the next command
-void alias_add_without_equals_ignored_test()
-{
-    alias_add(Str_Lit("ll"));
-    alias_add(Str_Lit("=ls"));
-
-    Str result = alias_check(Str_Lit("ll"));
-    eassert(!result.value);
-    result = alias_check(Str_Lit("n")); // aliases added before still work
-    eassert(result.value && !strcmp(result.value, "nvim"));
 }
 
 void alias_add_new_then_check_alias_found_test()
@@ -54,8 +41,7 @@ void alias_add_new_then_check_alias_found_test()
 
 void alias_add_then_check_alias_found_multiple_chars_test()
 {
-    Str alias = Str_Lit("fd=fdfind");
-    alias_add(alias);
+    alias_set(Str_Lit("fd"), Str_Lit("fdfind"));
 
     Str result = alias_check(Str_Lit("fd"));
 
@@ -78,8 +64,7 @@ void alias_add_new_then_check_alias_found_multiple_chars_test()
 
 void alias_add_then_remove_test()
 {
-    Str alias = Str_Lit("n=nvim");
-    alias_add(alias);
+    alias_set(Str_Lit("n"), Str_Lit("nvim"));
 
     Str buffer = Str_Lit("nvim");
     alias_remove(buffer);
@@ -91,8 +76,7 @@ void alias_add_then_remove_test()
 
 void alias_add_then_delete_test()
 {
-    Str alias = Str_Lit("n=nvim");
-    alias_add(alias);
+    alias_set(Str_Lit("n"), Str_Lit("nvim"));
 
     alias_delete();
 
@@ -124,12 +108,12 @@ static char* captured(void (*fn)(void* arg), void* arg)
 
 static void print_one(void* name)
 {
-    (void)alias_print_one(*(Str*)name);
+    (void)alias_print_one(*(Str*)name, *ar);
 }
 
 static void print_all([[maybe_unused]] void* arg)
 {
-    alias_print();
+    alias_print(*ar);
 }
 
 void alias_set_replaces_test()
@@ -178,7 +162,7 @@ void alias_print_one_quotes_test()
     Str name = Str_Lit("q");
     eassert(!strcmp(captured(print_one, &name), "alias q='echo it'\\''s'\n"));
     Str missing = Str_Lit("nosuch");
-    eassert(!alias_print_one(missing));
+    eassert(!alias_print_one(missing, *ar));
 }
 
 void alias_print_all_test()
@@ -198,7 +182,6 @@ void alias_tests()
 
     etest_run(alias_check_no_alias_test);
     etest_run(alias_add_then_check_alias_found_test);
-    etest_run(alias_add_without_equals_ignored_test);
     etest_run(alias_add_new_then_check_alias_found_test);
     etest_run(alias_add_then_check_alias_found_multiple_chars_test);
     etest_run(alias_add_new_then_check_alias_found_multiple_chars_test);

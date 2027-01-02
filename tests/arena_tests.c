@@ -57,6 +57,28 @@ void arena_realloc_test()
     ARENA_TEST_TEARDOWN;
 }
 
+void arena_grow_test()
+{
+    ARENA_TEST_SETUP;
+
+    int* items = NULL;
+    size_t count = 0, capacity = 0;
+    for (int i = 0; i < 1000; ++i) {
+        arena_grow(&arena, items, count, capacity);
+        eassert(count < capacity && !items[count]); // zeros after the items
+        items[count++] = i + 1;
+    }
+    eassert(capacity == 1024);
+    for (int i = 0; i < 1000; ++i) {
+        eassert(items[i] == i + 1);
+    }
+    int* before = items;
+    arena_grow(&arena, items, count, capacity); // there's room: nothing changes
+    eassert(items == before && capacity == 1024);
+
+    ARENA_TEST_TEARDOWN;
+}
+
 struct Test {
     size_t test;
 };
@@ -127,6 +149,7 @@ void arena_tests()
     etest_run(arena_malloc_test);
     etest_run(arena_malloc_multiple_test);
     etest_run(arena_realloc_test);
+    etest_run(arena_grow_test);
     etest_run(arena_realloc_non_char_test);
     etest_run(arena_reserve_test);
     etest_run(arena_reserve_too_large_test);

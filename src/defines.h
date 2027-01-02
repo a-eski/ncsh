@@ -17,7 +17,6 @@
  */
 #define EXIT_SYNTAX_ERROR -3
 #define EXIT_FAILURE_CONTINUE -2
-#define EXIT_IO_FAILURE -1
 #ifndef EXIT_SUCCESS
 #    define EXIT_SUCCESS 0 // Defined in stdlib.h
 #endif                 /* !EXIT_SUCCESS */
@@ -25,8 +24,6 @@
 #    define EXIT_FAILURE 1 // Defined in stdlib.h
 #endif                 /* !EXIT_FAILURE */
 #define EXIT_SUCCESS_END 2
-#define EXIT_SUCCESS_EXECUTE 3
-#define EXIT_CONTINUE 4
 #define EXIT_INCOMPLETE 5 // the interactive input needs more lines: if without fi, an open quote, a trailing |
 
 /* NCSH_ERROR_*
@@ -36,15 +33,9 @@
 #define NCSH_ERROR_STDIN "ncsh: Error writing to stdin"
 
 /* CMP_* Macro functions
- * compare first few characters of a string, 1, 2, or 3
+ * compare the first 2 or 3 characters of a string
  */
-#define CMP_1(str1, str2) (str1[0] == str2[0])
 #define CMP_2(str1, str2) (str1[0] == str2[0] && str1[1] == str2[1])
 #define CMP_3(str1, str2) (str1[0] == str2[0] && str1[1] == str2[1] && str1[2] == str2[2])
-
-/* Global failures
- * Failures the system cannot recover from so the shell terminates.
- */
-#define FAILURE_BUILTIN_FILE 2
 
 // clang-format on

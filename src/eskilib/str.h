@@ -218,6 +218,33 @@ enodiscard static inline Str* estrdup(Str* v, Arena* restrict a)
     return rv;
 }
 
+/* estrquote
+ * v in single quotes, a ' in it as '\'': the shell reads it back as it is.
+ */
+enodiscard static inline Str estrquote(Str v, Arena* restrict a)
+{
+    size_t len = v.length ? v.length - 1 : 0;
+    size_t quotes = 0;
+    for (size_t i = 0; i < len; ++i) {
+        quotes += v.value[i] == '\'';
+    }
+    char* out = arena_malloc(a, len + quotes * 3 + 3, char);
+    size_t n = 0;
+    out[n++] = '\'';
+    for (size_t i = 0; i < len; ++i) {
+        if (v.value[i] == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        }
+        else {
+            out[n++] = v.value[i];
+        }
+    }
+    out[n++] = '\'';
+    out[n] = 0;
+    return (Str){.value = out, .length = n + 1};
+}
+
 /* estrown
  * A copy on the heap, the caller frees its value.
  */
@@ -383,9 +410,10 @@ static void sbuf_add(Str_Buffer* restrict b, const char* restrict s, size_t n)
 
 /* sbuf_read
  * Add the rest of file.
+ * Returns: false when it can't be read, a directory for example, with the reason in errno.
  */
-[[maybe_unused]]
-static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
+[[nodiscard]] [[maybe_unused]]
+static bool sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
 {
     size_t n;
     do {
@@ -394,6 +422,7 @@ static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
         b->used += n;
     } while (n);
     b->value[b->used] = 0;
+    return !ferror(file);
 }
 
 /* sbuf_str

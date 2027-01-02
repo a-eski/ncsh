@@ -1,54 +1,58 @@
-#include "../../src/io/ac.h"
-#include "../../src/io/history.h"
-#include "../../src/conf.h"
+/* Copyright ncsh (C) by Alex Eski 2025 */
+/* ac_dump_dot.c: writes the trie of a history file as a graph to ./trie, for graphviz (make dumpdot) */
+
+#include <linux/limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-void ac_export_dot(Autocompletion_Node* restrict tree, char* restrict file_path);
+#include "../../src/io/ac.h"
+#include "../../src/io/bestline.h"
+#include "../lib/arena_test_helper.h"
 
-char* arena_init(Arena* arena, Arena* temp)
+static Autocompletion_Node* tree;
+static Arena* tree_arena;
+
+static void on_history_loaded(const char* in, int n)
 {
-    constexpr int arena_capacity = 1 << 24;
-    constexpr int scratch_arena_capacity = 1 << 20;
-    constexpr int total_capacity = arena_capacity + scratch_arena_capacity;
-
-    char* memory = malloc(total_capacity);
-    if (!memory) {
-        return NULL;
-    }
-
-    arena->start = memory;
-    arena->end = memory + (arena_capacity);
-
-    char* scratch_memory_start = memory + (arena_capacity + 1);
-    temp->start = scratch_memory_start;
-    temp->end = scratch_memory_start + (scratch_arena_capacity);
-    return memory;
+    ac_add(Str((char*)in, (size_t)n), tree, tree_arena);
 }
 
-int main()
+static void dump_node(FILE* restrict file, const Autocompletion_Node* restrict node)
 {
-    Arena a = {};
-    Arena ta = {};
-    char* mem = arena_init(&a, &ta);
-    Config conf = {};
-    enum eresult r = conf_init(&conf, &a, ta);
-    if (r != E_SUCCESS) {
-        perror("ncsh: Error when setting up configurations");
+    for (const Autocompletion_Node* child = node->children; child; child = child->next) {
+        const char* escape = child->letter == '"' || child->letter == '\\' ? "\\" : "";
+        fprintf(file, "    Node_%p [label=\"%s%c\"]\n", (const void*)child, escape, child->letter);
+        fprintf(file, "    Node_%p -> Node_%p\n", (const void*)node, (const void*)child);
+        dump_node(file, child);
+    }
+}
+
+int main(int argc, char** argv)
+{
+    ARENA_TEST_SETUP;
+    tree_arena = &arena;
+    tree = ac_alloc(&arena);
+
+    char path[PATH_MAX];
+    const char* home = getenv("HOME");
+    snprintf(path, sizeof(path), "%s/.config/ncsh/ncsh_history", home ? home : "");
+    bestlineSetOnHistoryLoadedCallback(on_history_loaded);
+    if (bestlineHistoryLoad(argc > 1 ? argv[1] : path)) {
+        perror("Could not load the history file");
         return EXIT_FAILURE;
     }
 
-    History history = {};
-    r = history_init(conf.location, &history, &a);
-    if (history_init(conf.location, &history, &a) != E_SUCCESS) {
-        perror("ncsh: Error when setting up history");
+    FILE* file = fopen("./trie", "w");
+    if (!file) {
+        perror("Could not open ./trie");
         return EXIT_FAILURE;
     }
+    fprintf(file, "digraph Trie {\n    Node_%p [label=\"\"]\n", (const void*)tree);
+    dump_node(file, tree);
+    fprintf(file, "}\n");
+    fclose(file);
 
-    Autocompletion_Node ac_tree = {};
-    ac_add_multiple(history.entries, history.count, &ac_tree, &a);
-
-    ac_export_dot(&ac_tree, "./trie");
-
-    free(mem);
+    bestlineHistoryFree();
+    ARENA_TEST_TEARDOWN;
+    return EXIT_SUCCESS;
 }

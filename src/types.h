@@ -140,7 +140,6 @@ typedef struct {
     char* buffer;
 
     // autocompletions
-    size_t current_autocompletion_len;
     char* current_autocompletion;
     Autocompletion_Node* autocompletions_tree;
     Arena* scratch;

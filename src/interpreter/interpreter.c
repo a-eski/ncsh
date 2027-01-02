@@ -3,6 +3,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -75,43 +76,6 @@ static bool alias_is_reserved_start(Str s)
     return false;
 }
 
-[[nodiscard]]
-static bool alias_is_word(enum Token tok)
-{
-    switch (tok) {
-    case T_O_PARAN:
-    case T_C_PARAN:
-    case T_SEMIC:
-    case T_PIPE:
-    case T_PIPE_AND:
-    case T_AMP:
-    case T_GT:
-    case T_LT:
-    case T_NEWLINE:
-    case T_AND_IF:
-    case T_OR_IF:
-    case T_DSEMI:
-    case T_SEMI_AND:
-    case T_DGREAT:
-    case T_DLESS:
-    case T_DLESSDASH:
-    case T_TLESS:
-    case T_GREATAND:
-    case T_LESSAND:
-    case T_ANDGREAT:
-    case T_ANDDGREAT:
-    case T_LESSGREAT:
-    case T_CLOBBER:
-    case T_IO_NUMBER:
-    case T_IO_NAME:
-    case T_ARITH:
-    case T_NONE:
-        return false;
-    default:
-        return true;
-    }
-}
-
 static void alias_expand_tokens(Alias_State* restrict st, Lexemes* restrict in, Str* active, size_t nactive,
                                 uint32_t line_override, bool use_override);
 
@@ -123,14 +87,14 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
             st->case_pattern = false;
             st->cmd_pos = true;
         }
-        else if (alias_is_word(tok) && !strcmp(s.value, "esac")) {
+        else if (lex_is_word(tok) && !strcmp(s.value, "esac")) {
             st->case_pattern = false;
             st->cmd_pos = false;
             --st->case_depth;
         }
         return;
     }
-    if (!alias_is_word(tok)) {
+    if (!lex_is_word(tok)) {
         alias_push(st, tok, s, line);
         st->next_is_alias = false;
         switch (tok) {
@@ -234,7 +198,7 @@ static void interpreter_aliases(Lexemes* restrict lexemes, Arena* restrict scrat
 {
     bool any = false; // most lines have no aliases: nothing to copy
     for (size_t i = 0; i < lexemes->count && !any; ++i) {
-        any = alias_is_word((enum Token)lexemes->ops[i]) && alias_check(lexemes->strs[i]).value;
+        any = lex_is_word((enum Token)lexemes->ops[i]) && alias_check(lexemes->strs[i]).value;
     }
     if (!any) {
         return;
@@ -295,35 +259,65 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
     return exec_run(parsed.root, shell, scratch);
 }
 
+bool interpreter_run_next(Shell* restrict shell, Script* restrict script, size_t base, int* restrict rv, Arena scratch)
+{
+    assert(shell); assert(script); assert(rv);
+
+    Str cmd;
+    if (!script_next(script, &cmd, &scratch) || script->unterminated) {
+        return false;
+    }
+
+    char* buffer = shell->input.buffer;
+    size_t pos = shell->input.pos;
+    size_t line_base = shell->line_base;
+    shell->input.buffer = cmd.value;
+    shell->input.pos = cmd.length;
+    shell->line_base = base + script->cmd_line - 1;
+    *rv = interpreter_run(shell, scratch);
+    shell->input.buffer = buffer;
+    shell->input.pos = pos;
+    shell->line_base = line_base;
+    return true;
+}
+
 int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)
 {
     Script script = script_init(source);
     size_t base = shell->lineno ? shell->lineno : 1; // $( ) on line 5: its first line is line 5
-    while (true) {
-        Arena cmd_scratch = scratch; // reset for each command
-        Str cmd;
-        if (!script_next(&script, &cmd, &cmd_scratch)) {
-            return EXIT_SUCCESS;
-        }
-        if (script.unterminated) {
-            tty_fprintln(stderr, "ncsh: unexpected end of file");
-            shell->status = 2;
-            return EXIT_SYNTAX_ERROR;
-        }
-
-        char* buffer = shell->input.buffer;
-        size_t pos = shell->input.pos;
-        shell->input.buffer = cmd.value;
-        shell->input.pos = cmd.length;
-        shell->line_base = base + script.cmd_line - 1;
-        int rv = interpreter_run(shell, cmd_scratch);
-        shell->input.buffer = buffer;
-        shell->input.pos = pos;
-
+    int rv;
+    while (interpreter_run_next(shell, &script, base, &rv, scratch)) {
         if (rv == EXIT_SUCCESS_END || rv == EXIT_FAILURE || rv == EXIT_SYNTAX_ERROR) {
             return rv;
         }
     }
+    if (script.unterminated) {
+        tty_fprintln(stderr, "ncsh: unexpected end of file");
+        shell->status = 2;
+        return EXIT_SYNTAX_ERROR;
+    }
+    return EXIT_SUCCESS;
+}
+
+/* subshell_run
+ * In the child of a substitution: run cmd, then exit with its status.
+ */
+[[noreturn]]
+static void subshell_run(Shell* restrict shell, Str cmd, Arena scratch)
+{
+    // no job control, no background jobs of the parent to report
+    shell->interactive = false;
+    shell->exit_requested = false;
+    jobs_clear(&shell->pcs);
+    // the source's length is its characters, without cmd's null terminator
+    Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
+    (void)interpreter_run_source(shell, source, scratch);
+    exec_exit_trap(shell, scratch);
+    fflush(stdout);
+    fflush(stderr);
+    coverage_dump();
+    exec_end_by_signal();
+    _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
 }
 
 Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* restrict scratch, int* restrict status)
@@ -353,21 +347,8 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
             dup2(fds[1], STDOUT_FILENO);
             close(fds[1]);
         }
-        // a subshell: no job control, no background jobs of the parent to report
-        shell->interactive = false;
-        jobs_clear(&shell->pcs);
-        shell->exit_requested = false;
         shell->opt.errexit = shell->opt.errexit && shell->shopt[SHOPT_INHERIT_ERREXIT]; // not by default, like bash
-        Arena child_scratch = *scratch;
-        // the source's length is its characters, without cmd's null terminator
-        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
-        (void)interpreter_run_source(shell, source, child_scratch);
-        exec_exit_trap(shell, child_scratch);
-        fflush(stdout);
-        fflush(stderr);
-        coverage_dump();
-        exec_end_by_signal();
-        _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
+        subshell_run(shell, cmd, *scratch);
     }
 
     close(fds[1]);
@@ -448,18 +429,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
             close(shell->procsub_fds[i]);
         }
         shell->procsub_count = 0;
-        shell->interactive = false;
-        shell->exit_requested = false;
-        jobs_clear(&shell->pcs);
-        Arena child_scratch = *scratch;
-        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
-        (void)interpreter_run_source(shell, source, child_scratch);
-        exec_exit_trap(shell, child_scratch);
-        fflush(stdout);
-        fflush(stderr);
-        coverage_dump();
-        exec_end_by_signal();
-        _exit(shell->status & 0xFF);
+        subshell_run(shell, cmd, *scratch);
     }
     close(child_end);
     shell->procsub_fds[shell->procsub_count] = shell_end;

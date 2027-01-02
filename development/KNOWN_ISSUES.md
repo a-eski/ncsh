@@ -28,6 +28,9 @@ Fix these before using ncsh as a login shell.
 
 - [x] `[[ ( ( ( ...` nested very deeply crashed, other commands had a limit of 200 levels that bash doesn't have. The limit
   is the size of the stack now (`stack.h`).
+- [ ] Ctrl-C doesn't stop a redirection that waits for the other end of a named pipe: `mkfifo p; echo x > p`, or
+  `read x < p`. The prompt is back when another process opens the pipe, bash returns at once. The handlers of the shell
+  use `SA_RESTART` (`signals.h`, `exec_trap.c`), so `open` starts again. Writing to a full pipe and reading do stop.
 
 ## 2. Wrong results without an error
 
@@ -49,6 +52,7 @@ Fix these before using ncsh as a login shell.
 - [x] `echo -e`, `-E` and `-ne` print the option.
 - [x] `${#x}` and `${x:1:1}` count bytes, not characters: `é` has length 2.
 - [x] `$(printf 'a\0b')` keeps the NUL byte.
+- [ ] `shift x` returns 2, bash 1. The message is the same.
 
 ## 3. Valid scripts that fail
 
@@ -69,6 +73,8 @@ Fix these before using ncsh as a login shell.
 - [x] Background jobs ignore a signal that the parent shell has a trap for (`exec_traps_child`).
 - [x] In scripts, Ctrl-C ended background jobs. Like in bash, they ignore `SIGINT` and `SIGQUIT` without job control.
 - [x] `exit` with stopped jobs exits without the "There are stopped jobs." warning.
+- [ ] `trap | cat` and `$(trap)` print nothing: a subshell forgets the traps before `trap` can print them. Bash prints
+  those of its parent, scripts use it to save and restore traps (`old=$(trap)`).
 
 ## 5. History and ncshrc
 
@@ -129,6 +135,17 @@ Fix these before using ncsh as a login shell.
 - [x] `{ (a); }` was a syntax error
 - [ ] `PROMPT_COMMAND`, `PS0`, `TIMEFORMAT`, `GLOBIGNORE`, `coproc`
 - [ ] Programmable completion (`complete`, `compgen`), which ncsh-bash has through bash
+
+## 8. Speed
+
+- [ ] A command that doesn't exist is looked for in `$PATH` twice: by the shell, then again by `execvp` in
+  `exec_replace`. On WSL with 60 directories of Windows in `$PATH` it takes 250 ms, bash 110 ms.
+
+## 9. Tests
+
+- [ ] The acceptance tests fail on WSL with the directories of Windows in `$PATH` (`lss 2> t4.txt` in `syntax.rb` takes
+  longer than `SLEEP_TIME`, see above). They pass without them:
+  `PATH=$(echo "$PATH" | tr : '\n' | grep -v '^/mnt/' | paste -sd:) ./acceptance_tests.sh`.
 
 ## Direction
 

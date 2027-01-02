@@ -12,6 +12,7 @@
 #include "../io/bestline.h"
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
+#include "builtin_options.h"
 #include "fc.h"
 
 [[nodiscard]]
@@ -138,9 +139,13 @@ static int fc_edit(Str editor, long first, long last, bool reverse, Shell* restr
         return status ? status : EXIT_FAILURE;
     }
     Str_Buffer text = {.arena = &scratch};
-    sbuf_read(&text, file);
+    bool read = sbuf_read(&text, file);
     fclose(file);
     unlink(path);
+    if (!read) {
+        tty_fprintln(stderr, "ncsh: fc: %s: can't be read", path);
+        return EXIT_FAILURE;
+    }
     return fc_rerun(sbuf_str(&text).value, stderr, shell, run, context, scratch);
 }
 
@@ -149,28 +154,20 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
 {
     bool list = false, numbers = true, reverse = false, again = false;
     Str editor = {0};
-    size_t i = 1;
-    for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1] && !fc_is_number(argv[i].value); ++i) {
-        if (estrcmp(argv[i], Str_Lit("--"))) {
-            ++i;
-            break;
+    Builtin_Options o = {.argv = argv, .argc = argc, .letters = "e:lnrs", .numbers = true, .next = 1};
+    for (char c; (c = builtin_options_next(&o));) {
+        if (c == 'e') {
+            editor = o.value;
         }
-        for (const char* c = argv[i].value + 1; *c; ++c) {
-            if (*c == 'e' && (c[1] || i + 1 < argc)) {
-                editor = c[1] ? Str_Get((char*)c + 1) : argv[++i];
-                break;
-            }
-            if (!strchr("lnrs", *c)) {
-                tty_fprintln(stderr, "ncsh: fc: -%c: %s", *c,
-                             *c == 'e' ? "option requires an argument" : "invalid option");
-                return 2;
-            }
-            list |= *c == 'l';
-            numbers &= *c != 'n';
-            reverse |= *c == 'r';
-            again |= *c == 's';
-        }
+        list |= c == 'l';
+        numbers &= c != 'n';
+        reverse |= c == 'r';
+        again |= c == 's';
     }
+    if (o.failed) {
+        return 2;
+    }
+    size_t i = o.next;
 
     long count = (long)bestlineHistoryCount();
     if (again || estrcmp(editor, Str_Lit("-"))) {

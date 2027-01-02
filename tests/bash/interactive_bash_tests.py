@@ -200,13 +200,18 @@ def finished_jobs(sh, _):
         check(f"stopped: {line}", str(out.count("Stopped")), "1")
         sh.drain()
 
+    def killed_stopped(command):
+        # bash sometimes prints - for the only job, when it was stopped before
+        out = re.sub(r"^\[1\][-+] +Terminated +", "[1] Terminated ", sh.output("kill %1; sleep 0.2"))
+        check(f"kill of a stopped job: {command}", out.rstrip(), f"[1] Terminated {command}")
+
     stop(b"sleep 2.5")
     lines("/bin/true")
     stop(b"fg")
     lines("bg", "[1]+ sleep 2.5 &")
     lines("sleep 2.2", "[1]+  Done  sleep 2.5")
     stop(b"sleep 9")
-    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 9")
+    killed_stopped("sleep 9")
     stop(b"f() { /bin/sleep 9 | cat; }; f")  # in a function
     check("the end of it", str(sh.output("kill %1; sleep 0.2").count("Terminated ")), "1")
     # runs again without bg or fg. kill of a stopped job does that for a moment too, before the job ends
@@ -215,7 +220,7 @@ def finished_jobs(sh, _):
     time.sleep(0.4)
     sh.key(26)
     sh.output("kill -CONT %1")
-    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 8")
+    killed_stopped("sleep 8")
     stop(b"sleep 9")
     sh.drain()
     os.write(sh.fd, b"fg\r")
@@ -258,7 +263,8 @@ def waited_jobs(sh, _):
     check("a trap interrupts wait",
           sh.output("trap 'echo usr' USR1; sleep 1 & (sleep 0.2; kill -USR1 $$) & wait; echo $?; trap - USR1"),
           "usr\n138\n")
-    sh.output("sleep 1.2")
+    # when the trap interrupts wait as the other job ends, bash can list that job as running forever
+    sh.output("disown -a")
     sh.drain()
     os.write(sh.fd, b"sleep 3 & wait\r")
     time.sleep(0.3)
@@ -430,12 +436,19 @@ def completion(sh, home):
     check("no processes are left", os.popen(f"pgrep -s {os.getsid(sh.pid)} -xc bash").read(), "2\n")
 
 
+def z_database(sh, _):
+    """NCSH_Z_MAX doesn't have to be exported."""
+    sh.output("NCSH_Z_MAX=2; set -u")
+    check("NCSH_Z_MAX", sh.output("z add /a; z add /b; z add /c; z count"), "currently: 2")
+    check("without NCSH_Z_MAX", sh.output("unset NCSH_Z_MAX; z add /d; z count"), "currently: 3")
+
+
 def main():
     warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
     tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
              (background_jobs, ""), (finished_jobs, ""), (waited_jobs, ""), (last_argument, ""),
              (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"),
-             (waited_jobs, "PROMPT_COMMAND='true'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""),
+             (waited_jobs, "PROMPT_COMMAND='true'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""), (z_database, ""),
              (prompt_status, "PROMPT_COMMAND='true'")]
     only = sys.argv[2:]
     with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting

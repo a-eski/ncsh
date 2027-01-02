@@ -108,3 +108,14 @@ void* arena_realloc__(Arena* restrict arena, uintptr_t count, uintptr_t size,
     memset(val, 0, count * size);
     return memcpy(val, old_ptr, old_count * size);
 }
+
+void* arena_grow__(Arena* restrict arena, const void* restrict items, size_t* restrict capacity, size_t size,
+                   size_t alignment)
+{
+    assert(arena); assert(capacity); assert(items || !*capacity);
+
+    size_t old = *capacity;
+    *capacity = old ? old * 2 : 8;
+    void* grown = arena_malloc__(arena, *capacity, size, alignment);
+    return old ? memcpy(grown, items, old * size) : grown;
+}

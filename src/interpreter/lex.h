@@ -72,6 +72,46 @@ enum Token {
     T_FALSE,    // false
 };
 
+/* lex_is_word
+ * Whether the lexeme is a word, not an operator. Numbers, assignments and reserved words are words too.
+ */
+[[nodiscard]]
+static inline bool lex_is_word(enum Token tok)
+{
+    switch (tok) {
+    case T_NONE:
+    case T_O_PARAN:
+    case T_C_PARAN:
+    case T_SEMIC:
+    case T_PIPE:
+    case T_PIPE_AND:
+    case T_AMP:
+    case T_GT:
+    case T_LT:
+    case T_NEWLINE:
+    case T_AND_IF:
+    case T_OR_IF:
+    case T_DSEMI:
+    case T_SEMI_AND:
+    case T_DGREAT:
+    case T_DLESS:
+    case T_DLESSDASH:
+    case T_TLESS:
+    case T_GREATAND:
+    case T_LESSAND:
+    case T_ANDGREAT:
+    case T_ANDDGREAT:
+    case T_LESSGREAT:
+    case T_CLOBBER:
+    case T_IO_NUMBER:
+    case T_IO_NAME:
+    case T_ARITH:
+        return false;
+    default:
+        return true;
+    }
+}
+
 /* Heredoc
  * The body of a here-document, in the order the << appear in the input.
  */

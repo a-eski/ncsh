@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../eskilib/chars.h"
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "printf.h"
@@ -48,47 +49,6 @@ static void pf_addc(Printf* restrict p, char c)
     pf_add(p, &c, 1);
 }
 
-[[nodiscard]]
-static int pf_hex(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-static void pf_utf8(Printf* restrict p, uint32_t cp)
-{
-    char b[4];
-    if (cp < 0x80) {
-        pf_addc(p, (char)cp);
-    }
-    else if (cp < 0x800) {
-        b[0] = (char)(0xC0 | (cp >> 6));
-        b[1] = (char)(0x80 | (cp & 0x3F));
-        pf_add(p, b, 2);
-    }
-    else if (cp < 0x10000) {
-        b[0] = (char)(0xE0 | (cp >> 12));
-        b[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        b[2] = (char)(0x80 | (cp & 0x3F));
-        pf_add(p, b, 3);
-    }
-    else if (cp < 0x110000) {
-        b[0] = (char)(0xF0 | (cp >> 18));
-        b[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        b[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        b[3] = (char)(0x80 | (cp & 0x3F));
-        pf_add(p, b, 4);
-    }
-}
-
 /* pf_escape
  * The backslash escape at s[0] (after the backslash). in_b: in a %b argument, where \0NNN is octal and \c stops.
  * Returns: characters used after the backslash.
@@ -119,7 +79,7 @@ static size_t pf_escape(Printf* restrict p, const char* restrict s, bool in_b)
         break;
     case 'x': {
         int v = 0, digits = 0, h;
-        while (digits < 2 && (h = pf_hex(s[1 + digits])) >= 0) {
+        while (digits < 2 && (h = char_hex_value(s[1 + digits])) >= 0) {
             v = v * 16 + h;
             ++digits;
         }
@@ -134,14 +94,15 @@ static size_t pf_escape(Printf* restrict p, const char* restrict s, bool in_b)
         int max = c == 'u' ? 4 : 8;
         uint32_t v = 0;
         int digits = 0, h;
-        while (digits < max && (h = pf_hex(s[1 + digits])) >= 0) {
+        while (digits < max && (h = char_hex_value(s[1 + digits])) >= 0) {
             v = v * 16 + (uint32_t)h;
             ++digits;
         }
         if (!digits) {
             break;
         }
-        pf_utf8(p, v);
+        char utf8[CHAR_UTF8_MAX];
+        pf_add(p, utf8, char_to_utf8(v, utf8));
         return 1 + (size_t)digits;
     }
     default:

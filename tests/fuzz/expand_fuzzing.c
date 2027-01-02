@@ -173,7 +173,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     shell.params = arena_malloc(&shell.arena, 2, Str);
     shell.params[0] = Str_Lit("p 1");
     shell.params[1] = Str_Lit("");
-    alias_add(*estrdup(&Str_Lit("ll=ls -l"), &shell.arena));
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"));
 
     Str line = {.value = arena_malloc(&scratch_arena, Size + 1, char), .length = Size + 1};
     memcpy(line.value, Data, Size);
@@ -189,7 +189,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
 
     vars_free(&shell);
     env_free(&shell);
-    alias_delete(); // the alias table lives in this run's arena
+    alias_delete(); // the table is static: nothing stays for the next run
     ARENA_TEST_TEARDOWN;
     SCRATCH_ARENA_TEST_TEARDOWN;
     return 0;
