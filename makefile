@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/hash.o obj/history.o obj/complete.o obj/complete_programs.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/exec_declare.o obj/exec_jobs.o obj/exec_read.o obj/exec_trap.o obj/cond.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/arith.o obj/parse.o obj/prompt.o obj/hash.o obj/history.o obj/complete.o obj/complete_programs.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
@@ -526,7 +526,7 @@ fuzz_ncsh_bash: $(bash_init_header)
 fnb:
 	make fuzz_ncsh_bash
 
-interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/hash.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/fc.c ./src/interpreter/glob.c ./src/interpreter/more.c ./src/interpreter/ps1.c ./src/interpreter/shopt.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
+interp_sources = ./src/arena.c ./src/interpreter/lex.c ./src/interpreter/scan.c ./src/io/bestline.c ./src/z/fzf.c ./src/z/z.c ./src/env.c ./src/hash.c ./src/alias.c ./src/conf.c ./src/vars.c ./src/io/prompt.c ./src/interpreter/parse.c ./src/interpreter/builtins.c ./src/interpreter/exec.c ./src/interpreter/exec_declare.c ./src/interpreter/exec_jobs.c ./src/interpreter/exec_read.c ./src/interpreter/exec_trap.c ./src/interpreter/cond.c ./src/interpreter/fc.c ./src/interpreter/glob.c ./src/interpreter/more.c ./src/interpreter/ps1.c ./src/interpreter/shopt.c ./src/interpreter/jobs.c ./src/interpreter/test.c ./src/interpreter/printf.c ./src/interpreter/word.c ./src/interpreter/arith.c ./src/interpreter/interpreter.c ./src/interpreter/script.c
 
 # Run variable/home/glob/alias expansion fuzzer
 fuzz_expand:
