@@ -19,8 +19,11 @@ typedef struct {
 
 void prompt_init();
 
+/* prompt_get
+ * Returns: the prompt with the user and the directory, as set. Without a value when there's no current directory.
+ */
+[[nodiscard]]
 Str prompt_get(Input* restrict input, Arena* restrict scratch);
 
-void prompt_set(bool show_user, enum Dir_Type dir_type);
 int prompt_dir_type_set(Str dir_type);
 int prompt_show_user_set(Str show_user);

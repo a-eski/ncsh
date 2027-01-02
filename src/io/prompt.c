@@ -8,113 +8,29 @@
 #include "../defines.h" // used for macros
 #include "prompt.h"
 
-#define USER_COLOR 147
-#define DIRECTORY_COLOR 10
-
 static Prompt_Data prompt_data;
 
-/* prompt_short_directory_get
- * gets a shortened version of the cwd, the last 2 directories in the cwd.
- * i.e. /home/alex/dir becomes /alex/dir
- * Returns: length of the shortened cwd
+/* prompt_short_directory
+ * The end of cwd: the last 2 directories when there are more (/alex/dir for /home/alex/dir), otherwise the last one.
  */
 [[nodiscard]]
-size_t prompt_short_directory_get(char* restrict cwd, char* restrict output)
+static char* prompt_short_directory(char* restrict cwd)
 {
-    assert(cwd);
-
-    size_t i = 1;
-    size_t last_slash_pos = 0;
-    size_t second_to_last_slash_pos = 0;
-
-    while (cwd[i] != '\n' && cwd[i] != '\0') {
-        if (cwd[i] == '/') {
-            second_to_last_slash_pos = last_slash_pos;
-            last_slash_pos = i + 1;
-        }
-        ++i;
+    char* last = strrchr(cwd, '/');
+    if (!last || last == cwd) {
+        return cwd;
     }
-
-    if (second_to_last_slash_pos != 0) { // has at least 3 slashes
-        memcpy(output, cwd + second_to_last_slash_pos - 1, i - second_to_last_slash_pos + 1);
-        output[i - second_to_last_slash_pos + 1] = '\0';
-        return i - second_to_last_slash_pos + 2; // null termination included in len
+    char* before = last - 1;
+    while (before > cwd && *before != '/') {
+        --before;
     }
-
-    if (last_slash_pos == 0) { // 1 slash at beginning of cwd
-        memcpy(output, cwd, i);
-        return i + 1;
-    }
-
-    memcpy(output, cwd + last_slash_pos - 1, i - last_slash_pos + 1); // has 2 slashes
-    return i - last_slash_pos + 2;
+    return before == cwd ? last : before;
 }
 
-[[nodiscard]]
-Str prompt_get_short_directory(Input* restrict input, Arena* restrict scratch)
-{
-    char cwd[PATH_MAX] = {0};
-    char directory[PATH_MAX] = {0};
-    if (!getcwd(cwd, sizeof(cwd))) {
-        return Str_Empty;
-    }
-
-    size_t dir_len = prompt_short_directory_get(cwd, directory);
-    assert(strlen(directory) + 1 == dir_len);
-
-    Str_Builder* sb = sb_new(scratch);
-    if (prompt_data.show_user) {
-        sb_add(&Str_Lit("\033[38;5;147m"), sb, scratch);
-        sb_add(input->user, sb, scratch);
-        sb_add(&Str_Lit(" "), sb, scratch);
-    }
-
-    sb_add(&Str_Lit("\033[92m"), sb, scratch);
-    sb_add(&Str(directory, dir_len), sb, scratch);
-    sb_add(&Str_Lit("\033[0m"), sb, scratch);
-    sb_add(&Str_Lit(NCSH_PROMPT_ENDING_STRING), sb, scratch);
-    return *sb_to_str(sb, scratch);
-}
-
-[[nodiscard]]
-Str prompt_get_directory(Input* restrict input, Arena* restrict scratch)
-{
-    char cwd[PATH_MAX] = {0};
-    if (!getcwd(cwd, sizeof(cwd))) {
-        return Str_Empty;
-    }
-
-    Str_Builder* sb = sb_new(scratch);
-    if (prompt_data.show_user) {
-        sb_add(&Str_Lit("\033[38;5;147m"), sb, scratch);
-        sb_add(input->user, sb, scratch);
-        sb_add(&Str_Lit(" "), sb, scratch);
-    }
-
-    sb_add(&Str_Lit("\033[92m"), sb, scratch);
-    sb_add(&Str_Get(cwd), sb, scratch);
-    sb_add(&Str_Lit("\033[0m"), sb, scratch);
-    sb_add(&Str_Lit(NCSH_PROMPT_ENDING_STRING), sb, scratch);
-    return *sb_to_str(sb, scratch);
-}
-
-[[nodiscard]]
-Str prompt_get_no_directory(Input* restrict input, Arena* restrict scratch)
-{
-    if (!prompt_data.show_user) {
-        return Str_Lit(NCSH_PROMPT_ENDING_STRING);
-    }
-
-    Str_Builder* sb = sb_new(scratch);
-    sb_add(&Str_Lit("\033[38;5;147m"), sb, scratch);
-    sb_add(input->user, sb, scratch);
-    sb_add(&Str_Lit("\033[0m"), sb, scratch);
-    sb_add(&Str_Lit(NCSH_PROMPT_ENDING_STRING), sb, scratch);
-    return *sb_to_str(sb, scratch);
-}
-
-
-void prompt_fish_directory_add(char* restrict cwd, Str_Builder* restrict sb, Arena* restrict scratch)
+/* prompt_fish_directory_add
+ * Add cwd with only the first character of each directory but the last one: /h/a/dir for /home/alex/dir.
+ */
+static void prompt_fish_directory_add(char* restrict cwd, Str_Builder* restrict sb, Arena* restrict scratch)
 {
     size_t n = strlen(cwd) + 1;
     size_t recent_slash = 0;
@@ -145,11 +61,13 @@ void prompt_fish_directory_add(char* restrict cwd, Str_Builder* restrict sb, Are
     }
 }
 
-[[nodiscard]]
-Str prompt_get_fish_directory(Input* restrict input, Arena* restrict scratch)
+Str prompt_get(Input* restrict input, Arena* restrict scratch)
 {
-    char cwd[PATH_MAX] = {0};
-    if (!getcwd(cwd, sizeof(cwd))) {
+    assert(input); assert(scratch);
+
+    bool show_directory = prompt_data.dir_type != DIR_NONE;
+    char cwd[PATH_MAX];
+    if (show_directory && !getcwd(cwd, sizeof(cwd))) {
         return Str_Empty;
     }
 
@@ -157,36 +75,20 @@ Str prompt_get_fish_directory(Input* restrict input, Arena* restrict scratch)
     if (prompt_data.show_user) {
         sb_add(&Str_Lit("\033[38;5;147m"), sb, scratch);
         sb_add(input->user, sb, scratch);
-        sb_add(&Str_Lit(" "), sb, scratch);
     }
-
-    sb_add(&Str_Lit("\033[92m"), sb, scratch);
-    prompt_fish_directory_add(cwd, sb, scratch);
-    sb_add(&Str_Lit("\033[0m"), sb, scratch);
+    if (show_directory) {
+        sb_add(prompt_data.show_user ? &Str_Lit(" \033[92m") : &Str_Lit("\033[92m"), sb, scratch);
+        switch (prompt_data.dir_type) {
+        case DIR_SHORT: sb_add(&Str_Get(prompt_short_directory(cwd)), sb, scratch); break;
+        case DIR_FISH: prompt_fish_directory_add(cwd, sb, scratch); break;
+        default: sb_add(&Str_Get(cwd), sb, scratch); break; // DIR_NORMAL
+        }
+    }
+    if (prompt_data.show_user || show_directory) {
+        sb_add(&Str_Lit("\033[0m"), sb, scratch);
+    }
     sb_add(&Str_Lit(NCSH_PROMPT_ENDING_STRING), sb, scratch);
     return *sb_to_str(sb, scratch);
-}
-
-/* prompt
- * Prints the prompt based on the current prompt compile-time settings.
- * Returns: the length of the prompt.
- */
-[[nodiscard]]
-Str prompt_get(Input* restrict input, Arena* restrict scratch)
-{
-    switch (prompt_data.dir_type) {
-        case DIR_SHORT:
-            return prompt_get_short_directory(input, scratch);
-        case DIR_NORMAL:
-            return prompt_get_directory(input, scratch);
-        case DIR_NONE:
-            return prompt_get_no_directory(input, scratch);
-        case DIR_FISH:
-            return prompt_get_fish_directory(input, scratch);
-        default:
-            unreachable();
-            return Str_Empty;
-    }
 }
 
 int prompt_dir_type_set(Str dir_type)
