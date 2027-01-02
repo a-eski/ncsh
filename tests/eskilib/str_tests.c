@@ -1165,8 +1165,7 @@ static Str sbuf_of_file(FILE* file, const char* before, Arena* restrict a)
     rewind(file);
     Str_Buffer b = {.arena = a};
     sbuf_add(&b, before, strlen(before));
-    sbuf_read(&b, file);
-    return sbuf_str(&b);
+    return sbuf_read(&b, file) ? sbuf_str(&b) : Str_Empty;
 }
 
 void sbuf_read_test()
@@ -1196,6 +1195,18 @@ void sbuf_read_after_add_test()
     EXACTLY(str, sbuf_of_file(file, "text ", &s));
     eassert(is(str, "text of the file\n"));
     EXACTLY_TEARDOWN;
+    fclose(file);
+}
+
+void sbuf_read_directory_test()
+{
+    FILE* file = fopen("/", "r"); // opens, but can't be read
+    eassert(file);
+    SCRATCH_ARENA_TEST_SETUP;
+    Str_Buffer b = {.arena = &s};
+    eassert(!sbuf_read(&b, file));
+    eassert(sbuf_str(&b).length == 1);
+    SCRATCH_ARENA_TEST_TEARDOWN;
     fclose(file);
 }
 
@@ -1310,6 +1321,7 @@ void str_tests()
     etest_run(sbuf_grows_test);
     etest_run(sbuf_read_test);
     etest_run(sbuf_read_after_add_test);
+    etest_run(sbuf_read_directory_test);
 
     etest_run(numtostr_test);
     etest_run(numtostr_long_double_test);

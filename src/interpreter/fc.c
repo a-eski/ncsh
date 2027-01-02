@@ -139,9 +139,13 @@ static int fc_edit(Str editor, long first, long last, bool reverse, Shell* restr
         return status ? status : EXIT_FAILURE;
     }
     Str_Buffer text = {.arena = &scratch};
-    sbuf_read(&text, file);
+    bool read = sbuf_read(&text, file);
     fclose(file);
     unlink(path);
+    if (!read) {
+        tty_fprintln(stderr, "ncsh: fc: %s: can't be read", path);
+        return EXIT_FAILURE;
+    }
     return fc_rerun(sbuf_str(&text).value, stderr, shell, run, context, scratch);
 }
 

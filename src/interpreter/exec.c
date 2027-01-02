@@ -1856,8 +1856,13 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
         return EXIT_FAILURE;
     }
     Str_Buffer text = {.arena = scratch};
-    sbuf_read(&text, f);
+    bool read = sbuf_read(&text, f);
+    int read_errno = errno;
     fclose(f);
+    if (!read) {
+        tty_fprintln(stderr, "ncsh: %s: %s", path, strerror(read_errno));
+        return EXIT_FAILURE;
+    }
 
     // arguments after the file are its positional parameters while it runs
     Params_Save saved = {0};

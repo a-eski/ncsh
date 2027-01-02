@@ -383,9 +383,10 @@ static void sbuf_add(Str_Buffer* restrict b, const char* restrict s, size_t n)
 
 /* sbuf_read
  * Add the rest of file.
+ * Returns: false when it can't be read, a directory for example, with the reason in errno.
  */
-[[maybe_unused]]
-static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
+[[nodiscard]] [[maybe_unused]]
+static bool sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
 {
     size_t n;
     do {
@@ -394,6 +395,7 @@ static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
         b->used += n;
     } while (n);
     b->value[b->used] = 0;
+    return !ferror(file);
 }
 
 /* sbuf_str

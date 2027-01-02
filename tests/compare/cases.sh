@@ -865,3 +865,5 @@ same 'for o in n O s u c; do mapfile -$o x a <<< 1; echo $?; mapfile -$o -1 a <<
 same 'f=1; unset -n f; echo "$? $f"; declare -n r=f; unset -n r; echo "$? $f [$r]"; declare -n q=f; readonly q; unset -n q; echo "$? $f"; unset -n nosuch; echo $?; unset -n -f f; echo $?'
 # a subscript with brackets in it
 same 'b=(1 2); declare "a[b[0]]=7" "a[b[1]]+=8"; declare -p a; f() { local "c[b[0]]=x"; echo ${!c[@]}; }; f; export "d]=1"; echo $?; declare "d[1=2"; echo $?'
+# source reads files, not directories
+same 'mkdir d; source d; echo $?; . ./d; echo $?; echo echo in > d/f; . d/f; echo $?'
