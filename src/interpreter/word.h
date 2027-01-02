@@ -106,13 +106,6 @@ bool word_attributes(Str name, Str* restrict value, Shell* restrict shell, Arena
 [[nodiscard]]
 bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_t* restrict out);
 
-/* word_braces
- * Brace expansion of the raw word: {a,b}c is ac bc, {1..3} is 1 2 3 (bash). The words are expanded afterwards.
- * Returns: the number of words in out (allocated in scratch), 1 when there's nothing to expand.
- */
-[[nodiscard]]
-size_t word_braces(Str word, Arena* restrict scratch, Str** restrict out);
-
 /* word_ifs
  * IFS, " \t\n" when it isn't set. Borrowed, like vars_str.
  */

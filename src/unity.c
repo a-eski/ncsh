@@ -37,6 +37,7 @@
 #include "interpreter/parse.c"
 #include "interpreter/script.c"
 #include "interpreter/word.c"
+#include "interpreter/brace.c"
 #include "interpreter/arith.c"
 
 #include "io/bestline.c"

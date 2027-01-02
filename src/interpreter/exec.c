@@ -41,6 +41,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
+#include "brace.h"
 #include "builtin_options.h"
 #include "builtins.h"
 #include "exec_internal.h"
@@ -161,7 +162,7 @@ static bool exec_expand_words(Shell* restrict sh, Str* restrict words, size_t co
             continue;
         }
         Str* braced;
-        size_t n = word_braces(words[i], scratch, &braced);
+        size_t n = brace_expand(words[i], scratch, &braced);
         for (size_t k = 0; k < n; ++k) {
             if (!word_expand(braced[k], WF_NONE, sh, scratch, out)) {
                 return false;
