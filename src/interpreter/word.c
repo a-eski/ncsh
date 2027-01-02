@@ -25,6 +25,7 @@
 #include <wchar.h>
 #include <wctype.h>
 
+#include "../eskilib/chars.h"
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
@@ -1789,43 +1790,6 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
     }
 }
 
-[[nodiscard]]
-static int word_hex_value(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-static void push_utf8(Wbuf* restrict out, uint32_t cp)
-{
-    if (cp < 0x80) {
-        wb_push(out, (char)cp, M_QUOTED);
-    }
-    else if (cp < 0x800) {
-        wb_push(out, (char)(0xC0 | (cp >> 6)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
-    else if (cp < 0x10000) {
-        wb_push(out, (char)(0xE0 | (cp >> 12)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
-    else if (cp < 0x110000) {
-        wb_push(out, (char)(0xF0 | (cp >> 18)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 12) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | ((cp >> 6) & 0x3F)), M_QUOTED);
-        wb_push(out, (char)(0x80 | (cp & 0x3F)), M_QUOTED);
-    }
-}
-
 /* expand_ansi_quote
  * $'...' (bash): w[i] is the '. Backslash escapes like C: \n \t \xHH \nnn \uHHHH \cX ...
  * A NUL ends the string, like bash. Returns: index after the closing '.
@@ -1876,7 +1840,7 @@ static size_t expand_ansi_quote(Wbuf* restrict out, const char* restrict w, size
             int max = c == 'x' ? 2 : (c == 'u' ? 4 : 8);
             int digits = 0;
             int h;
-            while (digits < max && j + 1 < end && (h = word_hex_value(w[j + 1])) >= 0) {
+            while (digits < max && j + 1 < end && (h = char_hex_value(w[j + 1])) >= 0) {
                 v = v * 16 + (uint32_t)h;
                 ++j;
                 ++digits;
@@ -1913,7 +1877,8 @@ static size_t expand_ansi_quote(Wbuf* restrict out, const char* restrict w, size
             continue;
         }
         if (code_point) {
-            push_utf8(out, v);
+            char utf8[CHAR_UTF8_MAX];
+            wb_push_n(out, utf8, char_to_utf8(v, utf8), M_QUOTED);
         }
         else {
             wb_push(out, (char)v, M_QUOTED);
