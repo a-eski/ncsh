@@ -336,6 +336,27 @@ int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)
     return EXIT_SUCCESS;
 }
 
+/* subshell_run
+ * In the child of a substitution: run cmd, then exit with its status.
+ */
+[[noreturn]]
+static void subshell_run(Shell* restrict shell, Str cmd, Arena scratch)
+{
+    // no job control, no background jobs of the parent to report
+    shell->interactive = false;
+    shell->exit_requested = false;
+    jobs_clear(&shell->pcs);
+    // the source's length is its characters, without cmd's null terminator
+    Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
+    (void)interpreter_run_source(shell, source, scratch);
+    exec_exit_trap(shell, scratch);
+    fflush(stdout);
+    fflush(stderr);
+    coverage_dump();
+    exec_end_by_signal();
+    _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
+}
+
 Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* restrict scratch, int* restrict status)
 {
     *status = EXIT_FAILURE;
@@ -363,21 +384,8 @@ Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* rest
             dup2(fds[1], STDOUT_FILENO);
             close(fds[1]);
         }
-        // a subshell: no job control, no background jobs of the parent to report
-        shell->interactive = false;
-        jobs_clear(&shell->pcs);
-        shell->exit_requested = false;
         shell->opt.errexit = shell->opt.errexit && shell->shopt[SHOPT_INHERIT_ERREXIT]; // not by default, like bash
-        Arena child_scratch = *scratch;
-        // the source's length is its characters, without cmd's null terminator
-        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
-        (void)interpreter_run_source(shell, source, child_scratch);
-        exec_exit_trap(shell, child_scratch);
-        fflush(stdout);
-        fflush(stderr);
-        coverage_dump();
-        exec_end_by_signal();
-        _exit(shell->status & 0xFF); // not exit: atexit handlers belong to the parent shell
+        subshell_run(shell, cmd, *scratch);
     }
 
     close(fds[1]);
@@ -458,18 +466,7 @@ Str interpreter_process_substitution(Shell* restrict shell, Str cmd, bool output
             close(shell->procsub_fds[i]);
         }
         shell->procsub_count = 0;
-        shell->interactive = false;
-        shell->exit_requested = false;
-        jobs_clear(&shell->pcs);
-        Arena child_scratch = *scratch;
-        Str source = {.value = cmd.value, .length = cmd.length ? cmd.length - 1 : 0};
-        (void)interpreter_run_source(shell, source, child_scratch);
-        exec_exit_trap(shell, child_scratch);
-        fflush(stdout);
-        fflush(stderr);
-        coverage_dump();
-        exec_end_by_signal();
-        _exit(shell->status & 0xFF);
+        subshell_run(shell, cmd, *scratch);
     }
     close(child_end);
     shell->procsub_fds[shell->procsub_count] = shell_end;
