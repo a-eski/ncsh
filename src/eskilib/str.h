@@ -26,45 +26,50 @@
     {                                                                                                                  \
         .value = (str), .length = (len)                                                                                \
     }
-#define Str_Get(str)                                                                                                   \
-    (Str)                                                                                                              \
-    {                                                                                                                  \
-        .value = (str), .length = (strlen(str) + 1)                                                                    \
-    }
+/* Str_Get
+ * A Str of a char*. An array of one, so that it has an address: &Str_Get(text).
+ */
+#define Str_Get(str) (*(Str[1]){estrof(str)})
+
+/* Str_Init
+ * Str_Lit for the initializer of a static table of strings.
+ */
+#define Str_Init(str) {.length = sizeof(str), .value = (str)}
 
 typedef struct {
     size_t length;
     char* value;
 } Str;
 
+/* estrof
+ * Use Str_Get.
+ */
+enodiscard static inline Str estrof(char* v)
+{
+    return (Str){.length = strlen(v) + 1, .value = v};
+}
+
 /* estrcmp
  * A simple wrapper for memcmp that checks if lengths match before calling memcmp.
+ * Nothing is equal to a Str without a value, not even another one.
  */
 enodiscard static inline bool estrcmp(Str v, Str v2)
 {
-    if (v.length != v2.length || !v.length) {
+    if (v.length != v2.length || !v.length || !v.value || !v2.value) {
         return false;
     }
 
-    return !v.value || !memcmp(v.value, v2.value, v.length);
+    return !memcmp(v.value, v2.value, v.length);
 }
 
 enodiscard static inline bool estrcmp_a(char* restrict str, size_t str_len, char* restrict str_two, size_t str_two_len)
 {
-    if (str_len != str_two_len || !str_len) {
-        return false;
-    }
-
-    return !str || !memcmp(str, str_two, str_len);
+    return estrcmp((Str){.value = str, .length = str_len}, (Str){.value = str_two, .length = str_two_len});
 }
 
 enodiscard static inline bool estrcmp_s(Str v, char* restrict v2, size_t v2_len)
 {
-    if (v.length != v2_len || !v.length) {
-        return false;
-    }
-
-    return !v.value || !memcmp(v.value, v2, v.length);
+    return estrcmp(v, (Str){.value = v2, .length = v2_len});
 }
 
 /* estrsplit
@@ -165,7 +170,7 @@ enodiscard static inline ssize_t estridx(Str* v, char c)
  */
 enodiscard static inline char** estrtoarr(Str* strs, size_t n, Arena* restrict a)
 {
-    char** buffer = arena_malloc(a, n, char*);
+    char** buffer = arena_malloc(a, n + 1, char*); // and the null
     size_t i;
     for (i = 0; i < n; ++i) {
         buffer[i] = strs[i].value;
@@ -174,47 +179,70 @@ enodiscard static inline char** estrtoarr(Str* strs, size_t n, Arena* restrict a
     return buffer;
 }
 
+/* estrtrim
+ * Remove the blanks at the end, in place.
+ */
 static inline void estrtrim(Str* v)
 {
-    if (v->length <= 2) {
-        return;
+    while (v->length > 1 && v->value[v->length - 2] == ' ') {
+        v->value[--v->length - 1] = '\0';
     }
+}
 
-    size_t i = v->length - 2;
-    while (i > 0 && v->value[i] == ' ') {
-        v->value[i--] = '\0';
+/* estrndup
+ * A null-terminated copy in the arena of n characters. For a part of a string: a Str always has its null terminator.
+ */
+enodiscard static inline Str estrndup(const char* restrict v, size_t n, Arena* restrict a)
+{
+    char* copy = arena_malloc(a, n + 1, char);
+    if (n) {
+        memcpy(copy, v, n);
     }
-    v->length = i + 2;
-
-    assert(v->value[v->length - 1] == '\0');
+    return (Str){.value = copy, .length = n + 1};
 }
 
 enodiscard static inline Str* estrnew(char* v, Arena* restrict a)
 {
     Str* rv = arena_malloc(a, 1, Str);
-    rv->length = strlen(v) + 1;
-    rv->value = arena_malloc(a, rv->length, char);
-    memcpy(rv->value, v, rv->length - 1);
+    *rv = estrndup(v, strlen(v), a);
     return rv;
 }
 
+/* estrdup
+ * A copy in the arena. Of a Str without a value: an empty string.
+ */
 enodiscard static inline Str* estrdup(Str* v, Arena* restrict a)
 {
     Str* rv = arena_malloc(a, 1, Str);
-    rv->value = arena_malloc(a, v->length, char);
-    memcpy(rv->value, v->value, v->length - 1);
-    rv->length = v->length;
-
-    assert(rv->value[rv->length - 1] == '\0');
-
+    *rv = estrndup(v->value, v->length ? v->length - 1 : 0, a);
     return rv;
+}
+
+/* estrown
+ * A copy on the heap, the caller frees its value.
+ */
+enodiscard static inline Str estrown(Str v)
+{
+    size_t n = v.length ? v.length - 1 : 0;
+    char* copy = heap_malloc(n + 1, char);
+    if (n) {
+        memcpy(copy, v.value, n);
+    }
+    return (Str){.value = copy, .length = n + 1};
+}
+
+/* estrorder
+ * For qsort of an array of Str: the order of strcmp.
+ */
+enodiscard static inline int estrorder(const void* v, const void* v2)
+{
+    assert(v); assert(v2);
+    return strcmp(((const Str*)v)->value, ((const Str*)v2)->value);
 }
 
 static inline void estrset(Str* restrict out, Str* restrict in, Arena* restrict a)
 {
-    out->value = arena_malloc(a, in->length, char);
-    memcpy(out->value, in->value, in->length - 1);
-    out->length = in->length;
+    *out = estrndup(in->value, in->length ? in->length - 1 : 0, a);
 }
 
 typedef struct Str_Builder {
@@ -273,78 +301,128 @@ enodiscard static inline Str* sb_to_str(Str_Builder* restrict sb, Arena* restric
     return rv;
 }
 
-enodiscard static inline Str* sb_to_joined_str(Str_Builder* restrict sb, char joiner, Arena* restrict a)
-{
-    if (!sb->n) { // empty, like the contents of '' (sb->n - 1 below would underflow)
-        Str* empty = arena_malloc(a, 1, Str);
-        empty->value = arena_malloc(a, 1, char);
-        empty->length = 1;
-        return empty;
-    }
-
-    size_t n = 0;
-    for (size_t i = 0; i < sb->n; ++i) {
-        n += sb->strs[i].length - 1;
-    }
-    ++n;
-
-    Str* rv = arena_malloc(a, 1, Str);
-    rv->value = arena_malloc(a, n, char);
-    size_t pos = 0;
-    for (size_t i = 0; i < sb->n - 1; ++i) {
-        memcpy(rv->value + pos, sb->strs[i].value, sb->strs[i].length - 1);
-        pos += sb->strs[i].length;
-        rv->value[pos - 1] = joiner;
-    }
-    memcpy(rv->value + pos, sb->strs[sb->n - 1].value, sb->strs[sb->n - 1].length - 1);
-    pos += sb->strs[sb->n - 1].length;
-    rv->value[pos - 1] = '\0';
-    rv->length = pos;
-
-    return rv;
-}
-
 /* estrsjoin
- *  Join n strings into a new one allocated in the arena and separated by the joiner character.
+ * Join n strings into a new one allocated in the arena, with the joiner character between them. Like estrjoin for any
+ * number of them, empty ones are joined as well.
  */
 enodiscard static inline Str* estrsjoin(Str* v, size_t n, char joiner, Arena* restrict a)
 {
-    assert(v); assert(n); assert(a);
-    if (!v || !n || !v->length) {
-        return NULL;
-    }
+    assert(v || !n); assert(a);
 
-    if (n == 2) {
-        return estrjoin(&v[0], &v[1], joiner, a);
-    }
-
-    Str_Builder* sb = sb_new(a);
-
+    size_t length = n ? n : 1; // the joiners and the null terminator
     for (size_t i = 0; i < n; ++i) {
-        sb_add(&v[i], sb, a);
+        length += v[i].length ? v[i].length - 1 : 0;
     }
 
-    Str* str = sb_to_joined_str(sb, joiner, a);
-
-    assert(strlen(str->value) + 1 == str->length);
-    assert(str->value[str->length - 1] == '\0');
+    Str* str = arena_malloc(a, 1, Str);
+    *str = (Str){.value = arena_malloc(a, length, char), .length = length};
+    char* end = str->value;
+    for (size_t i = 0; i < n; ++i) {
+        if (i) {
+            *end++ = joiner;
+        }
+        if (v[i].length > 1) {
+            memcpy(end, v[i].value, v[i].length - 1);
+            end += v[i].length - 1;
+        }
+    }
+    assert(end + 1 == str->value + length);
 
     return str;
+}
+
+enodiscard static inline Str* sb_to_joined_str(Str_Builder* restrict sb, char joiner, Arena* restrict a)
+{
+    return estrsjoin(sb->strs, sb->n, joiner, a);
+}
+
+/* Str_Buffer
+ * Text that grows while it's added to: {.arena = arena} is an empty one.
+ */
+typedef struct {
+    char* value; // NULL until something is added, then null-terminated
+    size_t used; // without the null terminator, unlike the length of a Str
+    size_t capacity;
+    Arena* arena;
+} Str_Buffer;
+
+/* sbuf_reserve
+ * Make room for n more characters and the null terminator.
+ */
+[[maybe_unused]]
+static void sbuf_reserve(Str_Buffer* restrict b, size_t n)
+{
+    assert(b); assert(b->arena);
+    size_t needed = b->used + n + 1;
+    if (needed <= b->capacity) {
+        return;
+    }
+    size_t capacity = b->capacity ? b->capacity * 2 : 128;
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    char* grown = arena_malloc(b->arena, capacity, char);
+    if (b->used) {
+        memcpy(grown, b->value, b->used);
+    }
+    b->value = grown;
+    b->capacity = capacity;
+}
+
+/* sbuf_add
+ * Add the n characters at s.
+ */
+[[maybe_unused]]
+static void sbuf_add(Str_Buffer* restrict b, const char* restrict s, size_t n)
+{
+    sbuf_reserve(b, n);
+    memcpy(b->value + b->used, s, n);
+    b->used += n;
+    b->value[b->used] = 0;
+}
+
+/* sbuf_read
+ * Add the rest of file.
+ */
+[[maybe_unused]]
+static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
+{
+    size_t n;
+    do {
+        sbuf_reserve(b, 4095);
+        n = fread(b->value + b->used, 1, b->capacity - b->used - 1, file);
+        b->used += n;
+    } while (n);
+    b->value[b->used] = 0;
+}
+
+/* sbuf_str
+ * The text, not a copy: it's valid until something is added.
+ */
+enodiscard static inline Str sbuf_str(const Str_Buffer* restrict b)
+{
+    return b->value ? (Str){.value = b->value, .length = b->used + 1} : Str_Lit("");
 }
 
 // start with non decimal numbers
 // TODO: work on a solution for parsing out integers
 // TODO: work on a solution for checking then parsing out decimals
+
+/* estrisnum
+ * Digits only, they can have a - before them.
+ */
 enodiscard static inline bool estrisnum(Str s)
 {
     if (s.length < 2) {
         return false;
     }
 
-    if (s.value[0] != '-' && !(s.value[0] >= '0' && s.value[0] <= '9'))
+    size_t first = s.value[0] == '-' ? 1 : 0;
+    if (first + 1 == s.length) { // only a -
         return false;
+    }
 
-    for (size_t i = 1; i < s.length - 1; ++i) {
+    for (size_t i = first; i < s.length - 1; ++i) {
         if (!(s.value[i] >= '0' && s.value[i] <= '9')) {
             return false;
         }
@@ -418,13 +496,22 @@ enodiscard static inline Num estrtonum(Str s)
     return (Num){.type = N_INT, .value.i = (int)(is_negative ? -rv : rv)};
 }
 
+/* estrnum
+ * An integer as text.
+ */
+enodiscard static inline Str estrnum(long long n, Arena* restrict a)
+{
+    char text[32];
+    return estrndup(text, (size_t)snprintf(text, sizeof(text), "%lld", n), a);
+}
+
 enodiscard static inline Str* numtostr(Num n, Arena* restrict arena)
 {
-    char s[20];
+    char s[320]; // a double can have 309 digits before the point
     if (n.type == N_DBL)
-        sprintf(s, "%f", n.value.d);
+        snprintf(s, sizeof(s), "%f", n.value.d);
     else
-        sprintf(s, "%d", n.value.i);
+        snprintf(s, sizeof(s), "%d", n.value.i);
     return estrnew(s, arena);
 }
 

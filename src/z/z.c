@@ -5,7 +5,6 @@
 #endif                  /* ifndef _DEFAULT_SOURCE */
 
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <linux/limits.h>
 #include <stdlib.h>
@@ -262,7 +261,7 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
 
     if (!file || feof(file) || ferror(file)) {
         tty_perror("z: z database file could not be found or opened");
-        tty_writeln(Z_CREATING_DB_FILE_MESSAGE, sizeof(Z_CREATING_DB_FILE_MESSAGE) - 1);
+        tty_fprintln(stderr, "%s", Z_CREATING_DB_FILE_MESSAGE);
 
         file = fopen(db->database_file, "wb");
 
@@ -273,7 +272,7 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
             }
         }
         else {
-            tty_writeln(Z_CREATED_DB_FILE, sizeof(Z_CREATED_DB_FILE) - 1);
+            tty_fprintln(stderr, "%s", Z_CREATED_DB_FILE);
         }
 
         if (file) {
@@ -290,12 +289,12 @@ enum z_Result z_read(z_Database* restrict db, Arena* restrict arena)
         return Z_SUCCESS;
     }
     if (!number_of_entries) {
-        tty_writeln(Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fprintln(stderr, "%s", Z_NO_COUNT_HEADER);
         fclose(file);
         return Z_SUCCESS;
     }
     else if (!bytes_read || ferror(file) || feof(file)) {
-        tty_writeln(Z_NO_COUNT_HEADER, sizeof(Z_NO_COUNT_HEADER) - 1);
+        tty_fprintln(stderr, "%s", Z_NO_COUNT_HEADER);
         fclose(file);
         return Z_SUCCESS;
     }
@@ -373,23 +372,19 @@ enum z_Result z_database_add(Str* restrict path, char* restrict cwd, size_t cwd_
 
 enum z_Result z_database_file_set([[maybe_unused]] Str* restrict config_file, z_Database* restrict db, Arena* restrict arena)
 {
-    constexpr size_t z_db_file_len = sizeof(Z_DATABASE_FILE);
 #if defined(Z_TEST) || defined(NCSH_IN_PLACE)
-    db->database_file = arena_malloc(arena, z_db_file_len, char);
-    memcpy(db->database_file, Z_DATABASE_FILE, z_db_file_len);
+    db->database_file = estrnew(Z_DATABASE_FILE, arena)->value;
     return Z_SUCCESS;
 #else
     if (!config_file->value || !config_file->length) {
         return Z_NULL_REFERENCE;
     }
 
-    if (config_file->length + z_db_file_len > NCSH_MAX_INPUT) {
+    if (config_file->length + sizeof(Z_DATABASE_FILE) > NCSH_MAX_INPUT) {
         return Z_FILE_LENGTH_TOO_LARGE;
     }
 
-    db->database_file = arena_malloc(arena, config_file->length + z_db_file_len, char);
-    memcpy(db->database_file, config_file->value, config_file->length);
-    memcpy(db->database_file + config_file->length - 1, Z_DATABASE_FILE, z_db_file_len);
+    db->database_file = estrcat(config_file, &Str_Lit(Z_DATABASE_FILE), arena)->value;
 
 #ifdef Z_DEBUG
     tty_println("db->database_file :%s", db->database_file);
@@ -412,65 +407,6 @@ enum z_Result z_init(Str* restrict config_file, z_Database* restrict db, Arena* 
     }
 
     return z_read(db, arena);
-}
-
-[[nodiscard]]
-bool z_is_dir(struct dirent* restrict dir)
-{
-#ifdef _DIRENT_HAVE_D_TYPE
-    if (dir->d_type != DT_UNKNOWN) {
-        return dir->d_type == DT_DIR;
-    }
-#endif /* ifdef _DIRENT_HAVE_D_TYPE */
-
-    struct stat sb;
-    return !stat(dir->d_name, &sb) && S_ISDIR(sb.st_mode);
-}
-
-enum z_Result z_directory_match_exists(Str* restrict target, char* restrict cwd, Str* restrict output,
-                                       Arena* restrict scratch)
-{
-    assert(target); assert(cwd); assert(target->length > 0);
-
-    struct dirent* dir;
-    DIR* current_dir = opendir(cwd);
-    if (!current_dir) {
-        tty_perror("z: could not open directory");
-        return Z_FAILURE;
-    }
-
-    size_t dir_len;
-    while ((dir = readdir(current_dir))) {
-        if (dir->d_name[0] == '\0' && dir->d_type) {
-            continue;
-        }
-
-#ifdef _DIRENT_HAVE_D_RECLEN
-        dir_len = dir->d_reclen + 1;
-#else
-        dir_len = strlen(dir->d_name) + 1;
-#endif /* _DIRENT_HAVE_D_RECLEN */
-
-        if (z_is_dir(dir) && estrcmp_s(*target, dir->d_name, dir_len)) {
-            output->value = arena_malloc(scratch, dir_len, char);
-            output->length = dir_len;
-            memcpy(output->value, dir->d_name, dir_len);
-
-            if ((closedir(current_dir)) == EOF) {
-                tty_perror("z: could not close directory");
-                return Z_FAILURE;
-            }
-
-            return Z_SUCCESS;
-        }
-    }
-
-    if ((closedir(current_dir)) == EOF) {
-        tty_perror("z: could not close directory");
-        return Z_FAILURE;
-    }
-
-    return Z_MATCH_NOT_FOUND;
 }
 
 [[nodiscard]]
@@ -538,25 +474,7 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
     }
 
     size_t cwd_length = strlen(cwd) + 1;
-    Str subdir = {0};
     z_Directory* match = z_match_find(target, cwd, cwd_length, db, &scratch);
-
-    // a subdirectory of cwd matching target exactly wins unless the database has a match
-    if (z_directory_match_exists(target, cwd, &subdir, &scratch) == Z_SUCCESS) {
-#ifdef Z_DEBUG
-        tty_println("dir matches %s", subdir.value);
-#endif /* ifdef Z_DEBUG */
-
-        if (!match) {
-            if (!z_is_accessible_dir(subdir.value)) {
-                tty_perror("z: couldn't change directory (3)");
-                return Z_FAILURE;
-            }
-            z_database_add(&subdir, cwd, cwd_length, db, arena);
-            *output = subdir;
-            return Z_SUCCESS;
-        }
-    }
 
     if (match && match->path.value) {
         // try the match first, if that doesn't work try target

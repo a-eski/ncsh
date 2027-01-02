@@ -173,7 +173,7 @@ void conf_process(FILE* restrict file, Shell* shell)
         }
         // Aliasing (6 because 'ALIAS aliased=alias')
         else if (buffer_length > 7 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
-            alias_add(Str(buffer + 6, (size_t)(buffer_length - 6)), &shell->arena);
+            alias_add(Str(buffer + 6, (size_t)(buffer_length - 6)));
         }
 
         memset(buffer, '\0', (size_t)read_length);

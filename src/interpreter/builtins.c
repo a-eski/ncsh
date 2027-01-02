@@ -16,7 +16,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/limits.h>
-#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +26,8 @@
 
 #include "builtins.h"
 #include "exec.h"
+#include "jobs.h"
+#include "printf.h"
 #include "word.h"
 #include "../alias.h"
 #include "../arena.h"
@@ -40,35 +41,10 @@
 #include "../io/bestline.h"
 
 /* External values */
-extern jmp_buf env_jmp_buf;      // from main.c, used on unrecoverable failures
 extern int vm_output_fd; // from exec.c, used as fd for writing to stdout
 
 /* Shared builtins data and functions */
 static long unsigned int builtins_disabled_state = 0;
-
-/*static int builtins_write(int fd, char* buf, size_t len)
-{
-    int bytes_written = tty_dwrite(fd, buf, len);
-    if (bytes_written == EOF && errno == EPIPE) {
-        return EOF;
-    }
-    else if (bytes_written == EOF) {
-        longjmp(env_jmp_buf, FAILURE_BUILTIN_WRITE);
-    }
-    return bytes_written;
-}*/
-
-static int builtins_writeln(int fd, char* buf, size_t len)
-{
-    int bytes_written = tty_dwriteln(fd, buf, len);
-    if (bytes_written == EOF && errno == EPIPE) {
-        return EOF;
-    }
-    else if (bytes_written == EOF) {
-        longjmp(env_jmp_buf, FAILURE_BUILTIN_WRITE);
-    }
-    return bytes_written;
-}
 
 /* Forward Declarations */
 #define Z "z" // the base command, changes directory
@@ -107,8 +83,7 @@ static int builtins_unalias(Str* restrict strs);
 static int builtins_exit(Str* restrict strs);
 
 #define NCSH_ECHO "echo"
-#define NCSH_ECHO_NO_NEWLINE "-n"
-static int builtins_echo(Str* restrict strs);
+static int builtins_echo(Str* restrict strs, bool escapes, Arena* restrict scratch);
 
 #define NCSH_HELP "help"
 static int builtins_help(Str* restrict strs);
@@ -189,11 +164,14 @@ static const Builtin builtins[] = {
     {.flag = BF_EXIT, .str.length = sizeof(NCSH_EXIT), .str.value = NCSH_EXIT, .func = &builtins_exit},
     {.flag = BF_EXIT, .str.length = sizeof(NCSH_QUIT), .str.value = NCSH_QUIT, .func = &builtins_exit},
     {.flag = BF_EXIT, .str.length = sizeof(NCSH_Q), .str.value = NCSH_Q, .func = &builtins_exit},
-    {.flag = BF_ECHO, .str.length = sizeof(NCSH_ECHO), .str.value = NCSH_ECHO, .func = &builtins_echo},
+    {.flag = BF_ECHO, .str.length = sizeof(NCSH_ECHO), .str.value = NCSH_ECHO},
     {.flag = BF_HELP, .str.length = sizeof(NCSH_HELP), .str.value = NCSH_HELP, .func = &builtins_help},
     {.flag = BF_CD, .str.length = sizeof(NCSH_CD), .str.value = NCSH_CD, .func = &builtins_cd},
     {.flag = BF_PWD, .str.length = sizeof(NCSH_PWD), .str.value = NCSH_PWD, .func = &builtins_pwd},
-    {.flag = BF_VERSION, .str.length = sizeof(NCSH_VERSION_CMD), .str.value = NCSH_VERSION_CMD, .func = &builtins_version},
+    {.flag = BF_VERSION,
+     .str.length = sizeof(NCSH_VERSION_CMD),
+     .str.value = NCSH_VERSION_CMD,
+     .func = &builtins_version},
     {.flag = BF_UNALIAS, .str.length = sizeof(NCSH_UNALIAS), .str.value = NCSH_UNALIAS, .func = &builtins_unalias},
     {.flag = BF_TRUE, .str.length = sizeof(NCSH_TRUE), .str.value = NCSH_TRUE, .func = &builtins_true},
     {.flag = BF_FALSE, .str.length = sizeof(NCSH_FALSE), .str.value = NCSH_FALSE, .func = &builtins_false},
@@ -266,7 +244,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
         }
     }
 
-    if (builtins_writeln(vm_output_fd, Z_COMMAND_NOT_FOUND, sizeof(Z_COMMAND_NOT_FOUND) - 1) == -1) {
+    if (tty_dwriteln(vm_output_fd, Z_COMMAND_NOT_FOUND, sizeof(Z_COMMAND_NOT_FOUND) - 1) == -1) {
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
@@ -289,7 +267,7 @@ static int builtins_history(Str* restrict strs)
     // skip first position since we know it is 'history'
     Str* args = strs + 1;
     if (!args || !args->value) {
-        if (builtins_writeln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
+        if (tty_dwriteln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
                            sizeof(HISTORY_COMMAND_NOT_FOUND) - 1) == -1) {
             return EXIT_FAILURE;
         }
@@ -319,7 +297,7 @@ static int builtins_history(Str* restrict strs)
         }
     }
 
-    if (builtins_writeln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
+    if (tty_dwriteln(vm_output_fd, HISTORY_COMMAND_NOT_FOUND,
                        sizeof(HISTORY_COMMAND_NOT_FOUND) - 1) == -1) {
         return EXIT_FAILURE;
     }
@@ -341,13 +319,13 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
     Str* args = strs + 1;
     if (!args->value || (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT)) && !args[1].value) ||
         (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT_)) && !args[1].value)) {
-        alias_print(vm_output_fd);
+        alias_print();
         return EXIT_SUCCESS;
     }
 
     // ncsh's own forms: alias add NAME COMMAND, alias rm NAME, alias delete
     if (estrcmp(*args, Str_Lit(NCSH_ALIAS_ADD)) && args[1].value && args[2].value) {
-        alias_set(args[1], args[2], arena);
+        alias_set(args[1], args[2]);
         return EXIT_SUCCESS;
     }
     if ((estrcmp(*args, Str_Lit(NCSH_ALIAS_RM)) || estrcmp(*args, Str_Lit(NCSH_ALIAS_REMOVE))) && args[1].value) {
@@ -364,7 +342,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
     for (; args->value; ++args) {
         char* eq = strchr(args->value, '=');
         if (!eq) {
-            if (!alias_print_one(vm_output_fd, *args)) {
+            if (!alias_print_one(*args)) {
                 tty_fprintln(stderr, "ncsh: alias: %s: not found", args->value);
                 status = EXIT_FAILURE;
             }
@@ -376,10 +354,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
             status = EXIT_FAILURE;
             continue;
         }
-        char* name = arena_malloc(arena, name_len + 1, char);
-        memcpy(name, args->value, name_len);
-        Str value = {.value = eq + 1, .length = args->length - name_len - 1};
-        alias_set((Str){.value = name, .length = name_len + 1}, value, arena);
+        alias_set(estrndup(args->value, name_len, arena), Str_Get(eq + 1));
     }
     return status;
 }
@@ -419,53 +394,64 @@ static int builtins_exit([[maybe_unused]] Str* strs)
     return EXIT_SUCCESS_END;
 }
 
+/* echo_option
+ * -n, -e, -E, or several of them in one argument. Anything else is text. Returns: whether it's an option.
+ */
 [[nodiscard]]
-static int builtins_echo(Str* restrict strs)
+static bool echo_option(const char* restrict arg, bool* restrict newline, bool* restrict escapes)
+{
+    if (arg[0] != '-' || !arg[1] || arg[1 + strspn(arg + 1, "neE")]) {
+        return false;
+    }
+    for (const char* c = arg + 1; *c; ++c) {
+        if (*c == 'n') {
+            *newline = false;
+        }
+        else {
+            *escapes = *c == 'e';
+        }
+    }
+    return true;
+}
+
+/* builtins_echo
+ * echo [-neE] [ARGS...]: -n leaves out the newline, -e expands backslash escapes, -E doesn't. escapes: the default
+ * (shopt xpg_echo).
+ */
+[[nodiscard]]
+static int builtins_echo(Str* restrict strs, bool escapes, Arena* restrict scratch)
 {
     assert(strs && *strs->value);
-    if (fcntl(vm_output_fd, F_GETFD) == -1) { // echo a >&-: like bash, a write error
+    Str* args = strs + 1;
+    bool newline = true;
+    while (args->value && echo_option(args->value, &newline, &escapes)) {
+        ++args;
+    }
+
+    size_t len = 1;
+    for (Str* arg = args; arg->value; ++arg) {
+        len += arg->length; // with the space after it
+    }
+    char* out = arena_malloc(scratch, len + 1, char);
+    size_t n = 0;
+    bool stop = false; // \c ends the output
+    for (Str* arg = args; arg->value && !stop; ++arg) {
+        if (arg != args) {
+            out[n++] = ' ';
+        }
+        n += escapes ? printf_echo_escapes(out + n, *arg, &stop, scratch) : arg->length - 1;
+        if (!escapes) {
+            memcpy(out + n - (arg->length - 1), arg->value, arg->length - 1);
+        }
+    }
+    if (newline && !stop) {
+        out[n++] = '\n';
+    }
+
+    if (tty_dwrite(vm_output_fd, out, n) == EOF) {
         tty_fprintln(stderr, "ncsh: echo: write error: %s", strerror(errno));
         return EXIT_FAILURE;
     }
-    Str* args = strs + 1;
-    if (!args || !args->value) {
-        tty_dsend(vm_output_fd, &tcaps.newline); // not stdout: echo a | cat writes to the pipe
-        return EXIT_SUCCESS;
-    }
-
-    bool echo_add_newline = true;
-    // process options for echo
-    while (args && args->value) {
-        if (estrcmp(*args, Str_Lit(NCSH_ECHO_NO_NEWLINE))) {
-            echo_add_newline = false;
-            break;
-        }
-        ++args;
-    }
-
-    // send output for echo
-    args = !echo_add_newline ? args + 1 : strs + 1;
-    Str* prev = NULL;
-    while (args && args->value) {
-        prev = args;
-        if (!prev) {
-            break;
-        }
-        ++args;
-        if (!args || !args->value) {
-            break;
-        }
-
-        tty_dprint(vm_output_fd, "%s ", prev->value);
-    }
-    if (prev) {
-        tty_dwrite(vm_output_fd, prev->value, prev->length - 1);
-    }
-
-    if (echo_add_newline) {
-        tty_dsend(vm_output_fd, &tcaps.newline); // not stdout: echo a | cat writes to the pipe
-    }
-
     return EXIT_SUCCESS;
 }
 
@@ -511,14 +497,14 @@ static int builtins_echo(Str* restrict strs)
 
 #define HELP_WRITE(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
-    if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
+    if (tty_dwriteln(vm_output_fd, str, str##_len) == -1) {                                                          \
         tty_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     }
 
 #define HELP_WRITELN(str)                                                                                                \
     constexpr size_t str##_len = sizeof(str) - 1;                                                                      \
-    if (builtins_writeln(vm_output_fd, str, str##_len) == -1) {                                                          \
+    if (tty_dwriteln(vm_output_fd, str, str##_len) == -1) {                                                          \
         tty_perror(NCSH_ERROR_STDOUT);                                                                           \
         return EXIT_FAILURE;                                                                                           \
     } \
@@ -529,7 +515,7 @@ static int builtins_echo(Str* restrict strs)
 static int builtins_help([[maybe_unused]] Str* restrict strs)
 {
     constexpr size_t len = sizeof(NCSH_TITLE) - 1;
-    if (builtins_writeln(vm_output_fd, NCSH_TITLE, len) == -1) {
+    if (tty_dwriteln(vm_output_fd, NCSH_TITLE, len) == -1) {
         tty_perror(NCSH_ERROR_STDOUT);
         return EXIT_FAILURE;
     }
@@ -569,13 +555,43 @@ static int builtins_help([[maybe_unused]] Str* restrict strs)
 
 #define NCSH_COULD_NOT_CD "ncsh cd: could not change directory."
 
+/* cwd_changed
+ * After a command that can change the directory: keep PWD and OLDPWD right. old is the directory before it.
+ */
+static void cwd_changed(const char* restrict old)
+{
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)) || !strcmp(cwd, old)) {
+        return;
+    }
+    setenv("OLDPWD", old, 1);
+    setenv("PWD", cwd, 1);
+}
+
+int builtins_cd_dir(Str dir)
+{
+    Str argv[] = {Str_Lit(NCSH_CD), Str_Lit("--"), dir, {0}};
+    return builtins_cd(argv);
+}
+
 [[nodiscard]]
 static int builtins_cd(Str* restrict strs)
 {
     assert(strs && strs->value);
 
     // cd: $HOME, cd -: $OLDPWD (and print it), cd DIR. PWD and OLDPWD are updated, like other shells.
+    // -P and -L are accepted: PWD is always the physical directory, like with -P
     Str* args = strs + 1;
+    while (args->value && args->value[0] == '-' && args->value[1] && !args->value[1 + strspn(args->value + 1, "PLe")]) {
+        ++args;
+    }
+    if (args->value && estrcmp(*args, Str_Lit("--"))) {
+        ++args;
+    }
+    else if (args->value && args->value[0] == '-' && args->value[1]) {
+        tty_fprintln(stderr, "ncsh: cd: %s: invalid option", args->value);
+        return 2;
+    }
     const char* dir = args->value;
     bool print = false;
     if (!dir) {
@@ -585,7 +601,7 @@ static int builtins_cd(Str* restrict strs)
             return EXIT_FAILURE;
         }
     }
-    else if (!strcmp(dir, "-")) {
+    else if (estrcmp(*args, Str_Lit("-"))) {
         dir = getenv("OLDPWD");
         if (!dir) {
             tty_fprintln(stderr, "ncsh: cd: OLDPWD not set");
@@ -607,7 +623,7 @@ static int builtins_cd(Str* restrict strs)
     if (getcwd(cwd, sizeof(cwd))) {
         setenv("PWD", cwd, 1);
         if (print) {
-            tty_dprint(vm_output_fd, "%s\n", cwd);
+            tty_print("%s\n", cwd);
         }
     }
     return EXIT_SUCCESS;
@@ -633,8 +649,7 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
 [[nodiscard]]
 static int builtins_version([[maybe_unused]] Str* restrict strs)
 {
-    builtins_writeln(vm_output_fd, NCSH_TITLE, sizeof(NCSH_TITLE) - 1);
-    return EXIT_SUCCESS;
+    return tty_dwriteln(vm_output_fd, NCSH_TITLE, sizeof(NCSH_TITLE) - 1) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 [[nodiscard]]
@@ -711,7 +726,7 @@ static int builtins_disable(Str* restrict strs)
         return EXIT_SUCCESS;
     }
 
-    builtins_writeln(vm_output_fd, DISABLE_BUILTIN_NOT_FOUND, sizeof(DISABLE_BUILTIN_NOT_FOUND) - 1);
+    tty_dwriteln(vm_output_fd, DISABLE_BUILTIN_NOT_FOUND, sizeof(DISABLE_BUILTIN_NOT_FOUND) - 1);
     return EXIT_SUCCESS;
 }
 
@@ -754,7 +769,7 @@ static int builtins_enable(Str* restrict strs)
         }
     }
 
-    if (builtins_writeln(vm_output_fd, ENABLE_OPTION_NOT_SUPPORTED,
+    if (tty_dwriteln(vm_output_fd, ENABLE_OPTION_NOT_SUPPORTED,
                        sizeof(ENABLE_OPTION_NOT_SUPPORTED) - 1) == -1) {
         return EXIT_FAILURE;
     }
@@ -777,7 +792,7 @@ static int builtins_prompt(Str* restrict strs)
     if (!args || !args->value ||
             estrcmp(*args, Str_Lit("--help")) ||
             estrcmp(*args, Str_Lit("-h"))) {
-        if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+        if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                        sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
             return EXIT_FAILURE;
         }
@@ -788,7 +803,7 @@ static int builtins_prompt(Str* restrict strs)
         if (estrcmp(*args, Str_Lit(NCSH_PROMPT_TYPE)) || estrcmp(*args, Str_Lit(NCSH_PROMPT_TYPE_SHORT))) {
             ++args;
             if (!args || !args->value) {
-                if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+                if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                                sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -796,7 +811,7 @@ static int builtins_prompt(Str* restrict strs)
             }
 
             if (prompt_dir_type_set(*args) != EXIT_SUCCESS) {
-                if (builtins_writeln(vm_output_fd, PROMPT_TYPE_OPTION_NOT_SUPPORTED,
+                if (tty_dwriteln(vm_output_fd, PROMPT_TYPE_OPTION_NOT_SUPPORTED,
                                sizeof(PROMPT_TYPE_OPTION_NOT_SUPPORTED) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -807,7 +822,7 @@ static int builtins_prompt(Str* restrict strs)
         if (estrcmp(*args, Str_Lit(NCSH_PROMPT_USER)) || estrcmp(*args, Str_Lit(NCSH_PROMPT_USER_SHORT))) {
             ++args;
             if (!args || !args->value) {
-                if (builtins_writeln(vm_output_fd, PROMPT_OPTION_NONE,
+                if (tty_dwriteln(vm_output_fd, PROMPT_OPTION_NONE,
                                sizeof(PROMPT_OPTION_NONE) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -815,7 +830,7 @@ static int builtins_prompt(Str* restrict strs)
             }
 
             if (prompt_show_user_set(*args) != EXIT_SUCCESS) {
-                if (builtins_writeln(vm_output_fd, PROMPT_USER_OPTION_NOT_SUPPORTED,
+                if (tty_dwriteln(vm_output_fd, PROMPT_USER_OPTION_NOT_SUPPORTED,
                                sizeof(PROMPT_USER_OPTION_NOT_SUPPORTED) - 1) == -1) {
                     return EXIT_FAILURE;
                 }
@@ -924,11 +939,15 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
     // unset [-v] NAME...: variables, unset -f NAME...: functions
     Str* args = strs + 1;
     bool functions = false;
+    bool references = false; // unset -n: the reference itself, not the variable it refers to
     while (args->value && args->value[0] == '-' && args->value[1]) {
-        if (!strcmp(args->value, "-f")) {
+        if (estrcmp(*args, Str_Lit("-f"))) {
             functions = true;
         }
-        else if (strcmp(args->value, "-v")) {
+        else if (estrcmp(*args, Str_Lit("-n"))) {
+            references = true;
+        }
+        else if (!estrcmp(*args, Str_Lit("-v"))) {
             tty_fprintln(stderr, "ncsh: unset: %s: invalid option", args->value);
             return 2;
         }
@@ -941,30 +960,24 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
             exec_unset_function(shell, *args);
             continue;
         }
+        Var* reference = references ? vars_slot(shell->vars, *args) : NULL;
+        if (reference && reference->attrs.nameref && !reference->readonly) {
+            var_clear(reference);
+            continue;
+        }
         char* bracket = strchr(args->value, '[');
         size_t len = args->length - 1;
         if (bracket && len > 2 && args->value[len - 1] == ']') { // unset 'a[i]': one element
-            Str name = {.value = args->value, .length = (size_t)(bracket - args->value) + 1};
-            char name_buf[256];
-            if (name.length > sizeof(name_buf)) {
-                status = EXIT_FAILURE;
-                continue;
-            }
-            memcpy(name_buf, name.value, name.length - 1);
-            name_buf[name.length - 1] = 0;
-            name.value = name_buf;
-            Str sub = {.value = bracket + 1, .length = len - (size_t)(bracket - args->value) - 1};
-            char* sub_buf = arena_malloc(scratch, sub.length, char);
-            memcpy(sub_buf, sub.value, sub.length - 1);
-            sub_buf[sub.length - 1] = 0;
-            sub.value = sub_buf;
+            size_t name_len = (size_t)(bracket - args->value);
+            Str name = estrndup(args->value, name_len, scratch);
+            Str sub = estrndup(bracket + 1, len - name_len - 2, scratch);
             Var* var = vars_get(shell->vars, name);
             if (var && var->readonly) {
                 tty_fprintln(stderr, "ncsh: unset: %s: cannot unset: readonly variable", name.value);
                 status = EXIT_FAILURE;
                 continue;
             }
-            if (!strcmp(sub.value, "@") || !strcmp(sub.value, "*")) {
+            if (estrcmp(sub, Str_Lit("@")) || estrcmp(sub, Str_Lit("*"))) {
                 (void)vars_unset(shell, name);
                 continue;
             }
@@ -1003,10 +1016,6 @@ static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* rest
     return status;
 }
 
-/* builtins_check_and_run
- * Checks current command against builtins, and if matches runs the builtin.
- */
-[[nodiscard]]
 /* builtins_exit_status
  * The status exit uses: its argument, or the status of the last command.
  * A non-numeric argument is an error, and like bash the shell still exits, with status 2.
@@ -1045,16 +1054,19 @@ static bool builtins_is_exit(Str cmd)
  * The options set can change: set -e, set -o errexit, set +e ...
  */
 typedef struct {
-    const char* name;
+    Str name;
     char letter; // 0 when there's only the long name
     size_t offset;
 } Set_Option;
 
 static const Set_Option set_options[] = {
-    {"allexport", 'a', offsetof(Shell, opt.allexport)}, {"errexit", 'e', offsetof(Shell, opt.errexit)},
-    {"noclobber", 'C', offsetof(Shell, opt.noclobber)}, {"noglob", 'f', offsetof(Shell, opt.noglob)},
-    {"nounset", 'u', offsetof(Shell, opt.nounset)},     {"pipefail", 0, offsetof(Shell, opt.pipefail)},
-    {"xtrace", 'x', offsetof(Shell, opt.xtrace)},
+    {Str_Init("allexport"), 'a', offsetof(Shell, opt.allexport)},
+    {Str_Init("errexit"), 'e', offsetof(Shell, opt.errexit)},
+    {Str_Init("noclobber"), 'C', offsetof(Shell, opt.noclobber)},
+    {Str_Init("noglob"), 'f', offsetof(Shell, opt.noglob)},
+    {Str_Init("nounset"), 'u', offsetof(Shell, opt.nounset)},
+    {Str_Init("pipefail"), 0, offsetof(Shell, opt.pipefail)},
+    {Str_Init("xtrace"), 'x', offsetof(Shell, opt.xtrace)},
 };
 
 [[nodiscard]]
@@ -1068,12 +1080,50 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
     for (size_t i = 0; i < sizeof(set_options) / sizeof(set_options[0]); ++i) {
         bool on = *set_option_flag(shell, &set_options[i]);
         if (as_commands) {
-            tty_dprint(vm_output_fd, "set %co %s\n", on ? '-' : '+', set_options[i].name);
+            tty_print("set %co %s\n", on ? '-' : '+', set_options[i].name.value);
         }
         else {
-            tty_dprint(vm_output_fd, "%-15s\t%s\n", set_options[i].name, on ? "on" : "off");
+            tty_print("%-15s\t%s\n", set_options[i].name.value, on ? "on" : "off");
         }
     }
+}
+
+Str builtins_option_name(size_t i)
+{
+    return i < sizeof(set_options) / sizeof(set_options[0]) ? set_options[i].name : Str_Empty;
+}
+
+bool builtins_get_option(Shell* restrict shell, Str name, bool* restrict on)
+{
+    for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+        if (estrcmp(name, set_options[k].name)) {
+            *on = *set_option_flag(shell, &set_options[k]);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool builtins_set_option(Shell* restrict shell, Str name, bool on)
+{
+    for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+        if (estrcmp(name, set_options[k].name)) {
+            *set_option_flag(shell, &set_options[k]) = on;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool builtins_set_letter(Shell* restrict shell, char letter, bool on)
+{
+    for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
+        if (set_options[k].letter && set_options[k].letter == letter) {
+            *set_option_flag(shell, &set_options[k]) = on;
+            return true;
+        }
+    }
+    return false;
 }
 
 /* builtins_set
@@ -1084,30 +1134,31 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
 static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     if (argc < 2) {
-        for (size_t k = 0; k < shell->vars->capacity; ++k) {
-            Var_Entry* entry = shell->vars->slots[k];
-            if (!entry || entry->var.type == V_EMPTY) {
+        for (size_t k = 0; k < shell->vars->table.count; ++k) {
+            const char* name = shell->vars->table.keys[k].value;
+            Var* var = vars_at(shell->vars, k);
+            if (var->type == V_EMPTY) {
                 continue;
             }
-            Var* var = &entry->var;
             if (var->type == V_ASSOC) { // name=([key]="value" )
-                Assoc* m = var->val.m;
-                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
-                for (size_t e = 0; e < m->count; ++e) {
-                    tty_dprint(vm_output_fd, "[%s]=\"%s\" ", m->keys[e].value, m->vals[e].value);
+                Hash* table = &var->val.m->table;
+                Str* vals = table->values;
+                tty_print("%s=(", name);
+                for (size_t e = 0; e < table->count; ++e) {
+                    tty_print("[%s]=\"%s\" ", table->keys[e].value, vals[e].value);
                 }
-                tty_dprint(vm_output_fd, ")\n");
+                tty_print(")\n");
             }
             else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
                 Array* arr = var->val.a;
-                tty_dprint(vm_output_fd, "%s=(", entry->name.value);
+                tty_print("%s=(", name);
                 for (size_t e = 0; e < arr->count; ++e) {
-                    tty_dprint(vm_output_fd, "%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
+                    tty_print("%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
                 }
-                tty_dprint(vm_output_fd, ")\n");
+                tty_print(")\n");
             }
             else {
-                tty_dprint(vm_output_fd, "%s=%s\n", entry->name.value, var->val.s.value);
+                tty_print("%s=%s\n", name, var->val.s.value);
             }
         }
         return EXIT_SUCCESS;
@@ -1117,12 +1168,12 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
     bool params = false; // the rest of the arguments replace the positional parameters
     while (i < argc) {
         const char* a = argv[i].value;
-        if (!strcmp(a, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             params = true;
             break;
         }
-        if (!strcmp(a, "-")) { // like bash: the rest are parameters, -x is turned off
+        if (estrcmp(argv[i], Str_Lit("-"))) { // like bash: the rest are parameters, -x is turned off
             shell->opt.xtrace = false;
             ++i;
             params = true;
@@ -1133,35 +1184,20 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
             break;
         }
         bool on = a[0] == '-';
-        if (a[1] == 'o' && !a[2]) { // -o NAME
-            if (i + 1 >= argc) {
-                builtins_set_print_options(shell, !on);
-                return EXIT_SUCCESS;
-            }
-            const char* name = argv[++i].value;
-            bool found = false;
-            for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
-                if (!strcmp(name, set_options[k].name)) {
-                    *set_option_flag(shell, &set_options[k]) = on;
-                    found = true;
-                }
-            }
-            if (!found) {
-                tty_fprintln(stderr, "ncsh: set: %s: invalid option name", name);
-                return 2;
-            }
-            ++i;
-            continue;
-        }
         for (const char* c = a + 1; *c; ++c) {
-            bool found = false;
-            for (size_t k = 0; k < sizeof(set_options) / sizeof(set_options[0]); ++k) {
-                if (set_options[k].letter && set_options[k].letter == *c) {
-                    *set_option_flag(shell, &set_options[k]) = on;
-                    found = true;
+            if (*c == 'o') { // -o NAME, also with others: set -euo pipefail
+                if (i + 1 >= argc) {
+                    builtins_set_print_options(shell, !on);
+                    continue;
                 }
+                Str name = argv[++i];
+                if (!builtins_set_option(shell, name, on)) {
+                    tty_fprintln(stderr, "ncsh: set: %s: invalid option name", name.value);
+                    return 2;
+                }
+                continue;
             }
-            if (!found) {
+            if (!builtins_set_letter(shell, *c, on)) {
                 tty_fprintln(stderr, "ncsh: set: %c%c: invalid option", a[0], *c);
                 return 2;
             }
@@ -1173,7 +1209,8 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
     }
 
     size_t count = argc > i ? argc - i : 0;
-    // one block for the list and the text it points to. Freed by the next set --, or when the function it ran in returns
+    // one block for the list and the text it points to. Freed by the next set --, or when the function it ran in
+    // returns
     Str* new_params = NULL;
     if (count) {
         size_t text_len = 0;
@@ -1192,6 +1229,7 @@ static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
     shell->params_owned = new_params;
     shell->params = new_params;
     shell->params_count = count;
+    shell->params_set = true;
     return EXIT_SUCCESS;
 }
 
@@ -1210,6 +1248,9 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
         n = (size_t)strtoul(argv[1].value, NULL, 10);
     }
     if (n > shell->params_count) {
+        if (shell->shopt[SHOPT_SHIFT_VERBOSE]) {
+            tty_fprintln(stderr, "ncsh: shift: %zu: shift count out of range", n);
+        }
         return EXIT_FAILURE;
     }
     shell->params += n;
@@ -1219,13 +1260,15 @@ static int builtins_shift(Str* restrict argv, size_t argc, Shell* restrict shell
 
 #define BUILTINS_INTERACTIVE_ONLY_MESSAGE "ncsh: %s: only available in interactive mode"
 
-static const char* builtins_extra[] = {Z, NCSH_HISTORY, NCSH_ALIAS, "set", "shift", NCSH_UNSET};
+static const Str builtins_extra[] = {
+    Str_Init(Z), Str_Init(NCSH_HISTORY), Str_Init(NCSH_ALIAS), Str_Init("set"), Str_Init("shift"), Str_Init(NCSH_UNSET),
+};
 
 const char* builtins_name(size_t i)
 {
     constexpr size_t extra_count = sizeof(builtins_extra) / sizeof(builtins_extra[0]);
     if (i < extra_count) {
-        return builtins_extra[i];
+        return builtins_extra[i].value;
     }
     return i - extra_count < builtins_count ? builtins[i - extra_count].str.value : NULL;
 }
@@ -1239,7 +1282,7 @@ bool builtins_is(Str name)
         return !(builtins_disabled_state & BF_EXIT);
     }
     for (size_t i = 0; i < sizeof(builtins_extra) / sizeof(builtins_extra[0]); ++i) {
-        if (!strcmp(name.value, builtins_extra[i])) {
+        if (estrcmp(name, builtins_extra[i])) {
             if ((i == 1 && builtins_disabled_state & BF_HISTORY) || (i == 2 && builtins_disabled_state & BF_ALIAS) ||
                 (i == 5 && builtins_disabled_state & BF_UNSET)) {
                 return false;
@@ -1264,6 +1307,10 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (builtins_is_exit(argv[0])) {
+        if (jobs_warn_stopped(shell)) {
+            *status = EXIT_FAILURE;
+            return true;
+        }
         *status = builtins_exit_status(argv, argc, shell);
         shell->status = *status;
         shell->exit_requested = true;
@@ -1276,7 +1323,12 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
             *status = EXIT_FAILURE;
             return true;
         }
+        char old[PATH_MAX];
+        bool has_old = getcwd(old, sizeof(old)) != NULL;
         *status = builtins_z(&shell->z_db, argv, &shell->arena, scratch);
+        if (has_old) {
+            cwd_changed(old);
+        }
         return true;
     }
 
@@ -1291,7 +1343,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
     }
 
     if (estrcmp(argv[0], Str_Lit(NCSH_ALIAS))) {
-        *status = builtins_alias(argv, &shell->arena);
+        *status = builtins_alias(argv, scratch);
         return true;
     }
 
@@ -1307,6 +1359,11 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
 
     if (estrcmp(argv[0], Str_Lit(NCSH_UNSET))) {
         *status = builtins_unset(argv, shell, scratch);
+        return true;
+    }
+
+    if (estrcmp(argv[0], Str_Lit(NCSH_ECHO))) {
+        *status = builtins_echo(argv, shell->shopt[SHOPT_XPG_ECHO], scratch);
         return true;
     }
 

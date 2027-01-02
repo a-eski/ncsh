@@ -14,6 +14,8 @@ def for_expansion_test(row)
   row += 1
   @tty.assert_row(row, 'src/env.c')
   row += 1
+  @tty.assert_row(row, 'src/hash.c')
+  row += 1
   @tty.assert_row(row, 'src/main.c')
   row += 1
   @tty.assert_row(row, 'src/unity.c')
@@ -35,6 +37,8 @@ def for_expansion_ending_semic_test(row)
   @tty.assert_row(row, 'src/conf.c')
   row += 1
   @tty.assert_row(row, 'src/env.c')
+  row += 1
+  @tty.assert_row(row, 'src/hash.c')
   row += 1
   @tty.assert_row(row, 'src/main.c')
   row += 1

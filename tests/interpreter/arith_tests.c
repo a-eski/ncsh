@@ -43,6 +43,7 @@ static bool var_is(Shell* shell, const char* name, const char* expected)
 
 #define ARITH_TEST_TEARDOWN                                                                                            \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
     ARENA_TEST_TEARDOWN
 
 void arith_basic_test()
@@ -180,9 +181,9 @@ void arith_variable_expression_test()
 {
     ARITH_TEST_SETUP;
 
-    vars_set_str(&shell, Str_Lit("e"), Str_Lit("1 + 2"));
+    (void)vars_set_str(&shell, Str_Lit("e"), Str_Lit("1 + 2"));
     eassert(arith_is(&shell, "e * 2", 6)); // (1 + 2) * 2
-    vars_set_str(&shell, Str_Lit("self"), Str_Lit("self"));
+    (void)vars_set_str(&shell, Str_Lit("self"), Str_Lit("self"));
     int64_t v;
     eassert(!arith(&shell, "self", &v)); // recursion is limited, not a stack overflow
 

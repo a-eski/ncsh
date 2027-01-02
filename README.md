@@ -166,11 +166,16 @@ ncsh -c 'echo hello; ls | wc -l'   # run commands
 ncsh script.sh                     # run a script file
 ncsh < script.sh                   # run a script from stdin
 ./script.sh                        # scripts starting with #!/usr/local/bin/ncsh (or wherever ncsh is installed)
+ncsh -l                            # login shell: reads /etc/profile and ~/.profile, then ncshrc
+ncsh -ic 'my_alias'                # run commands with ncshrc loaded
 ```
+
+Options can be combined (`ncsh -euo pipefail -c ...`): `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, and the
+letters of `set`. See `ncsh --help`.
 
 * The exit status is the status of the last command, or the value passed to `exit`.
 * A syntax error stops the script with status 2. Commands that can't be found exit with 127.
-* Noninteractive mode doesn't load the rc file, history, or the z database, and has no job control, like other shells running a script.
+* Noninteractive mode doesn't load the rc file (unless `-i`), history, or the z database, and has no job control, like other shells running a script.
 * `ncsh script.sh a b` and `ncsh -c 'echo $1' name a` set `$0`, `$1` ... `$#`, `$@`; `set --` and `shift` change them.
 * Words are expanded like bash: quotes, `$VAR`, `${VAR:-default}` and the other `${}` forms, `$(command)`,
   `$((1 + 2))`, field splitting and globbing. Differences that are left are tracked in [BASH_PARITY.md](BASH_PARITY.md).
@@ -189,7 +194,15 @@ ncsh < script.sh                   # run a script from stdin
 * Associative arrays (`declare -A`), `mapfile`/`readarray`, and process substitution (`<(cmd)`, `>(cmd)`) work like
   bash.
 
-Known limitations: extglob, and quoted parts of a `[[ =~ ]]` regex (see [BASH_PARITY.md](BASH_PARITY.md)), and the bugs in
+* `read` has bash's `-a -d -n -N -p -r -s -t -u`, and `declare` has `-a -A -f -F -g -i -l -n -p -r -u -x`.
+
+* For use as a login shell: `select`, `time`, `shopt` (extglob, globstar, nullglob, dotglob, autocd and others), `umask`,
+  `ulimit`, `getopts`, `let`, `hash`, `pushd`/`popd`/`dirs`, `fc`, `times`, `suspend`, `logout`, `wait -n`, `|&`, `{fd}>`,
+  `export -f`, `${x@Q}` and the other `@` forms work like bash.
+
+* `PS1` and `PS2` set the prompt, with bash's escapes: `PS1='\u@\h:\w\$ '` in ncshrc. Without `PS1` it's ncsh's own.
+
+Known limitations: see [BASH_PARITY.md](BASH_PARITY.md), and the bugs in
 [development/KNOWN_ISSUES.md](development/KNOWN_ISSUES.md).
 
 Math moved to bash syntax: `$((1 + 1))`. `$(...)` is command substitution, like other shells.

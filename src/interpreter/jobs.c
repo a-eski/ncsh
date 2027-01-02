@@ -11,8 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include "../ttyio/ttyio.h"
+#include "../arena.h"
 #include "jobs.h"
 
 static const struct {
@@ -61,36 +63,34 @@ const char* signal_name(int sig)
 void signal_list(FILE* restrict out)
 {
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
-        fprintf(out, "%2d) SIG%s%s", signals[i].number, signals[i].name, (i + 1) % 5 ? "\t" : "\n");
+        tty_fprint(out, "%2d) SIG%s%s", signals[i].number, signals[i].name, (i + 1) % 5 ? "\t" : "\n");
     }
-    fputc('\n', out);
+    tty_fprint(out, "\n");
 }
 
 /* Jobs */
 
 size_t jobs_count(Processes* restrict pcs)
 {
-    size_t n = 0;
-    for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        n += pcs->jobs[i].number != 0;
-    }
-    return n;
+    return pcs->count;
 }
 
 void jobs_clear(Processes* restrict pcs)
 {
-    for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        pcs->jobs[i].number = 0;
+    for (size_t i = 0; i < pcs->count; ++i) {
+        free(pcs->jobs[i]);
     }
-    pcs->current = pcs->previous = 0;
+    free(pcs->jobs);
+    free(pcs->finished);
+    *pcs = (Processes){0};
 }
 
 [[nodiscard]]
 static Job* jobs_by_number(Processes* restrict pcs, int number)
 {
-    for (size_t i = 0; number && i < NCSH_MAX_PROCESSES; ++i) {
-        if (pcs->jobs[i].number == number) {
-            return &pcs->jobs[i];
+    for (size_t i = 0; number && i < pcs->count; ++i) {
+        if (pcs->jobs[i]->number == number) {
+            return pcs->jobs[i];
         }
     }
     return NULL;
@@ -99,34 +99,43 @@ static Job* jobs_by_number(Processes* restrict pcs, int number)
 Job* jobs_add(Processes* restrict pcs, pid_t pgid, pid_t* restrict pids, size_t count, const char* restrict text,
               Job_State state)
 {
-    int number = 0;
-    Job* slot = NULL;
-    for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        if (pcs->jobs[i].number > number) {
-            number = pcs->jobs[i].number;
+    if (pcs->count == pcs->capacity) {
+        size_t capacity = pcs->capacity ? pcs->capacity * 2 : 16;
+        Job** jobs = heap_malloc(capacity, Job*);
+        if (pcs->count) {
+            memcpy(jobs, pcs->jobs, pcs->count * sizeof(Job*));
         }
-        if (!slot && !pcs->jobs[i].number) {
-            slot = &pcs->jobs[i];
-        }
+        free(pcs->jobs);
+        pcs->jobs = jobs;
+        pcs->capacity = capacity;
     }
-    if (!slot) {
-        return NULL;
+    Job* job = heap_malloc(1, Job);
+    *job = (Job){.number = pcs->count ? pcs->jobs[pcs->count - 1]->number + 1 : 1, .pgid = pgid, .state = state};
+    pcs->jobs[pcs->count++] = job;
+    job->count = count < JOB_MAX_PROCS ? count : JOB_MAX_PROCS;
+    for (size_t i = 0; i < job->count; ++i) {
+        job->pids[i] = pids[i];
     }
-    *slot = (Job){.number = number + 1, .pgid = pgid, .state = state};
-    slot->count = count < JOB_MAX_PROCS ? count : JOB_MAX_PROCS;
-    for (size_t i = 0; i < slot->count; ++i) {
-        slot->pids[i] = pids[i];
-    }
-    snprintf(slot->text, sizeof(slot->text), "%s", text ? text : "");
+    snprintf(job->text, sizeof(job->text), "%s", text ? text : "");
     pcs->previous = pcs->current;
-    pcs->current = slot->number;
-    return slot;
+    pcs->current = job->number;
+    return job;
 }
 
 void jobs_remove(Processes* restrict pcs, Job* restrict job)
 {
     int number = job->number;
-    job->number = 0;
+    size_t at = 0;
+    while (at < pcs->count && pcs->jobs[at] != job) {
+        ++at;
+    }
+    if (at == pcs->count) {
+        return;
+    }
+    --pcs->count;
+    memmove(pcs->jobs + at, pcs->jobs + at + 1, (pcs->count - at) * sizeof(Job*));
+    free(job);
+
     if (pcs->current == number) {
         pcs->current = pcs->previous;
         pcs->previous = 0;
@@ -134,12 +143,9 @@ void jobs_remove(Processes* restrict pcs, Job* restrict job)
     else if (pcs->previous == number) {
         pcs->previous = 0;
     }
-    if (!pcs->previous) { // the most recent job that isn't current
-        for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-            int n = pcs->jobs[i].number;
-            if (n && n != pcs->current && n > pcs->previous) {
-                pcs->previous = n;
-            }
+    for (size_t i = pcs->count; !pcs->previous && i-- > 0;) { // the most recent job that isn't current
+        if (pcs->jobs[i]->number != pcs->current) {
+            pcs->previous = pcs->jobs[i]->number;
         }
     }
     if (!pcs->current) {
@@ -148,13 +154,62 @@ void jobs_remove(Processes* restrict pcs, Job* restrict job)
     }
 }
 
+void jobs_remember(Processes* restrict pcs, pid_t pid, int status)
+{
+    if (!pcs->finished) {
+        pcs->finished = heap_malloc(JOBS_MAX_FINISHED, Finished);
+    }
+    pcs->finished[pcs->finished_count++ % JOBS_MAX_FINISHED] = (Finished){.pid = pid, .status = status};
+}
+
+Finished* jobs_unwaited(Processes* restrict pcs, pid_t pid)
+{
+    size_t kept = pcs->finished_count < JOBS_MAX_FINISHED ? pcs->finished_count : JOBS_MAX_FINISHED;
+    for (size_t i = pcs->finished_count - kept; i < pcs->finished_count; ++i) {
+        Finished* f = &pcs->finished[i % JOBS_MAX_FINISHED];
+        if (f->unwaited && (!pid || f->pid == pid)) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+void jobs_waited(Processes* restrict pcs, pid_t pid)
+{
+    Finished* f;
+    while ((f = jobs_unwaited(pcs, pid))) {
+        f->unwaited = false;
+    }
+}
+
+bool jobs_recall(Processes* restrict pcs, pid_t pid, int* restrict status)
+{
+    size_t kept = pcs->finished_count < JOBS_MAX_FINISHED ? pcs->finished_count : JOBS_MAX_FINISHED;
+    for (size_t i = 1; i <= kept; ++i) { // the last one first: the system reuses pids
+        Finished* f = &pcs->finished[(pcs->finished_count - i) % JOBS_MAX_FINISHED];
+        if (f->pid == pid) {
+            *status = jobs_exit_status(f->status);
+            return true;
+        }
+    }
+    return false;
+}
+
+void jobs_finish(Processes* restrict pcs, Job* restrict job)
+{
+    for (size_t i = 0; i < job->count; ++i) {
+        jobs_remember(pcs, job->pids[i], job->status[i]);
+    }
+    if (job->count) {
+        pcs->finished[(pcs->finished_count - 1) % JOBS_MAX_FINISHED].unwaited = true;
+    }
+    jobs_remove(pcs, job);
+}
+
 Job* jobs_find_pid(Processes* restrict pcs, pid_t pid)
 {
-    for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        Job* job = &pcs->jobs[i];
-        if (!job->number) {
-            continue;
-        }
+    for (size_t i = pcs->count; i-- > 0;) { // the last one first: the system reuses pids
+        Job* job = pcs->jobs[i];
         if (job->pgid == pid) {
             return job;
         }
@@ -172,7 +227,7 @@ Job* jobs_find_spec(Processes* restrict pcs, const char* restrict spec, const ch
     Job* job = NULL;
     if (!spec || !*spec || !strcmp(spec, "%") || !strcmp(spec, "%%") || !strcmp(spec, "%+")) {
         job = jobs_by_number(pcs, pcs->current);
-        if (!job) {
+        if (!job && builtin) {
             tty_fprintln(stderr, "ncsh: %s: %s: no such job", builtin, spec && *spec ? spec : "current");
         }
         return job;
@@ -187,11 +242,8 @@ Job* jobs_find_spec(Processes* restrict pcs, const char* restrict spec, const ch
         bool contains = spec[1] == '?';
         const char* text = spec + (contains ? 2 : 1);
         size_t len = strlen(text);
-        for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-            Job* j = &pcs->jobs[i];
-            if (!j->number) {
-                continue;
-            }
+        for (size_t i = 0; i < pcs->count; ++i) {
+            Job* j = pcs->jobs[i];
             bool match = contains ? strstr(j->text, text) != NULL : !strncmp(j->text, text, len);
             if (match) {
                 if (job) {
@@ -256,23 +308,20 @@ void jobs_poll(Processes* restrict pcs)
     int status;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED)) > 0) {
-        (void)jobs_update(pcs, pid, status);
+        if (!jobs_update(pcs, pid, status) && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            jobs_remember(pcs, pid, status); // a process substitution
+        }
     }
+}
+
+int jobs_exit_status(int status)
+{
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 0;
 }
 
 int jobs_status(Job* restrict job)
 {
-    if (!job->count) {
-        return 0;
-    }
-    int s = job->status[job->count - 1];
-    if (WIFEXITED(s)) {
-        return WEXITSTATUS(s);
-    }
-    if (WIFSIGNALED(s)) {
-        return 128 + WTERMSIG(s);
-    }
-    return 0;
+    return job->count ? jobs_exit_status(job->status[job->count - 1]) : 0;
 }
 
 void jobs_print(Processes* restrict pcs, Job* restrict job, FILE* restrict out, bool long_format)
@@ -301,24 +350,46 @@ void jobs_print(Processes* restrict pcs, Job* restrict job, FILE* restrict out, 
         }
     }
     if (long_format) {
-        fprintf(out, "[%d]%c %d %-24s%s%s\n", job->number, mark, job->pgid, state, job->text, suffix);
+        tty_fprint(out, "[%d]%c %d %-24s%s%s\n", job->number, mark, job->pgid, state, job->text, suffix);
     }
     else {
-        fprintf(out, "[%d]%c  %-24s%s%s\n", job->number, mark, state, job->text, suffix);
+        tty_fprint(out, "[%d]%c  %-24s%s%s\n", job->number, mark, state, job->text, suffix);
     }
     fflush(out);
+}
+
+bool jobs_warn_stopped(Shell* restrict shell)
+{
+    if (!shell->interactive || shell->exit_warned || getpid() != shell->pid) { // not in a subshell
+        return false;
+    }
+    jobs_poll(&shell->pcs);
+    for (size_t i = 0; i < shell->pcs.count; ++i) {
+        if (shell->pcs.jobs[i]->state == JOB_STOPPED) {
+            tty_fprintln(stderr, "There are stopped jobs.");
+            shell->exit_warned = 2; // this command and the next one, see interactive_run
+            return true;
+        }
+    }
+    return false;
 }
 
 void jobs_notify(Processes* restrict pcs, bool report)
 {
     jobs_poll(pcs);
-    for (size_t i = 0; i < NCSH_MAX_PROCESSES; ++i) {
-        Job* job = &pcs->jobs[i];
-        if (job->number && job->state == JOB_DONE) {
-            if (report) {
-                jobs_print(pcs, job, stdout, false);
-            }
-            jobs_remove(pcs, job);
+    for (size_t i = 0; i < pcs->count;) {
+        Job* job = pcs->jobs[i];
+        if (job->state != JOB_DONE) {
+            ++i;
+            continue;
+        }
+        if (report) {
+            jobs_print(pcs, job, stdout, false);
+        }
+        pid_t last = job->count ? job->pids[job->count - 1] : 0;
+        jobs_finish(pcs, job); // the next one is at i now
+        if (report && last) { // wait -n doesn't return one the user was told about
+            jobs_waited(pcs, last);
         }
     }
 }

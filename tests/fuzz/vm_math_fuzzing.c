@@ -1,7 +1,6 @@
 /* Fuzzes math: $(( )) arithmetic expressions (arith_eval) and test conditions like [ 1 -lt 2 ] (test.c).
  * Nothing is executed. */
 
-#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -17,7 +16,6 @@
 #include "../lib/arena_test_helper.h"
 #include "../lib/shell_test_helper.h"
 
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 
@@ -59,11 +57,12 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         Shell shell = {0};
         char* envp[] = {NULL};
         shell_init(&shell, &a, envp);
-        vars_set_str(&shell, Str_Lit("x"), Str_Lit("3"));
-        vars_set_str(&shell, Str_Lit("e"), Str_Lit("x * 2 + 1"));
+        (void)vars_set_str(&shell, Str_Lit("x"), Str_Lit("3"));
+        (void)vars_set_str(&shell, Str_Lit("e"), Str_Lit("x * 2 + 1"));
         int64_t result;
         (void)arith_eval((const char*)Data, Size, &shell, &shell.scratch, &result);
         vars_free(&shell);
+        env_free(&shell);
     }
 
     Parser_Output rv;

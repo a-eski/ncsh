@@ -35,6 +35,7 @@
 
 #include "interpreter/interpreter.c"
 #include "interpreter/lex.c"
+#include "interpreter/scan.c"
 #include "interpreter/parse.c"
 #include "interpreter/script.c"
 #include "interpreter/word.c"
@@ -43,7 +44,6 @@
 #include "io/bestline.c"
 #include "io/ac.c"
 #include "io/complete.c"
-#include "io/hashset.c"
 #include "io/history.c"
 #include "io/prompt.c"
 
@@ -52,11 +52,17 @@
 #include "interpreter/printf.c"
 #include "interpreter/jobs.c"
 #include "interpreter/exec.c"
+#include "interpreter/fc.c"
+#include "interpreter/glob.c"
+#include "interpreter/more.c"
+#include "interpreter/ps1.c"
+#include "interpreter/shopt.c"
 
 #include "alias.c"
 #include "arena.c"
 #include "conf.c"
 #include "env.c"
+#include "hash.c"
 #include "vars.c"
 
 #include "main.c"

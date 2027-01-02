@@ -30,6 +30,7 @@ enum Token {
     T_C_PARAN,   // )
     T_SEMIC,     // ;
     T_PIPE,      // |
+    T_PIPE_AND,  // |& (2>&1 |)
     T_AMP,       // &
     T_GT,        // >
     T_LT,        // <
@@ -49,6 +50,7 @@ enum Token {
     T_LESSGREAT, // <>
     T_CLOBBER,   // >|
     T_IO_NUMBER, // the digits right before a redirection: the 2 of 2>err.txt
+    T_IO_NAME,   // {name} right before a redirection: the variable its file descriptor is stored in
     T_ARITH,     // (( expr )): the lexeme is expr, the text between the parentheses
     // reserved words, only in command position (echo if prints if)
     T_IF,
@@ -90,6 +92,11 @@ typedef struct {
     uint32_t* lines; // the line each lexeme starts on, 0 for the first line of the input
     size_t line_base; // added to lines by the parser: the line number of the input's first line (set by the caller)
 } Lexemes;
+
+/* lex_extglob
+ * shopt -s extglob: words can have @(a|b), ?(a), *(a), +(a) and !(a). They always can after == and != in [[ ]].
+ */
+extern bool lex_extglob;
 
 /* lex
  * Splits the line into words and operators, like other shells: only unquoted blanks and | & ; ( ) < > separate words.

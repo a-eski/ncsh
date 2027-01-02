@@ -707,6 +707,13 @@ void lex_operators_test()
                {T_CONST, "-"}, {T_IO_NUMBER, "3"}, {T_TLESS, "<<<"}, {T_CONST, "w"});
 }
 
+void lex_named_descriptor_test()
+{
+    lex_expect("a {fd}>f {b}<&- |& c {d} >g", {T_CONST, "a"}, {T_IO_NAME, "{fd}"}, {T_GT, ">"}, {T_CONST, "f"},
+               {T_IO_NAME, "{b}"}, {T_LESSAND, "<&"}, {T_CONST, "-"}, {T_PIPE_AND, "|&"}, {T_CONST, "c"},
+               {T_CONST, "{d}"}, {T_GT, ">"}, {T_CONST, "g"});
+}
+
 void lex_case_test()
 {
     lex_expect("case x in a) b;; esac", {T_CONST, "case"}, {T_CONST, "x"}, {T_CONST, "in"}, {T_CONST, "a"},
@@ -920,6 +927,7 @@ void lexer_tests()
 
     etest_run(lex_while_test);
     etest_run(lex_operators_test);
+    etest_run(lex_named_descriptor_test);
     etest_run(lex_case_test);
     etest_run(lex_heredoc_test);
     etest_run(lex_incomplete_test);

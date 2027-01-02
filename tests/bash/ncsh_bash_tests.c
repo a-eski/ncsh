@@ -717,6 +717,7 @@ static void teardown(void)
         perror("ncsh_bash_tests: cleanup failed");
     }
     tty_deinit_caps();
+    env_free(&shell);
     free(memory);
 }
 

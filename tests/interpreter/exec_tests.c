@@ -3,7 +3,6 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include <setjmp.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +10,7 @@
 
 #include "../../src/alias.h"
 #include "../../src/defines.h"
+#include "../../src/interpreter/exec.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/interpreter.h"
 #include "../../src/ttyio/ttyio.h"
@@ -20,7 +20,6 @@
 #include "../lib/shell_test_helper.h"
 
 // globals the interpreter expects (normally defined in main.c)
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 
@@ -34,6 +33,8 @@ extern char** environ;
 
 #define EXEC_TEST_TEARDOWN                                                                                             \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
+    exec_free(&shell);                                                                                                 \
     SCRATCH_ARENA_TEST_TEARDOWN;                                                                                       \
     ARENA_TEST_TEARDOWN
 
@@ -137,6 +138,29 @@ void exec_functions_test()
     EXEC_TEST_TEARDOWN;
 }
 
+void exec_functions_table_test()
+{
+    EXEC_TEST_SETUP;
+
+    eassert(!exec_is_function(&shell, Str_Lit("f1"))); // none yet
+    exec_unset_function(&shell, Str_Lit("f1"));
+    run(&shell, "for i in {1..100}; do eval \"f$i() { r=$i; }\"; done", s);
+    eassert(shell.funcs.count == 100);
+    run(&shell, "f1; r1=$r; f100", s);
+    eassert(var_is(&shell, "r1", "1") && var_is(&shell, "r", "100"));
+
+    run(&shell, "unset -f f1", s); // the others stay in order
+    eassert(shell.funcs.count == 99 && !exec_is_function(&shell, Str_Lit("f1")));
+    eassert(estrcmp(shell.funcs.keys[0], Str_Lit("f2")) && estrcmp(shell.funcs.keys[98], Str_Lit("f100")));
+
+    run(&shell, "f2() { f2() { r=new; }; unset -f f3; r=old; }; f3() { f2; r=$r-3; }; f3", s); // while they run
+    eassert(var_is(&shell, "r", "old-3") && shell.funcs.count == 98);
+    run(&shell, "f2", s);
+    eassert(var_is(&shell, "r", "new"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
 void exec_and_or_not_test()
 {
     EXEC_TEST_SETUP;
@@ -202,7 +226,7 @@ void exec_redirection_test()
 
     char dir[] = "/tmp/ncsh-exec-test-XXXXXX";
     eassert(mkdtemp(dir));
-    vars_set_str(&shell, Str_Lit("dir"), Str_Get(dir));
+    (void)vars_set_str(&shell, Str_Lit("dir"), Str_Get(dir));
 
     run(&shell, "echo one > $dir/f; echo two >> $dir/f; r=$(cat $dir/f)", s);
     eassert(var_is(&shell, "r", "one\ntwo"));
@@ -298,7 +322,7 @@ void exec_eval_source_test()
     const char* script = "sourced=$1\nf() { r3=fn; }\n";
     eassert(write(fd, script, strlen(script)) == (ssize_t)strlen(script));
     close(fd);
-    vars_set_str(&shell, Str_Lit("path"), Str_Get(path));
+    (void)vars_set_str(&shell, Str_Lit("path"), Str_Get(path));
     run(&shell, ". $path arg; f", s);
     eassert(var_is(&shell, "sourced", "arg"));
     eassert(var_is(&shell, "r3", "fn"));
@@ -391,11 +415,11 @@ void exec_aliases_test()
 {
     EXEC_TEST_SETUP;
 
-    alias_set(Str_Lit("ll"), Str_Lit("ls -l"), &shell.arena);
-    alias_set(Str_Lit("l"), Str_Lit("ls | less"), &shell.arena);
-    alias_set(Str_Lit("ls"), Str_Lit("ls --color"), &shell.arena);
-    alias_set(Str_Lit("sudo"), Str_Lit("sudo "), &shell.arena);
-    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"), &shell.arena);
+    alias_set(Str_Lit("ll"), Str_Lit("ls -l"));
+    alias_set(Str_Lit("l"), Str_Lit("ls | less"));
+    alias_set(Str_Lit("ls"), Str_Lit("ls --color"));
+    alias_set(Str_Lit("sudo"), Str_Lit("sudo "));
+    alias_set(Str_Lit("g"), Str_Lit("git status; echo done"));
 
     eassert(aliases_give("ll /tmp", "ls --color -l /tmp", s)); // an alias in an alias, not itself again
     eassert(aliases_give("l", "ls --color | less", s));
@@ -407,7 +431,7 @@ void exec_aliases_test()
     eassert(aliases_give("if ll; then g; fi", "if ls --color -l ; then git status ; echo done ; fi", s));
     eassert(aliases_give("cat > ll", "cat > ll", s));          // a file name
 
-    alias_reset();
+    alias_delete();
     EXEC_TEST_TEARDOWN;
 }
 
@@ -419,6 +443,7 @@ void exec_tests()
     etest_run(exec_loops_test);
     etest_run(exec_case_test);
     etest_run(exec_functions_test);
+    etest_run(exec_functions_table_test);
     etest_run(exec_and_or_not_test);
     etest_run(exec_cond_test);
     etest_run(exec_test_builtin_test);

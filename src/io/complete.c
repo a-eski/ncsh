@@ -19,6 +19,7 @@
 
 #include "../arena.h"
 #include "../defines.h"
+#include "../eskilib/str.h"
 #include "bestline.h"
 #include "complete.h"
 
@@ -32,20 +33,12 @@ static bool complete_needs_escape(char c)
     return c && strchr(" \t\n'\"\\$`&;|()<>*?[]!{}#", c);
 }
 
-char* complete_strndup(const char* s, size_t n, Arena* restrict a)
-{
-    char* d = arena_malloc(a, n + 1, char);
-    memcpy(d, s, n);
-    d[n] = '\0';
-    return d;
-}
-
 void complete_candidate_add(Candidates* restrict c, const char* value, size_t len, bool is_dir, Arena* restrict a)
 {
     if (c->count >= COMPLETE_MAX) {
         return;
     }
-    c->items[c->count++] = (Candidate){.value = complete_strndup(value, len, a), .is_dir = is_dir, .as_is = false};
+    c->items[c->count++] = (Candidate){.value = estrndup(value, len, a).value, .is_dir = is_dir, .as_is = false};
 }
 
 static int complete_candidate_cmp(const void* a, const void* b)
@@ -60,7 +53,7 @@ static void complete_programs(const char* word, size_t word_len, Candidates* res
     if (!path) {
         return;
     }
-    char* paths = complete_strndup(path, strlen(path), a);
+    char* paths = estrnew(path, a)->value;
     char full[PATH_MAX];
     for (char* dir = strtok(paths, ":"); dir; dir = strtok(NULL, ":")) {
         DIR* d = opendir(dir);
@@ -383,7 +376,7 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
             i = complete_word_end(line, i, len, breaks, &c.quote, &quote_start);
             c.text_start = c.quote ? quote_start + 1 : start;
         }
-        c.words[c.count++] = complete_strndup(line + start, i - start, scratch);
+        c.words[c.count++] = estrndup(line + start, i - start, scratch).value;
         // readline has the @ of user@host in the text
         if (!c.quote && c.text_start && line[c.text_start - 1] == '@' && c.text_start > c.start) {
             --c.text_start;
@@ -391,7 +384,7 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
     }
     if (!c.count || (len > c.start && complete_is_space(line[len - 1]) && !c.quote &&
                      !(len >= 2 && line[len - 2] == '\\'))) {
-        c.words[c.count++] = complete_strndup("", 0, scratch);
+        c.words[c.count++] = "";
         c.text_start = len;
     }
     return c;
@@ -586,7 +579,7 @@ void complete_line(const char* buf, size_t pos, const Completion_Source* restric
     }
     if (common > word_len) {
         Candidate prefix = c->items[0];
-        prefix.value = complete_strndup(prefix.value, common, &scratch);
+        prefix.value = estrndup(prefix.value, common, &scratch).value;
         complete_line_add(lc, buf, text_start, cursor, command.quote, &prefix, false);
     }
 

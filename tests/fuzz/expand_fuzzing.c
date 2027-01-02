@@ -2,7 +2,6 @@
  * here-documents, case patterns, for lists, [[ ]] operands, arithmetic) is expanded.
  * Nothing is executed: the input would run as shell commands, and fuzz builds turn command substitution off. */
 
-#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -13,13 +12,13 @@
 #include "../../src/vars.h"
 #include "../../src/interpreter/lex.h"
 #include "../../src/interpreter/parse.h"
+#include "../../src/interpreter/shopt.h"
 #include "../../src/interpreter/word.h"
 #include "../../src/ttyio/ttyio.h"
 #include "../lib/arena_test_helper.h"
 #include "../lib/shell_test_helper.h"
 
 // globals the interpreter expects (normally defined in main.c)
-jmp_buf env_jmp_buf;
 sig_atomic_t vm_child_pid;
 volatile int sigwinch_caught;
 
@@ -92,7 +91,11 @@ static void expand_node(Node* n, Shell* shell, Arena scratch, int depth)
         expand_node(n->loop.cond, shell, scratch, depth + 1);
         expand_node(n->loop.body, shell, scratch, depth + 1);
         break;
+    case N_TIME:
+        expand_node(n->time.child, shell, scratch, depth + 1);
+        break;
     case N_FOR:
+    case N_SELECT:
         expand_words(n->for_.words, n->for_.count, shell, scratch);
         expand_node(n->for_.body, shell, scratch, depth + 1);
         break;
@@ -152,12 +155,14 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
 
     Shell shell = {0};
     shell_init(&shell, &arena, environ);
+    shopt_init(&shell, false);
+    shell.shopt[SHOPT_EXTGLOB] = lex_extglob = true;
     // some variables and an alias for the input to refer to
-    vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
-    vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));
-    vars_set_str(&shell, Str_Lit("SELF"), Str_Lit("SELF=5")); // $((SELF)) changes the text it evaluates
-    vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
-    vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
+    (void)vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
+    (void)vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));
+    (void)vars_set_str(&shell, Str_Lit("SELF"), Str_Lit("SELF=5")); // $((SELF)) changes the text it evaluates
+    (void)vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
+    (void)vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
     Array* arr = vars_array(&shell, Str_Lit("ARR"), true); // ${ARR[@]}, ${!ARR[@]}, ${ARR[3]} ...
     array_set(arr, 0, Str_Lit("zero"));
     array_set(arr, 3, Str_Lit("t h"));
@@ -168,7 +173,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     shell.params = arena_malloc(&shell.arena, 2, Str);
     shell.params[0] = Str_Lit("p 1");
     shell.params[1] = Str_Lit("");
-    alias_add(*estrdup(&Str_Lit("ll=ls -l"), &shell.arena), &shell.arena);
+    alias_add(*estrdup(&Str_Lit("ll=ls -l"), &shell.arena));
 
     Str line = {.value = arena_malloc(&scratch_arena, Size + 1, char), .length = Size + 1};
     memcpy(line.value, Data, Size);
@@ -183,7 +188,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     }
 
     vars_free(&shell);
-    alias_reset(); // the alias table lives in this run's arena
+    env_free(&shell);
+    alias_delete(); // the alias table lives in this run's arena
     ARENA_TEST_TEARDOWN;
     SCRATCH_ARENA_TEST_TEARDOWN;
     return 0;

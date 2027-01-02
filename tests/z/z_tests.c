@@ -890,7 +890,7 @@ void z_resolve_stale_entry_falls_back_to_target_test()
     char cwd[CWD_LENGTH];
     eassert(getcwd(cwd, CWD_LENGTH));
     eassert(!chdir(shells_path.value));
-    output = (Str){0};
+    output = Str_Empty;
     enum z_Result result = z_resolve(&target, shells_path.value, &db, &arena, scratch_arena, &output);
     eassert(!chdir(cwd));
     eassert(result == Z_SUCCESS);

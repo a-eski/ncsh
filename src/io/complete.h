@@ -60,6 +60,3 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
  * Add a copy of the len characters at value. Does nothing when there are COMPLETE_MAX already.
  */
 void complete_candidate_add(Candidates* restrict c, const char* value, size_t len, bool is_dir, Arena* restrict a);
-
-[[nodiscard]]
-char* complete_strndup(const char* s, size_t n, Arena* restrict a);

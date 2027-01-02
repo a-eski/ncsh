@@ -11,31 +11,18 @@
 
 #include "arena.h"
 #include "vars.h"
+#include "ttyio/ttyio.h"
 #include "eskilib/str.h"
 
-constexpr size_t vars_initial_capacity = 128;
+constexpr size_t vars_sweep_min = 64;
 
 void vars_new(Shell* restrict shell)
 {
     assert(shell);
 
     shell->vars = heap_malloc(1, Vars);
-    shell->vars->slots = heap_malloc(vars_initial_capacity, Var_Entry*);
-    shell->vars->capacity = vars_initial_capacity;
-}
-
-/* str_own
- * A copy of s on the heap, null terminated.
- */
-[[nodiscard]]
-static Str str_own(Str s)
-{
-    size_t len = s.length ? s.length - 1 : 0;
-    char* copy = heap_malloc(len + 1, char);
-    if (len) {
-        memcpy(copy, s.value, len);
-    }
-    return (Str){.value = copy, .length = len + 1};
+    shell->vars->table = Hash_Of(Var*);
+    shell->vars->sweep_at = vars_sweep_min;
 }
 
 static void array_free(Array* restrict a)
@@ -50,13 +37,11 @@ static void array_free(Array* restrict a)
 
 static void assoc_free(Assoc* restrict m)
 {
-    for (size_t i = 0; i < m->count; ++i) {
-        free(m->keys[i].value);
-        free(m->vals[i].value);
+    Str* vals = m->table.values;
+    for (size_t i = 0; i < m->table.count; ++i) {
+        free(vals[i].value);
     }
-    free(m->keys);
-    free(m->vals);
-    free(m->slots);
+    hash_free(&m->table);
     free(m);
 }
 
@@ -86,11 +71,24 @@ void var_put(Var* restrict var, Var value)
     *var = value;
 }
 
-static void var_entry_free(Var_Entry* entry)
+/* var_replace
+ * Free the variable's value and move value into it. The attributes stay.
+ */
+static void var_replace(Var* restrict var, Var value)
 {
-    var_clear(&entry->var);
-    free(entry->name.value);
-    free(entry);
+    value.attrs = var->attrs;
+    value.attrs.hidden = false;
+    var_put(var, value);
+}
+
+/* var_is_unused
+ * No value, and nothing else to remember.
+ */
+[[nodiscard]]
+static bool var_is_unused(const Var* restrict var)
+{
+    return var->type == V_EMPTY && !var->readonly && !var->attrs.exported && !var->attrs.hidden &&
+           !var->attrs.nameref && !var->attrs.integer && !var->attrs.lower && !var->attrs.upper;
 }
 
 void vars_free(Shell* restrict shell)
@@ -102,88 +100,34 @@ void vars_free(Shell* restrict shell)
     if (!vars) {
         return;
     }
-    for (size_t i = 0; i < vars->capacity; ++i) {
-        if (vars->slots[i]) {
-            var_entry_free(vars->slots[i]);
-        }
+    for (size_t i = 0; i < vars->table.count; ++i) {
+        Var* var = vars_at(vars, i);
+        var_clear(var);
+        free(var);
     }
-    free(vars->slots);
+    hash_free(&vars->table);
     free(vars);
     shell->vars = NULL;
 }
 
-#define VARS_FNV_OFFSET 14695981039346656037ULL
-#define VARS_FNV_PRIME 1099511628211ULL
-
-/* vars_hash
- * FNV-1a.
+/* vars_keep
+ * For hash_filter: drops the variables that were unset.
  */
 [[nodiscard]]
-static uint64_t vars_hash(Str key)
+static bool vars_keep(void* value)
 {
-    uint64_t hash = VARS_FNV_OFFSET;
-    size_t len = key.length ? key.length - 1 : 0; // length includes the null terminator
-    for (size_t i = 0; i < len; ++i) {
-        hash ^= (uint8_t)key.value[i];
-        hash *= VARS_FNV_PRIME;
+    Var* var = *(Var**)value;
+    if (var_is_unused(var)) {
+        free(var);
+        return false;
     }
-    return hash;
+    return true;
 }
 
-/* Keys are compared by length (which includes the null terminator), they don't need to be null terminated:
- * lookups pass names from the middle of a word.
- */
-[[nodiscard]]
-static bool vars_key_eq(Str a, Str b)
+Var* vars_at(const Vars* restrict vars, size_t i)
 {
-    return a.length == b.length && !memcmp(a.value, b.value, a.length - 1);
-}
-
-/* vars_find
- * Returns: index of key's slot, or of the empty slot where it would go. There always is one: the table is never full.
- */
-[[nodiscard]]
-static size_t vars_find(Vars* restrict vars, Str key, uint64_t hash)
-{
-    size_t mask = vars->capacity - 1;
-    size_t i = (size_t)hash & mask;
-    while (vars->slots[i] && (vars->slots[i]->hash != hash || !vars_key_eq(vars->slots[i]->name, key))) {
-        i = (i + 1) & mask;
-    }
-    return i;
-}
-
-/* vars_rebuild
- * Make room: drop the entries of variables that were unset, and double the capacity when that isn't enough.
- */
-static void vars_rebuild(Vars* restrict vars)
-{
-    size_t live = 0;
-    for (size_t i = 0; i < vars->capacity; ++i) {
-        Var_Entry* entry = vars->slots[i];
-        live += entry && (entry->var.type != V_EMPTY || entry->var.readonly);
-    }
-
-    Vars old = *vars;
-    vars->capacity = live >= old.capacity / 2 ? old.capacity * 2 : old.capacity;
-    vars->slots = heap_malloc(vars->capacity, Var_Entry*);
-    vars->count = live;
-    for (size_t i = 0; i < old.capacity; ++i) {
-        Var_Entry* entry = old.slots[i];
-        if (!entry) {
-            continue;
-        }
-        if (entry->var.type == V_EMPTY && !entry->var.readonly) {
-            var_entry_free(entry);
-            continue;
-        }
-        size_t k = (size_t)entry->hash & (vars->capacity - 1);
-        while (vars->slots[k]) {
-            k = (k + 1) & (vars->capacity - 1);
-        }
-        vars->slots[k] = entry;
-    }
-    free(old.slots);
+    assert(vars); assert(i < vars->table.count);
+    return ((Var**)vars->table.values)[i];
 }
 
 Var* vars_slot(Vars* restrict vars, Str key)
@@ -192,14 +136,52 @@ Var* vars_slot(Vars* restrict vars, Str key)
     if (!key.value || key.length < 2) {
         return NULL;
     }
-    Var_Entry* entry = vars->slots[vars_find(vars, key, vars_hash(key))];
-    return entry ? &entry->var : NULL;
+    assert(!key.value[key.length - 1]); // the environment functions need it
+    Var** var = hash_get(&vars->table, key);
+    return var ? *var : NULL;
+}
+
+#define VARS_MAX_REFS 8 // declare -n a=b; declare -n b=a never ends otherwise
+
+Str vars_resolve(Vars* restrict vars, Str key)
+{
+    for (int i = 0; i < VARS_MAX_REFS; ++i) {
+        Var* var = vars_slot(vars, key);
+        if (!var || !var->attrs.nameref || var->type != V_STR || var->val.s.length < 2) {
+            break;
+        }
+        key = var->val.s;
+    }
+    return key;
+}
+
+const char* vars_env_get(Vars* restrict vars, Str key)
+{
+    key = vars_resolve(vars, key);
+    Var* var = vars_slot(vars, key);
+    if (key.length < 2 || (var && var->attrs.hidden)) {
+        return NULL;
+    }
+    return getenv(key.value);
 }
 
 Var* vars_get(Vars* restrict vars, Str key)
 {
     Var* var = vars_slot(vars, key);
+    if (var && var->attrs.nameref) {
+        var = vars_slot(vars, vars_resolve(vars, key));
+    }
     return var && var->type != V_EMPTY ? var : NULL;
+}
+
+Str vars_str(Vars* restrict vars, Str key)
+{
+    Var* var = vars_get(vars, key);
+    if (var) {
+        return var->type == V_STR ? var->val.s : Str_Empty;
+    }
+    const char* env = vars_env_get(vars, key);
+    return env ? Str_Get((char*)env) : Str_Empty;
 }
 
 Var* vars_add_or_get(Vars* restrict vars, Str key)
@@ -208,32 +190,35 @@ Var* vars_add_or_get(Vars* restrict vars, Str key)
     if (!key.value || key.length < 2) {
         return NULL;
     }
+    assert(!key.value[key.length - 1]);
 
-    uint64_t hash = vars_hash(key);
-    size_t i = vars_find(vars, key, hash);
-    if (!vars->slots[i]) {
-        if ((vars->count + 1) * 4 > vars->capacity * 3) {
-            vars_rebuild(vars);
-            i = vars_find(vars, key, hash);
-        }
-        Var_Entry* entry = heap_malloc(1, Var_Entry);
-        *entry = (Var_Entry){.name = str_own(key), .hash = hash};
-        vars->slots[i] = entry;
-        ++vars->count;
+    Var* known = vars_slot(vars, key);
+    if (known) {
+        return known;
     }
-    return &vars->slots[i]->var;
+    if (vars->table.count >= vars->sweep_at) {
+        hash_filter(&vars->table, vars_keep);
+        // not before as many were added as it goes through
+        vars->sweep_at = vars->table.count * 2 > vars_sweep_min ? vars->table.count * 2 : vars_sweep_min;
+    }
+    Var** var = hash_add_or_get(&vars->table, key);
+    *var = heap_malloc(1, Var);
+    return *var;
 }
 
 /* vars_to_change
- * The variable named key, added when it isn't there. NULL when it's readonly (the error is printed).
+ * The variable named key, added when it isn't there. key becomes the name it refers to. NULL when it's readonly (the
+ * error is printed).
  */
 [[nodiscard]]
-static Var* vars_to_change(Shell* restrict shell, Str key)
+static Var* vars_to_change(Shell* restrict shell, Str* restrict name)
 {
     assert(shell);
+    *name = vars_resolve(shell->vars, *name);
+    Str key = *name;
     Var* var = vars_add_or_get(shell->vars, key);
     if (var && var->readonly) {
-        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: %.*s: readonly variable", (int)(key.length - 1), key.value);
         return NULL;
     }
     return var;
@@ -242,22 +227,55 @@ static Var* vars_to_change(Shell* restrict shell, Str key)
 /* vars_env_update
  * Keep exported variables exported: commands get the environment, not the shell's variables.
  */
-static void vars_env_update(Shell* restrict shell, Str key, const char* restrict value)
+static void vars_env_update(Shell* restrict shell, Str key, const Var* restrict var)
 {
-    char name[256];
-    size_t key_len = key.length - 1;
-    if (key_len < sizeof(name)) {
-        memcpy(name, key.value, key_len);
-        name[key_len] = 0;
-        if (getenv(name) || shell->opt.allexport) { // set -a exports every assignment
-            setenv(name, value, 1);
+    if (var->attrs.exported || shell->opt.allexport || getenv(key.value)) { // set -a exports every assignment
+        setenv(key.value, var->val.s.value, 1);
+    }
+}
+
+void vars_export(Shell* restrict shell, Str key, bool exported)
+{
+    key = estrown(vars_resolve(shell->vars, key)); // the name can be the value of a reference
+    const char* env = vars_env_get(shell->vars, key);
+    Var* var = vars_add_or_get(shell->vars, key);
+    if (var) {
+        if (!exported && var->type == V_EMPTY && env) { // it was only in the environment
+            bool readonly = var->readonly;
+            Str copy = estrown(Str_Get((char*)env));
+            var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+            var->readonly = readonly;
+        }
+        var->attrs.exported = exported;
+        if (!exported) {
+            unsetenv(key.value);
+        }
+        else if (var->type == V_STR) {
+            setenv(key.value, var->val.s.value, 1);
         }
     }
+    free(key.value);
+}
+
+bool vars_ref_set(Shell* restrict shell, Str key, Str target)
+{
+    Var* var = vars_add_or_get(shell->vars, key);
+    if (!var) {
+        return false;
+    }
+    if (var->readonly) {
+        tty_fprintln(stderr, "ncsh: %.*s: readonly variable", (int)(key.length - 1), key.value);
+        return false;
+    }
+    Str copy = estrown(target);
+    var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+    var->attrs.nameref = true;
+    return true;
 }
 
 bool vars_set_str(Shell* restrict shell, Str key, Str value)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return false;
     }
@@ -270,10 +288,22 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
         return true;
     }
 
-    Str copy = str_own(value); // before the old value is freed: value can be part of it
-    var_put(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
-    vars_env_update(shell, key, copy.value);
+    Str copy = estrown(value); // before the old value is freed: value can be part of it
+    var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
+    if (!var->attrs.nameref) { // the first value of declare -n NAME is the name it refers to
+        vars_env_update(shell, key, var);
+    }
+    if (estrcmp(key, Str_Lit("OPTIND"))) {
+        shell->getopts_pos = 0; // getopts starts again, at that argument
+    }
     return true;
+}
+
+bool vars_set_num(Shell* restrict shell, Str key, long long value)
+{
+    char text[32];
+    Arena memory = {.start = text, .end = text + sizeof(text)}; // there's a copy in the variable
+    return vars_set_str(shell, key, estrnum(value, &memory));
 }
 
 /* str_concat
@@ -296,23 +326,21 @@ static Str str_concat(Str a, Str b)
 
 bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return false;
     }
     if (var->type == V_ARRAY || var->type == V_ASSOC) {
         Str* old = var->type == V_ARRAY ? array_get(var->val.a, 0) : assoc_get(var->val.m, Str_Lit("0"));
-        Str joined = str_concat(old ? *old : (Str){0}, value);
+        Str joined = str_concat(old ? *old : Str_Empty, value);
         (void)vars_set_str(shell, key, joined);
         free(joined.value);
         return true;
     }
     if (var->type == V_EMPTY) {
-        char* name = from_env ? str_own(key).value : NULL;
-        const char* env = name ? getenv(name) : NULL;
-        Str joined = str_concat(env ? (Str){.value = (char*)env, .length = strlen(env) + 1} : (Str){0}, value);
-        free(name);
-        var_put(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
+        const char* env = from_env ? vars_env_get(shell->vars, key) : NULL;
+        Str joined = str_concat(env ? Str_Get((char*)env) : Str_Empty, value);
+        var_replace(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
     }
     else {
         Str* s = &var->val.s;
@@ -331,22 +359,25 @@ bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
         s->length += len;
         s->value[s->length - 1] = 0;
     }
-    vars_env_update(shell, key, var->val.s.value);
+    vars_env_update(shell, key, var);
     return true;
 }
 
 bool vars_unset(Shell* restrict shell, Str key)
 {
     assert(shell);
-    Var* var = vars_get(shell->vars, key);
+    key = vars_resolve(shell->vars, key);
+    Var* var = vars_slot(shell->vars, key);
     if (var && var->readonly) {
-        fprintf(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable", (int)(key.length - 1), key.value);
         return false;
     }
+    unsetenv(key.value); // first: the key can be var's own
     if (var) {
+        bool hidden = var->attrs.hidden;
         var_clear(var);
+        var->attrs.hidden = hidden;
     }
-    unsetenv(key.value);
     return true;
 }
 
@@ -387,7 +418,7 @@ int64_t array_max(Array* restrict a)
 
 void array_set(Array* restrict a, int64_t idx, Str value)
 {
-    Str v = str_own(value);
+    Str v = estrown(value);
 
     bool found;
     size_t i = array_find(a, idx, &found);
@@ -438,7 +469,7 @@ Array* vars_array_get(Vars* restrict vars, Str key)
 
 Array* vars_array(Shell* restrict shell, Str key, bool clear)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return NULL;
     }
@@ -450,125 +481,32 @@ Array* vars_array(Shell* restrict shell, Str key, bool clear)
     if (!clear && var->type == V_STR) { // a scalar becomes element 0
         array_set(a, 0, var->val.s);
     }
-    var_put(var, (Var){.type = V_ARRAY, .val.a = a});
+    var_replace(var, (Var){.type = V_ARRAY, .val.a = a});
     return a;
 }
 
 /* Associative arrays */
 
-[[nodiscard]]
-static uint32_t assoc_hash(Str key)
-{
-    uint32_t h = 2166136261u; // FNV-1a
-    for (size_t i = 0; i + 1 < key.length; ++i) {
-        h ^= (unsigned char)key.value[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-static void assoc_reindex(Assoc* restrict m)
-{
-    size_t nslots = 16;
-    while (nslots < m->count * 2 + 2) {
-        nslots *= 2;
-    }
-    if (nslots != m->nslots) {
-        free(m->slots);
-        m->slots = heap_malloc(nslots, uint32_t);
-        m->nslots = nslots;
-    }
-    else {
-        memset(m->slots, 0, nslots * sizeof(uint32_t));
-    }
-    for (size_t i = 0; i < m->count; ++i) {
-        size_t s = assoc_hash(m->keys[i]) & (m->nslots - 1);
-        while (m->slots[s]) {
-            s = (s + 1) & (m->nslots - 1);
-        }
-        m->slots[s] = (uint32_t)i + 1;
-    }
-}
-
-/* assoc_find
- * Returns: the position of key, or count when it isn't there.
- */
-[[nodiscard]]
-static size_t assoc_find(Assoc* restrict m, Str key)
-{
-    if (!m->nslots) {
-        return m->count;
-    }
-    size_t s = assoc_hash(key) & (m->nslots - 1);
-    while (m->slots[s]) {
-        size_t i = m->slots[s] - 1;
-        if (estrcmp(m->keys[i], key)) {
-            return i;
-        }
-        s = (s + 1) & (m->nslots - 1);
-    }
-    return m->count;
-}
-
 Str* assoc_get(Assoc* restrict m, Str key)
 {
-    if (!m) {
-        return NULL;
-    }
-    size_t i = assoc_find(m, key);
-    return i < m->count ? &m->vals[i] : NULL;
+    return m ? hash_get(&m->table, key) : NULL;
 }
 
 void assoc_set(Assoc* restrict m, Str key, Str value)
 {
-    Str v = str_own(value);
-    size_t i = assoc_find(m, key);
-    if (i < m->count) {
-        free(m->vals[i].value);
-        m->vals[i] = v;
-        return;
-    }
-    if (m->count == m->cap) {
-        size_t capacity = m->cap ? m->cap * 2 : 8;
-        Str* keys = heap_malloc(capacity, Str);
-        Str* vals = heap_malloc(capacity, Str);
-        if (m->count) {
-            memcpy(keys, m->keys, m->count * sizeof(Str));
-            memcpy(vals, m->vals, m->count * sizeof(Str));
-        }
-        free(m->keys);
-        free(m->vals);
-        m->keys = keys;
-        m->vals = vals;
-        m->cap = capacity;
-    }
-    m->keys[m->count] = str_own(key);
-    m->vals[m->count] = v;
-    ++m->count;
-    if (m->count * 2 + 2 > m->nslots) {
-        assoc_reindex(m);
-    }
-    else {
-        size_t s = assoc_hash(key) & (m->nslots - 1);
-        while (m->slots[s]) {
-            s = (s + 1) & (m->nslots - 1);
-        }
-        m->slots[s] = (uint32_t)m->count;
-    }
+    Str copy = estrown(value); // before freeing: it can be the old one
+    Str* val = hash_add_or_get(&m->table, key);
+    free(val->value);
+    *val = copy;
 }
 
 void assoc_unset(Assoc* restrict m, Str key)
 {
-    size_t i = assoc_find(m, key);
-    if (i >= m->count) {
-        return;
+    Str* val = hash_get(&m->table, key);
+    if (val) {
+        free(val->value);
+        (void)hash_remove(&m->table, key);
     }
-    free(m->keys[i].value);
-    free(m->vals[i].value);
-    memmove(m->keys + i, m->keys + i + 1, (m->count - i - 1) * sizeof(Str));
-    memmove(m->vals + i, m->vals + i + 1, (m->count - i - 1) * sizeof(Str));
-    --m->count;
-    assoc_reindex(m); // positions after i moved
 }
 
 Assoc* vars_assoc_get(Vars* restrict vars, Str key)
@@ -579,7 +517,7 @@ Assoc* vars_assoc_get(Vars* restrict vars, Str key)
 
 Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
 {
-    Var* var = vars_to_change(shell, key);
+    Var* var = vars_to_change(shell, &key);
     if (!var) {
         return NULL;
     }
@@ -587,13 +525,15 @@ Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
         return var->val.m;
     }
     if (var->type == V_ARRAY) {
-        fprintf(stderr, "ncsh: %.*s: cannot convert indexed to associative array\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: %.*s: cannot convert indexed to associative array", (int)(key.length - 1),
+                     key.value);
         return NULL;
     }
     Assoc* m = heap_malloc(1, Assoc);
+    m->table = Hash_Of(Str);
     if (!clear && var->type == V_STR) { // a scalar becomes the element "0"
         assoc_set(m, Str_Lit("0"), var->val.s);
     }
-    var_put(var, (Var){.type = V_ASSOC, .val.m = m});
+    var_replace(var, (Var){.type = V_ASSOC, .val.m = m});
     return m;
 }

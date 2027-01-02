@@ -103,6 +103,8 @@ class Shell:
         return self.read_until(lambda t: wait_for in t, timeout)
 
     def close(self):
+        if getattr(self, "ended", False):  # its pid isn't its own anymore
+            return
         try:
             os.write(self.fd, b"exit\r")
             time.sleep(0.2)
@@ -547,6 +549,260 @@ def completion_tests():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def terminal_tests():
+    """What builtins and startup options do with the terminal."""
+    home = tempfile.mkdtemp(prefix="ncsh-terminal-")
+    sh = Shell(home)
+    try:
+        sh.send("mkdir -p from to")
+        check("z updates PWD and OLDPWD", sh.send("cd from; z ../to; echo \"${PWD##*/} ${OLDPWD##*/}\"; cd .."), "to from")
+        check("a builtin that can't write keeps the shell", sh.send("help > /dev/full; echo still $?"), "still 1")
+
+        def typed_to(line, keys):
+            sh.drain()
+            os.write(sh.fd, line.encode() + b"\r")
+            time.sleep(0.3)
+            sh.drain()
+            os.write(sh.fd, keys)
+            return sh.read_until(lambda t: PROMPT in t, 3)
+
+        check("read -s doesn't show what's typed", typed_to("read -s x", b"hidden\r"), PROMPT, absent=("hidden",))
+        check("read -s", sh.send("echo \"got $x\""), "got hidden")
+        check("read -n 1 doesn't wait for Enter", typed_to("read -n 1 x; echo \"got [$x]\"", b"q"), "got [q]")
+        check("read -d", typed_to("read -d ';' x; echo \"got [$x]\"", b"a b;"), "got [a b]")
+        check("Ctrl-D in read -n", typed_to("read -n 5 x; echo \"got [$x] $?\"", b"ab\x04"), "got [ab] 1")
+        check("read -t at a terminal", typed_to("read -t 0.5 x; echo \"got $?\"", b""), "got 142")
+        check("Ctrl-C in read -s", typed_to("read -s x", b"\x03") + sh.send("echo $?; stty -a | grep -o ' -echo '"), "130",
+              absent=(" -echo \r",))
+
+        check("ncsh -ic", sh.send(f"{NCSH} -ic 'echo $-; sleep 0.1 | cat; echo in $?'; echo out $?"), "hi", "mBc", "in 0",
+              "out 0")
+        check("the terminal after ncsh -ic", sh.send("cat < /dev/tty & sleep 0.3; kill %1; echo back"), "back")
+
+        out = sh.send("echo $(case a in", wait_for=CONTINUATION)
+        out += sh.send("a) echo hit;; # it's )", wait_for=CONTINUATION)
+        check("continuation of a case in $( )", out + sh.send("esac)"), "hit")
+        out = sh.send("a=(1 # one )", wait_for=CONTINUATION)
+        check("continuation of an array with a comment", out + sh.send("2); echo ${#a[@]}"), "2")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+    # a signal that ends a script in read -s: the terminal shows what's typed again
+    pid, fd = pty.fork()
+    if pid == 0:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)  # ignored when the tests run in the background: it would stay so
+        os.execv(NCSH, ["ncsh", "-c", "read -s x"])
+    end = time.time() + 5
+    while (during := termios.tcgetattr(fd)[3] & termios.ECHO) and time.time() < end:
+        time.sleep(0.02)
+    os.kill(pid, signal.SIGINT)
+    while not (ended := os.waitpid(pid, os.WNOHANG))[0] and time.time() < end:
+        time.sleep(0.02)
+    if not ended[0]:
+        os.kill(pid, signal.SIGKILL)
+        ended = os.waitpid(pid, 0)
+    status = ended[1]
+    after = termios.tcgetattr(fd)[3] & termios.ECHO
+    os.close(fd)
+    check("read -s in a script that's interrupted", f"{bool(during)} {bool(after)} {os.WTERMSIG(status)}", "False True 2")
+
+
+def job_tests():
+    """Jobs, traps and history of what's typed over several lines, at a terminal."""
+    home = tempfile.mkdtemp(prefix="ncsh-jobs-")
+    history = os.path.join(home, ".config", "ncsh", "ncsh_history")
+
+    def typed(*lines):
+        for line in lines[:-1]:
+            sh.send(line, wait_for=CONTINUATION)
+        out = sh.send(lines[-1])
+        with open(history) as f:
+            return out, f.read().splitlines()[-1]
+
+    def stopped(command):
+        sh.drain()
+        os.write(sh.fd, command + b"\r")
+        time.sleep(0.4)
+        sh.key(26)
+
+    def ended():
+        end = time.time() + 3
+        while time.time() < end:
+            if os.waitpid(sh.pid, os.WNOHANG)[0]:
+                sh.ended = True
+                return "ended"
+            sh._read(0.05)
+        return "running"
+
+    sh = Shell(home)
+    try:
+        for name, lines, joined, output in (
+            ("a function", ("f()", "{", "echo in f", "}; f"), "f() { echo in f; }; f", "in f"),
+            ("case", ("case b in", "a)", "echo A;;", "(b|c)", "echo B", ";;", "esac"),
+             "case b in a) echo A;; (b|c) echo B; ;; esac", "B"),
+            ("comments", ("for i in 1 2 # two", "do # body", "# nothing", "echo \"i#$i\" # last", "done"),
+             'for i in 1 2; do echo "i#$i"; done', "i#2"),
+            ("an array", ("a=(1", "2 # two", "3); echo ${#a[@]}"), "a=(1 2 3); echo ${#a[@]}", "3"),
+            ("a command substitution", ("echo $(echo x", "echo y)"), "echo $(echo x; echo y)", "x y"),
+            ("a subshell", ("(echo p", "echo q", ")"), "(echo p; echo q; )", "q"),
+        ):
+            out, last = typed(*lines)
+            check(f"{name} over several lines runs", out, "\n" + output + "\n")
+            check(f"{name} over several lines in the history", repr(last), repr(joined))
+            check(f"{name} from the history runs", sh.send(last), "\n" + output + "\n", absent=("syntax error",))
+
+        sh.send("alias ls='ls -d /' b='echo no'")
+        check("aliases aren't for case patterns", sh.send("case ls in b) ls;; ls) ls;; esac; case b in (x|b) echo yes; esac"),
+              "\n/\n", "\nyes\n")
+        check("aliases after a case", sh.send("case x in x) case y in y) :;; esac;; esac; ls"), "\n/\n")
+
+        check("a trap interrupts wait", sh.send("trap 'echo usr' USR1; sleep 1 & (sleep 0.1; kill -USR1 $$) & wait; echo $?"),
+              "usr\n138\n")
+        sh.send("trap - USR1; wait")
+
+        lost = []
+        for i in range(25):
+            sh.drain(0.05)
+            os.write(sh.fd, b"while true; do /bin/true; done\r")
+            time.sleep(0.12 + i * 0.003)
+            os.write(sh.fd, b"\x03")
+            if PROMPT not in sh.read_until(lambda t: t.endswith(PROMPT), 0.6, quiet=0.05)[-4:]:
+                lost.append(i)
+                sh.key(3)
+                sh.key(3)
+        check("one Ctrl-C ends a loop of short programs", str(lost), "[]")
+        check("a program that handles Ctrl-C doesn't end the loop", sh.send(
+            "for i in 1 2; do sh -c 'trap \"exit 0\" INT; kill -INT 0; sleep 1'; echo loop $i; done"), "loop 1", "loop 2")
+
+        stopped(b"sleep 30")
+        check("exit with a stopped job", sh.send("exit"), "There are stopped jobs.", PROMPT)
+        check("the shell goes on", sh.send("echo on"), "\non\n")
+        check("it's said again after another command", sh.send("exit"), "There are stopped jobs.")
+        check("Ctrl-D after it", sh.key(4, wait_for="exit") + ended(), "ended")
+    finally:
+        sh.close()
+
+    sh = Shell(home)
+    stopped(b"sleep 30")
+    check("Ctrl-D with a stopped job", sh.key(4), "There are stopped jobs.", PROMPT)
+    sh.drain()
+    os.write(sh.fd, b"exit\r")
+    check("exit after it", ended(), "ended")
+
+    for name, end in (("SIGHUP", lambda: os.kill(sh.pid, signal.SIGHUP)), ("closing the terminal", lambda: os.close(sh.fd))):
+        sh = Shell(home)
+        sh.send(f"trap 'echo bye > {home}/bye' EXIT")
+        end()
+        time.sleep(0.4)
+        check(f"EXIT trap after {name}", str(os.path.exists(f"{home}/bye")), "True")
+        shutil.rmtree(f"{home}/bye", ignore_errors=True)
+        if os.path.exists(f"{home}/bye"):
+            os.remove(f"{home}/bye")
+        if name != "SIGHUP":
+            sh.fd = os.open("/dev/null", os.O_RDWR)
+        sh.close()
+    shutil.rmtree(home, ignore_errors=True)
+
+
+def login_tests():
+    """What a login shell needs at the prompt: PS1, PS2, select, fc."""
+    home = tempfile.mkdtemp(prefix="ncsh-login-")
+    os.mkdir(os.path.join(home, "sub"))
+    sh = Shell(home)
+
+    def last_line(text):
+        return text[text.rfind("\n") + 1:]
+
+    try:
+        # the prompt
+        out = sh.send("PS1='<\\w|\\$>$ '", wait_for=">$ ")
+        check("PS1", last_line(out), "<~|$>$ " if os.geteuid() else "<~|#>$ ")
+        check("the directory in PS1", last_line(sh.send("cd sub", wait_for=">$ ")), "<~/sub|")
+        sh.send("cd ..; PS1='[$?]$ '", wait_for="]$ ")
+        check("$? in PS1", last_line(sh.send("(exit 7)", wait_for="]$ ")), "[7]$ ")
+        check("$? after PS1", sh.send("echo s$?", wait_for="]$ "), "\ns7\n")
+        sh.send("PS1='[$(false; echo sub)]$ '", wait_for="]$ ")
+        check("a command in PS1", last_line(sh.send("(exit 3)", wait_for="]$ ")), "[sub]$ ")
+        check("$? after a command in PS1", sh.send("echo s$?", wait_for="]$ "), "\ns3\n")
+        out = sh.send("PS1='\\[\\e]0;title\\a\\]top \\#\\n\\[\\e[32m\\]>\\[\\e[0m\\]$ '", wait_for=">$ ")
+        check("PS1 with two lines and a title", sh.out, "\x1b]0;title\x07", "\x1b[32m>\x1b[0m$ ")
+        check("the first line of PS1", out[out.find("\n"):], "top ", absent=("\\[", "\\]"))
+        sh.drain()
+        start = len(sh.out)
+        os.write(sh.fd, b"ec")
+        time.sleep(0.2)
+        os.write(sh.fd, b"ho typed")
+        sh.drain()
+        check("the first line of PS1 isn't drawn again", sh.out[start:], "typed", absent=("top", "title"))
+        check("typing at PS1", sh.send("", wait_for=">$ "), "\ntyped\n")
+        sh.send("PS2='more \\$ '", wait_for=">$ ")
+        check("PS2", sh.send("if true", wait_for="more"), "more $ " if os.geteuid() else "more # ")
+        check("after PS2", sh.send("then echo joined; fi", wait_for=">$ "), "\njoined\n")
+        check("the built-in prompt without PS1", sh.send("unset PS1 PS2"), PROMPT)
+
+        # select
+        out = sh.send("select x in red green; do echo \"got $x\"; break; done", wait_for="#? ")
+        check("the menu of select", out, "1) red\n2) green\n#? ")
+        check("select", sh.send("2"), "got green")
+        sh.send("select x in red green; do echo no; done", wait_for="#? ")
+        check("Ctrl-C ends select", sh.key(3) + sh.send("echo $?"), "130", absent=("no\n",))
+        sh.send("select x in red green; do echo no; done", wait_for="#? ")
+        check("Ctrl-D ends select", sh.key(4) + sh.send("echo s$?"), "s1")
+
+        # fc
+        sh.send("echo first")
+        sh.send("echo second")
+        check("fc -l", sh.send("fc -l -2"), "\t echo first\n", "\t echo second\n", absent=("fc -l -2\n\n",))
+        check("fc -ln with the start of a command", sh.send("fc -ln 'echo fir' 'echo fir'"), "\n\t echo first\n",
+              absent=("\t echo second",))
+        check("fc -s", sh.send("fc -s first=third 'echo first'"), "\necho third\nthird\n")
+        check("fc -s runs the last command", sh.send("fc -s"), "\necho third\nthird\n")
+        check("fc isn't in the history", sh.send("fc -s"), "\necho third\nthird\n")
+        check("fc with an editor", sh.send("fc -e 'sed -i s/third/edited/'"), "\necho edited\nedited\n")
+        check("fc with an editor that fails", sh.send("fc -e false; echo s$?"), "\ns1\n", absent=("\nedited",))
+        with open(os.path.join(home, ".config/ncsh/ncsh_history")) as f:
+            check("the command that fc ran is in the history file", f.read(), "\necho edited\n")
+
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def shell_tests():
+    """The directory stack, autocd, logout and suspend at the prompt."""
+    home = tempfile.mkdtemp(prefix="ncsh-shells-")
+    os.mkdir(os.path.join(home, "sub"))
+    sh = Shell(home)
+    try:
+        check("pushd", sh.send("pushd sub"), "\n~/sub ~\n")
+        check("popd", sh.send("popd"), "\n~\n")
+        check("a directory isn't a command", sh.send("sub; pwd"), home + "\n", absent=("/sub\n",))
+        check("autocd", sh.send("shopt -s autocd") + sh.send("sub") + sh.send("pwd"), "cd -- sub\n", home + "/sub\n")
+        check("a command that isn't a directory", sh.send("no_such_command"), "not found")
+
+        check("exec of a program that isn't there", sh.send("exec /no/such/program") + sh.send("echo alive"), "alive")
+        check("logout of a shell that isn't a login shell", sh.send("logout"), "not login shell")
+
+        # suspend, and a login shell
+        sh.send("cd ~")
+        check("a shell in the shell", sh.send(NCSH + " -l") + sh.send("shopt login_shell"), "on\n")
+        check("a login shell isn't suspended", sh.send("suspend"), "cannot suspend")
+        check("logout", sh.send("logout") + sh.send("shopt login_shell"), "off\n")
+        sh.send(NCSH)
+        sh.send("inner=yes")
+        check("suspend", sh.send("suspend"), "Stopped")
+        check("the shell that started it", sh.send("echo \"[$inner]\""), "\n[]\n")
+        sh.send("fg", timeout=2)
+        check("fg of a suspended shell", sh.send("echo \"[$inner]\""), "\n[yes]\n")
+        check("it has the terminal", sh.send("sleep 0.1; echo ran"), "\nran\n")
+        sh.send("exit")
+        check("wait -n", sh.send("(sleep 0.1; exit 3) & sleep 5 & wait -n; echo s$?; kill %%"), "s3\n")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     home = tempfile.mkdtemp(prefix="ncsh-interactive-")
     os.makedirs(os.path.join(home, ".config", "ncsh"))
@@ -652,7 +908,9 @@ def main():
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
-        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests)]:
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests,
+                                               terminal_tests, job_tests, login_tests,
+                                               shell_tests)]:
             result.result()
     ctrl_c_tests()
 

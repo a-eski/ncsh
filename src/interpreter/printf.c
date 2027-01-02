@@ -1,7 +1,8 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
 /* printf.c: the printf builtin, following bash's printf.def: printf [-v VAR] FORMAT [ARGS...]
  * The format is reused while there are arguments left. Missing arguments are 0 or an empty string.
- * Conversions: d i o u x X e E f F g G a A c s b q %, with flags, width and precision (* takes them from the arguments).
+ * Conversions: d i o u x X e E f F g G a A c s b q % and (FORMAT)T for a time, with flags, width and precision (* takes
+ * them from the arguments).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -11,25 +12,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "printf.h"
+#include "exec.h"
+#include "word.h"
 
 // the conversions are formatted with snprintf and a spec built from the user's format, checked character by character
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 
 typedef struct {
-    char* buf;
-    size_t len;
-    size_t cap;
+    Str_Buffer out;
     Arena* scratch;
     bool stop;  // \c in a %b argument: no more output at all
     int status; // 1 after an invalid number
     Str* args;
     size_t argc;
     size_t next; // the next argument
+    Shell* shell;
 } Printf;
 
 static void pf_add(Printf* restrict p, const char* restrict s, size_t n)
@@ -37,21 +40,7 @@ static void pf_add(Printf* restrict p, const char* restrict s, size_t n)
     if (p->stop) {
         return;
     }
-    if (p->len + n + 1 > p->cap) {
-        size_t capacity = p->cap ? p->cap * 2 : 256;
-        while (capacity < p->len + n + 1) {
-            capacity *= 2;
-        }
-        char* grown = arena_malloc(p->scratch, capacity, char);
-        if (p->len) {
-            memcpy(grown, p->buf, p->len);
-        }
-        p->buf = grown;
-        p->cap = capacity;
-    }
-    memcpy(p->buf + p->len, s, n);
-    p->len += n;
-    p->buf[p->len] = 0;
+    sbuf_add(&p->out, s, n);
 }
 
 static void pf_addc(Printf* restrict p, char c)
@@ -181,6 +170,29 @@ static size_t pf_escape(Printf* restrict p, const char* restrict s, bool in_b)
     return 0;
 }
 
+size_t printf_echo_escapes(char* restrict out, Str text, bool* restrict stop, Arena* restrict scratch)
+{
+    Printf p = {.out.arena = scratch, .scratch = scratch};
+    for (const char* s = text.value; *s && !p.stop;) {
+        if (*s != '\\') {
+            pf_addc(&p, *s++);
+        }
+        else if (s[1] && strchr("\"'?1234567", s[1])) { // escapes in printf, not in echo
+            pf_add(&p, s, 2);
+            s += 2;
+        }
+        else {
+            ++s;
+            s += pf_escape(&p, s, true);
+        }
+    }
+    *stop = p.stop;
+    if (p.out.used) {
+        memcpy(out, p.out.value, p.out.used); // an escape is never longer than its text
+    }
+    return p.out.used;
+}
+
 [[nodiscard]]
 static const char* pf_next_arg(Printf* restrict p)
 {
@@ -301,6 +313,49 @@ static void pf_quote(Printf* restrict q, const char* restrict s)
         }                                                                                                              \
     } while (0)
 
+/* pf_time
+ * %(FORMAT)T: a time in seconds as strftime writes it. -1, or no argument, is now, and -2 when the shell started.
+ * Returns: the text (allocated in scratch).
+ */
+[[nodiscard]]
+static const char* pf_time(Printf* restrict p, const char* restrict format, size_t len)
+{
+    bool big;
+    unsigned long long bigv;
+    const char* arg = pf_next_arg(p);
+    long long when = arg && *arg ? pf_number(p, arg, &big, &bigv) : -1;
+    time_t t = when == -1 ? time(NULL) : when == -2 ? (time_t)p->shell->start_time : (time_t)when;
+
+    // TZ is the shell's variable, exported or not
+    Var* tz = vars_get(p->shell->vars, Str_Lit("TZ"));
+    const char* env = getenv("TZ");
+    char* old = env ? strdup(env) : NULL;
+    bool own = tz && tz->type == V_STR && (!env || strcmp(env, tz->val.s.value));
+    if (own) {
+        setenv("TZ", tz->val.s.value, 1);
+    }
+    tzset();
+    struct tm tm;
+    char* spec = arena_malloc(p->scratch, len + 2, char); // a blank more: an empty result isn't a full buffer
+    memcpy(spec, format, len);
+    spec[len] = ' ';
+    size_t size = len * 8 + 256, n = 0;
+    char* out = arena_malloc(p->scratch, size, char);
+    if (localtime_r(&t, &tm)) {
+        while (!(n = strftime(out, size, len ? spec : "%X ", &tm)) && size < ((size_t)1 << 20)) {
+            size *= 2;
+            out = arena_malloc(p->scratch, size, char);
+        }
+    }
+    out[n ? n - 1 : 0] = 0;
+    if (own) {
+        (void)(old ? setenv("TZ", old, 1) : unsetenv("TZ"));
+        tzset();
+    }
+    free(old);
+    return out;
+}
+
 /* pf_format
  * Process the format once. Returns: the number of conversions that took arguments.
  */
@@ -350,7 +405,8 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 unsigned long long ignored;
                 long long prec = pf_number(p, pf_next_arg(p), &big, &ignored);
                 ++used;
-                n += (size_t)snprintf(spec + n, sizeof(spec) - n, "%d", (int)(prec > 10000 ? 10000 : prec < 0 ? 0 : prec));
+                int digits = (int)(prec > 10000 ? 10000 : prec < 0 ? 0 : prec);
+                n += (size_t)snprintf(spec + n, sizeof(spec) - n, "%d", digits);
                 ++k;
             }
             else {
@@ -361,6 +417,22 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
         }
         while (f[k] && strchr("hlLjzt", f[k])) { // length modifiers: ignored, numbers are always 64 bit
             ++k;
+        }
+        if (f[k] == '(') { // %(FORMAT)T
+            int depth = 1;
+            size_t e = k + 1;
+            for (; f[e] && depth; ++e) {
+                depth += (f[e] == '(') - (f[e] == ')');
+            }
+            if (!depth && f[e] == 'T') {
+                const char* text = pf_time(p, f + k + 1, e - k - 2);
+                ++used;
+                spec[n] = 's';
+                spec[n + 1] = 0;
+                PF_FORMAT(p, spec, text);
+                i = e;
+                continue;
+            }
         }
         char conv = f[k];
         if (!conv) {
@@ -433,7 +505,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 arg = "";
             }
             if (conv != 's') { // the converted text, then the width and precision of %s
-                Printf inner = {.scratch = p->scratch};
+                Printf inner = {.out.arena = p->scratch, .scratch = p->scratch};
                 if (conv == 'b') {
                     for (size_t a = 0; arg[a] && !inner.stop; ++a) {
                         if (arg[a] == '\\') {
@@ -447,7 +519,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 else {
                     pf_quote(&inner, arg);
                 }
-                arg = inner.buf ? inner.buf : "";
+                arg = sbuf_str(&inner.out).value;
                 if (inner.stop) { // \c: this argument's text up to it, then no more output
                     spec[n] = 's';
                     spec[n + 1] = 0;
@@ -475,7 +547,7 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
 {
     size_t i = 1;
     Str var = {0};
-    if (i < argc && !strcmp(argv[i].value, "-v")) {
+    if (i < argc && estrcmp(argv[i], Str_Lit("-v"))) {
         if (i + 2 >= argc) { // printf -v VAR without a format
             tty_fprintln(stderr, "ncsh: printf: usage: printf [-v var] format [arguments]");
             return 2;
@@ -483,7 +555,7 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
         var = argv[i + 1];
         i += 2;
     }
-    if (i < argc && !strcmp(argv[i].value, "--")) {
+    if (i < argc && estrcmp(argv[i], Str_Lit("--"))) {
         ++i;
     }
     if (i >= argc) {
@@ -491,7 +563,8 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
         return 2;
     }
 
-    Printf p = {.scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1};
+    Printf p = {
+        .out.arena = scratch, .scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1, .shell = shell};
     const char* format = argv[i].value;
     do {
         size_t before = p.next;
@@ -502,19 +575,15 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
     } while (p.next < p.argc && !p.stop);
 
     if (var.value) {
-        vars_set_str(shell, var, (Str){.value = p.buf ? p.buf : "", .length = p.len + 1});
-        return p.status;
-    }
-    size_t written = 0;
-    while (written < p.len) {
-        ssize_t w = write(STDOUT_FILENO, p.buf + written, p.len - written);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) {
-                continue;
-            }
-            return 1;
+        int set = exec_assign_to(shell, var, sbuf_str(&p.out), scratch);
+        if (set == 2) {
+            tty_fprintln(stderr, "ncsh: printf: `%s': not a valid identifier", var.value);
         }
-        written += (size_t)w;
+        return set ? set : p.status;
+    }
+    if (tty_dwrite(STDOUT_FILENO, p.out.value, p.out.used) == EOF) {
+        tty_fprintln(stderr, "ncsh: printf: write error: %s", strerror(errno));
+        return EXIT_FAILURE;
     }
     return p.status;
 }

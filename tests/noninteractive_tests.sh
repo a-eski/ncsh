@@ -138,6 +138,14 @@ check "EXIT trap at the end" $'a\nbye' 0 "$NCSH" -c 'trap "echo bye" EXIT; echo 
 check "EXIT trap after exit" $'bye' 4 "$NCSH" -c 'trap "echo bye" EXIT; exit 4; echo no'
 check "EXIT trap in a script on stdin" "bye" 0 bash -c "printf 'trap \"echo bye\" EXIT\n' | \"$NCSH\""
 check "background jobs read /dev/null" "" 0 bash -c "echo input | \"$NCSH\" -c 'cat & wait'"
+# like bash 5.3: a job that ended before wait -n counts
+check "wait -n for jobs that ended" $'5\n6\n6\n127' 0 "$NCSH" -c \
+    '(exit 5) & sleep 0.1; wait -n; echo $?; (exit 6) & p=$!; sleep 0.1; wait -n $p; echo $?; wait $p; echo $?; wait -n; echo $?'
+check "umask with the permissions of another class" $'0022\n0022\n0002' 0 "$NCSH" -c \
+    'umask 023; umask o=g; umask; umask g-o; umask g=u; umask 027; umask g=u,o+g; umask 022; umask; umask g=u; umask' # bash 5.3
+check "the name of the shell in a prompt" "ncsh" 0 "$NCSH" -c 'x="\s"; echo "${x@P}"'
+check "PWD without an environment" "$PWD" 0 env -i "$NCSH" -c 'echo $PWD'
+check "a broken exported function" "ok" 0 env 'BASH_FUNC_f%%=() { echo a; }; echo injected' "$NCSH" -c 'f 2>/dev/null; echo ok'
 check "jobs and wait" $'[1]+  Running                 sleep 0.2 &\n0' 0 "$NCSH" -c 'sleep 0.2 & jobs; wait; echo $?'
 check "set -u stops the script" "" 127 "$NCSH" -c 'set -u; echo $NOT_SET_ANYWHERE'
 
@@ -190,7 +198,44 @@ check "missing script" "" 127 "$NCSH" /nonexistent/script.sh
 check_stderr "missing script message" "No such file or directory" "$NCSH" /nonexistent/script.sh
 check "directory as script" "" 126 "$NCSH" "$TMP"
 check "-c without argument" "" 2 "$NCSH" -c
-check "invalid option" "" 2 "$NCSH" -x
+check "invalid option" "" 2 "$NCSH" -Z
+check "invalid option with others" "" 2 "$NCSH" -eZ -c 'echo no'
+
+# options of the shell, alone and combined
+check "-e" "a" 1 "$NCSH" -e -c 'echo a; false; echo b'
+check "-ec" "a" 1 "$NCSH" -ec 'echo a; false; echo b'
+check "-c with options after it" "a x" 1 "$NCSH" -c -e 'echo a $1; false; echo b' name x
+check "-x" "a" 0 "$NCSH" -xc 'echo a'
+check_stderr "-x traces" "+ echo a" "$NCSH" -x -c 'echo a'
+check "-euo pipefail" "" 1 "$NCSH" -euo pipefail -c 'false | true; echo no'
+check "+e" "b" 0 "$NCSH" -e +e -c 'false; echo b'
+check "-o without a name" "" 2 "$NCSH" -o nope -c 'echo no'
+check "-s with arguments" "2 b" 0 bash -c "echo 'echo \$# \$2' | \"$NCSH\" -s a b"
+printf 'echo $1; false; echo no\n' > options.sh
+check "options before a script" "arg" 1 "$NCSH" -e options.sh arg
+check "builtin that can't write its output" "after 1" 0 "$NCSH" -c 'help > /dev/full; echo after $?'
+check "echo that can't write its output" "after 1" 0 "$NCSH" -c 'echo x > /dev/full; echo after $?'
+
+# login and interactive shells. HOME is a folder of the test, without a terminal
+mkdir -p login/.config/ncsh
+touch login/.hushlogin # no login banner from /etc/profile
+printf 'PROFILE=home\necho profile\n' > login/.profile
+printf 'alias hi="echo from rc"\nRC=rc\nhelp > /dev/full\nRC2=$RC2+\n' > login/.config/ncsh/ncshrc
+in_home() { env -u XDG_CONFIG_HOME HOME="$TMP/login" "$@"; }
+check "-l reads ~/.profile" $'profile\nhome' 0 in_home "$NCSH" -lc 'echo $PROFILE$RC'
+check "--login" $'profile\nhome' 0 in_home "$NCSH" --login -c 'echo $PROFILE'
+check "a login shell by its name" $'profile\nhome' 0 in_home bash -c "echo 'echo \$PROFILE' | exec -a -ncsh \"$NCSH\""
+check "--noprofile" "[]" 0 in_home "$NCSH" -l --noprofile -c 'echo "[$PROFILE]"'
+check "-i reads ncshrc, a failing builtin in it doesn't end it" $'from rc\nrc+' 0 in_home "$NCSH" -ic 'hi; echo $RC$RC2'
+check "--norc" "[]" 0 in_home "$NCSH" -i --norc -c 'echo "[$RC]"'
+check "-ilc" $'profile\nhomerc 3' 3 in_home "$NCSH" -ilc 'echo $PROFILE$RC 3; exit 3'
+check "-i from a pipe" $'from rc\nx' 0 in_home bash -c "printf 'hi\necho x\n' | \"$NCSH\" -i"
+check "-i without job control" $'1\nyes' 0 in_home "$NCSH" --norc -ic 'sleep 0.1 | false; echo $?; case $- in *m*) echo no;; *i*) echo yes;; esac'
+check "no profile or ncshrc otherwise" "[]" 0 in_home "$NCSH" -c 'echo "[$PROFILE$RC]"'
+printf 'if true; then\n' > login/.profile
+check "a profile with a syntax error" "on" 0 in_home "$NCSH" -lc 'echo on'
+printf 'PATH+=":$HOME/a"\nPATH+="$HOME/b"\nPATH+=/old/c\nPATH+=~/d\n' > login/.config/ncsh/ncshrc
+check "PATH+= in ncshrc" "$TMP/login/a:$TMP/login/b:/old/c:$TMP/login/d" 0 in_home "$NCSH" -ic 'echo ${PATH#"'"$PATH"':"}'
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
 
@@ -217,6 +262,72 @@ check "z needs interactive mode" "" 1 "$NCSH" -c 'z'
 check_stderr "z message" "only available in interactive mode" "$NCSH" -c 'z'
 check "history needs interactive mode" "" 1 "$NCSH" -c 'history'
 check "prompt without options" "1" 0 "$NCSH" -c "prompt | grep -c \"please pass in at least one option\""
+
+# output that can't be written: a message, status 1, and nothing of it in the next command's output
+for builtin in "type ls" umask "ulimit -n" "kill -l" "command -v ls" "export -p" alias "set -o"; do
+    check "$builtin to a full disk" "1 next" 0 "$NCSH" -c "alias a=b; $builtin > /dev/full; echo \$? next"
+    check_stderr "$builtin to a full disk, message" "write error: No space left on device" "$NCSH" -c "alias a=b; $builtin > /dev/full"
+done
+check_stderr "write error names the builtin" "ncsh: umask: write error: Bad file descriptor" "$NCSH" -c 'umask >&-'
+check_stderr "printf write error" "ncsh: printf: write error: No space left on device" "$NCSH" -c 'printf hi > /dev/full'
+check "one message for eval" "1" 0 bash -c '"$0" -c "eval type ls > /dev/full" 2>&1 | grep -c "write error"' "$NCSH"
+
+# errors of the builtins name what's wrong
+while IFS='|' read -r code message; do
+    check_stderr "message: $code" "$message" "$NCSH" -c "$code"
+done <<'EOF'
+readonly r=1; for r in 2; do :; done|r: readonly variable
+readonly r=1; printf -v r x|r: readonly variable
+readonly r=1; r=2 env|r: readonly variable
+printf -v 'a[' x|printf: `a\[': not a valid identifier
+read 1x <<< a|read: `1x': not a valid identifier
+mapfile -c 0 a <<< x|mapfile: 0: invalid callback quantum
+mapfile -C|mapfile: -C: option requires an argument
+umask u=r,|umask: `,': invalid symbolic mode character
+umask 999|umask: 999: octal number out of range
+ulimit -n x|ulimit: x: invalid number
+ulimit -j|ulimit: -j: invalid option
+hash nosuch|hash: nosuch: not found
+hash -t nosuch|hash: nosuch: not found
+shopt -s nosuch|shopt: nosuch: invalid shell option name
+shopt -so nosuch|shopt: nosuch: invalid option name
+shopt -su extglob|cannot set and unset
+pushd|pushd: no other directory
+popd|popd: directory stack empty
+dirs +3|dirs: +3: directory stack index out of range
+getopts a|getopts: usage
+getopts a o -b|illegal option -- b
+getopts a: o -a|option requires an argument -- a
+let|let: expression expected
+wait -p|wait: -p: option requires an argument
+wait x|wait: `x': not a pid or valid job spec
+wait 1|wait: pid 1 is not a child of this shell
+fc -z|fc: -z: invalid option
+suspend|suspend: cannot suspend
+logout|logout: not login shell
+builtin nosuch|builtin: nosuch: not a shell builtin
+EOF
+
+# variables of the environment that the shell itself uses
+check_stderr "PS4 from the environment" "^> echo a" env PS4='> ' "$NCSH" -xc 'echo a'
+check "PROMPT_DIRTRIM from the environment" ".../doc" 0 env PROMPT_DIRTRIM=1 "$NCSH" -c 'cd /usr/share/doc; p="\w"; echo ${p@P}'
+check "IFS isn't taken from the environment of a prefix" "a:b" 0 "$NCSH" -c 'x=a:b; IFS=: true; echo $x'
+
+# functions in the environment, from bash and from ncsh
+check "function from bash" "hi there" 0 bash -c 'greet() { echo "hi $1"; }; export -f greet; "$0" -c "greet there"' "$NCSH"
+check "function from ncsh" "hi there" 0 "$NCSH" -c "greet() { echo \"hi \$1\"; }; export -f greet; $NCSH -c 'greet there'"
+check "nothing but a definition runs" "safe" 0 env 'BASH_FUNC_f%%=() { :; }; echo unsafe' "$NCSH" -c 'echo safe'
+
+# nested deeper than the stack allows: an error, not a crash
+nested() { printf "%0.s$1" {1..60000}; printf '%s' "$2"; printf "%0.s$3" {1..60000}; printf '%s\n' "$4"; }
+for shape in '{ |:;| }|' '[[ ( |a| )| ]]' 'if |:;|then :; fi;|' '( |:| )|'; do
+    IFS='|' read -r open middle close end <<<"$shape"
+    [[ $open == '[[ ( ' ]] && { printf '[[ '; open='( '; } > nested.sh || : > nested.sh
+    nested "$open" "$middle" "$close" "$end" >> nested.sh
+    "$NCSH" nested.sh > /dev/null 2> nested.err
+    status=$?
+    check "nested too deeply: $open" "1" 0 bash -c "[ $status -le 2 ] && ! grep -q Sanitizer nested.err && echo 1"
+done
 
 echo "noninteractive tests: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

@@ -80,7 +80,7 @@ void* arena_malloc__(Arena* restrict arena, uintptr_t count, uintptr_t size,
 
     uintptr_t padding = -(uintptr_t)arena->start & (alignment - 1);
     uintptr_t available = (uintptr_t)arena->end - (uintptr_t)arena->start - padding;
-    assert(count < available / size);
+    assert(count <= available / size);
     if (available == 0 || count > available / size) {
         arena_abort_fn__();
     }
@@ -99,7 +99,7 @@ void* arena_realloc__(Arena* restrict arena, uintptr_t count, uintptr_t size,
 
     uintptr_t padding = -(uintptr_t)arena->start & (alignment - 1);
     uintptr_t available = (uintptr_t)arena->end - (uintptr_t)arena->start - padding;
-    assert(count < available / size);
+    assert(count <= available / size);
     if (available == 0 || count > available / size) {
         arena_abort_fn__();
     }

@@ -24,3 +24,29 @@ const char* builtins_name(size_t i);
  */
 bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch,
                   int* restrict status);
+
+/* builtins_cd_dir
+ * cd dir, for the builtins that change the directory. Returns: the exit status.
+ */
+[[nodiscard]]
+int builtins_cd_dir(Str dir);
+
+/* builtins_option_name, builtins_get_option
+ * The name of option number i of set -o, NULL when there are fewer. Whether the option with a name is on.
+ * Returns: false when there's no such option.
+ */
+[[nodiscard]]
+Str builtins_option_name(size_t i);
+
+[[nodiscard]]
+bool builtins_get_option(Shell* restrict shell, Str name, bool* restrict on);
+
+/* builtins_set_option, builtins_set_letter
+ * set -o NAME and set -e, or the opposite when on is false. Also for the shell's own options (ncsh -eo pipefail).
+ * Returns: false when there's no such option.
+ */
+[[nodiscard]]
+bool builtins_set_option(Shell* restrict shell, Str name, bool on);
+
+[[nodiscard]]
+bool builtins_set_letter(Shell* restrict shell, char letter, bool on);

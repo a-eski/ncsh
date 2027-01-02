@@ -11,14 +11,15 @@
 #include "../debug.h"
 #include "../defines.h" // used for macros like NCSH_MAX_INPUT
 #include "lex.h"
+#include "scan.h"
 #include "symbols.h"
 
+bool lex_extglob = false;
 
 [[nodiscard]]
 static inline enum Token get_const_type(Str s)
 {
-    // estrisnum accepts a lone - or +
-    return estrisnum(s) && strpbrk(s.value, "0123456789") ? T_NUM : T_CONST;
+    return estrisnum(s) ? T_NUM : T_CONST;
 }
 
 
@@ -240,10 +241,7 @@ static void lexer_push(Lexer* restrict lx, const char* restrict value, size_t le
     }
     lexemes->lines[lexemes->count] = lx->line_count;
 
-    Str* s = &lexemes->strs[lexemes->count];
-    s->length = len + 1;
-    s->value = arena_malloc(lx->scratch, len + 1, char);
-    memcpy(s->value, value, len);
+    lexemes->strs[lexemes->count] = estrndup(value, len, lx->scratch);
     lexemes->ops[lexemes->count] = (uint8_t)tok;
     ++lexemes->count;
 }
@@ -263,18 +261,6 @@ static inline bool lex_is_operator(char c)
     return c == PIPE || c == AMP || c == SEMICOLON || c == O_PARAN || c == C_PARAN || c == LT || c == GT;
 }
 
-[[nodiscard]]
-static inline bool lex_is_name_start(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-[[nodiscard]]
-static inline bool lex_is_name_char(char c)
-{
-    return lex_is_name_start(c) || (c >= '0' && c <= '9');
-}
-
 /* is_assignment
  * NAME=... where NAME is a valid variable name (not quoted, so the = comes before any quote).
  */
@@ -292,11 +278,11 @@ static bool lex_is_assignment(const char* restrict word, size_t len)
 [[nodiscard]]
 static size_t lex_assignment_eq(const char* restrict word, size_t len)
 {
-    if (!len || !lex_is_name_start(word[0])) {
+    if (!len || !scan_is_name_start(word[0])) {
         return len;
     }
     size_t i = 1;
-    while (i < len && lex_is_name_char(word[i])) {
+    while (i < len && scan_is_name_char(word[i])) {
         ++i;
     }
     if (i < len && word[i] == O_BRACKET) { // a subscript, up to the matching ]
@@ -438,51 +424,19 @@ static void scan_double_quote(Lexer* restrict lx)
     lx->lexemes->incomplete = true;
 }
 
-/* scan_nested
- * After $( or ${ : add everything up to and including the matching close character, skipping over quotes.
+/* word_add_expansion
+ * Add an expansion to the word whole, up to its closing character at end. It's missing when end isn't in the line.
  */
-static void scan_nested(Lexer* restrict lx, char open, char close)
+static void word_add_expansion(Lexer* restrict lx, size_t end)
 {
-    int depth = 1;
-    while (lx->pos < lx->line.length) {
-        char c = lx->line.value[lx->pos];
-        if (c == DOLLAR && lx->pos + 1 < lx->line.length && lx->line.value[lx->pos + 1] == SINGLE_QUOTE) {
-            word_add(lx, c);
-            ++lx->pos;
-            scan_ansi_quote(lx);
-            continue;
-        }
-        switch (c) {
-        case SINGLE_QUOTE:
-            scan_single_quote(lx);
-            continue;
-        case DOUBLE_QUOTE:
-            scan_double_quote(lx);
-            continue;
-        case BACKTICK_QUOTE:
-            scan_backtick(lx);
-            continue;
-        case '\\':
-            word_add(lx, c);
-            ++lx->pos;
-            if (lx->pos < lx->line.length) {
-                word_add(lx, lx->line.value[lx->pos++]);
-            }
-            continue;
-        default:
-            break;
-        }
-
-        word_add(lx, c);
-        ++lx->pos;
-        if (c == open) {
-            ++depth;
-        }
-        else if (c == close && !--depth) {
-            return;
-        }
+    if (end >= lx->line.length) {
+        lx->lexemes->incomplete = true;
+        end = lx->line.length - 1;
     }
-    lx->lexemes->incomplete = true;
+    while (lx->pos <= end) {
+        word_add(lx, lx->line.value[lx->pos]);
+        ++lx->pos;
+    }
 }
 
 /* scan_dollar
@@ -499,14 +453,10 @@ static void scan_dollar(Lexer* restrict lx, bool in_dq)
 
     char c = lx->line.value[lx->pos];
     if (c == O_PARAN) {
-        word_add(lx, c);
-        ++lx->pos;
-        scan_nested(lx, O_PARAN, C_PARAN);
+        word_add_expansion(lx, scan_substitution_end(lx->line.value, lx->line.length, lx->pos));
     }
     else if (c == '{') {
-        word_add(lx, c);
-        ++lx->pos;
-        scan_nested(lx, '{', '}');
+        word_add_expansion(lx, scan_brace_end(lx->line.value, lx->line.length, lx->pos));
     }
     else if (c == SINGLE_QUOTE && !in_dq) {
         scan_ansi_quote(lx);
@@ -711,10 +661,11 @@ static size_t operator_add(Lexer* restrict lx)
         const char* op;
         enum Token tok;
     } ops[] = {
-        {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},   {"||", T_OR_IF},
-        {";;", T_DSEMI},      {";&", T_SEMI_AND}, {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
-        {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},  {"|", T_PIPE},      {"&", T_AMP},
-        {";", T_SEMIC},       {"(", T_O_PARAN},  {")", T_C_PARAN},     {"<", T_LT},        {">", T_GT},
+        {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},    {"||", T_OR_IF},
+        {"|&", T_PIPE_AND},   {";;", T_DSEMI},   {";&", T_SEMI_AND},   {">>", T_DGREAT},    {"<<", T_DLESS},
+        {">&", T_GREATAND},   {"<&", T_LESSAND}, {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},
+        {"|", T_PIPE},        {"&", T_AMP},      {";", T_SEMIC},       {"(", T_O_PARAN},    {")", T_C_PARAN},
+        {"<", T_LT},          {">", T_GT},
     };
     enum Token tok = T_NONE;
     size_t n = 0;
@@ -737,8 +688,14 @@ static size_t operator_add(Lexer* restrict lx)
             }
         }
     }
-    if (io_number) {
-        lexer_push(lx, lx->word, lx->word_len, T_IO_NUMBER);
+    // {name}>file: the file descriptor is stored in the variable
+    bool io_name = lx->word_started && !lx->word_expands && lx->word_len > 2 && (s[0] == LT || s[0] == GT) &&
+                   lx->word[0] == '{' && lx->word[lx->word_len - 1] == '}' && scan_is_name_start(lx->word[1]);
+    for (size_t i = 2; io_name && i < lx->word_len - 1; ++i) {
+        io_name = scan_is_name_char(lx->word[i]);
+    }
+    if (io_number || io_name) {
+        lexer_push(lx, lx->word, lx->word_len, io_number ? T_IO_NUMBER : T_IO_NAME);
         lx->word_len = 0;
         lx->word_started = false;
     }
@@ -798,6 +755,26 @@ static bool scan_arith(Lexer* restrict lx)
     return false;
 }
 
+/* lex_is_ext_pattern
+ * At a character before a (: whether they start an extended pattern, like @(a|b).
+ */
+[[nodiscard]]
+static bool lex_is_ext_pattern(Lexer* restrict lx)
+{
+    const char* s = lx->line.value + lx->pos;
+    if (lx->pos + 1 >= lx->line.length || s[1] != O_PARAN || !strchr("@?*+!", s[0])) {
+        return false;
+    }
+    if (lex_extglob) {
+        return true;
+    }
+    if (!lx->in_cond || !lx->lexemes->count) {
+        return false;
+    }
+    const char* before = lx->lexemes->strs[lx->lexemes->count - 1].value;
+    return !strcmp(before, "==") || !strcmp(before, "!=") || !strcmp(before, "=");
+}
+
 /* lex
  * Splits the line into words and operators.
  */
@@ -816,8 +793,6 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
         lexemes->too_long = true;
         return;
     }
-
-    estrtrim(&line);
 
     debug_lexer_input(line);
 
@@ -917,6 +892,14 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             continue;
         }
 
+        if (lex_is_ext_pattern(&lx)) {
+            lx.word_expands = true;
+            word_add(&lx, c);
+            ++lx.pos;
+            word_add_expansion(&lx, scan_paren_end(line.value, end, lx.pos));
+            continue;
+        }
+
         if (lex_is_operator(c)) {
             // (( expr )): the arithmetic command, and for ((i = 0; i < 3; i++))
             if (c == O_PARAN && !lx.word_started && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN &&
@@ -927,10 +910,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             // <(cmd) and >(cmd): process substitution, part of a word like $(cmd) (bash)
             if ((c == LT || c == GT) && lx.pos + 1 < end && line.value[lx.pos + 1] == O_PARAN) {
                 lx.word_expands = true;
-                word_add(&lx, c);
-                word_add(&lx, O_PARAN);
-                lx.pos += 2;
-                scan_nested(&lx, O_PARAN, C_PARAN);
+                word_add_expansion(&lx, scan_command_end(line.value, end, lx.pos + 1));
                 continue;
             }
 
@@ -938,9 +918,7 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             if (c == O_PARAN && lx.word_started && lx.word_len &&
                 lex_assignment_eq(lx.word, lx.word_len) == lx.word_len - 1) {
                 lx.word_expands = true;
-                word_add(&lx, c);
-                ++lx.pos;
-                scan_nested(&lx, O_PARAN, C_PARAN);
+                word_add_expansion(&lx, scan_list_end(line.value, end, lx.pos));
                 continue;
             }
 
@@ -984,7 +962,8 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             break;
         case TILDE:
             // ~ at the start, or after = and : in a word like an assignment (a=~/x:~/y)
-            if (!lx.word_started || (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
+            if (!lx.word_started ||
+                (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
                 lx.word_expands = true;
             }
             word_add(&lx, c);

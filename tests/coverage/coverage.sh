@@ -18,8 +18,8 @@ python3 tests/interactive_tests.py ./bin/ncsh | tail -1
 echo "== unit"
 objs=$(ls obj/*.o | grep -v '/main\.o$')
 # (not the z tests: they need z.c built with -DZ_TEST, or they'd use the real z database)
-for t in interpreter/lex interpreter/parse interpreter/script interpreter/arith interpreter/exec interpreter/jobs vars alias conf env \
-         io/ac io/hashset eskilib/str arena; do
+for t in interpreter/lex interpreter/parse interpreter/script interpreter/arith interpreter/exec interpreter/jobs interpreter/scan interpreter/more vars alias conf env hash \
+         io/ac eskilib/str arena; do
     name=$(basename "$t")
     # shellcheck disable=SC2086
     cc $COV -DTTY_USE_NEWLINE_FB "tests/${t}_tests.c" tests/coverage/globals.c $objs -o "bin/${name}_tests_cov"
@@ -38,7 +38,7 @@ done | sort
 echo "== functions that never ran (interpreter)"
 for o in exec parse lex word arith test printf jobs script interpreter builtins; do
     never=$(gcov -n -f "$o.o" 2>/dev/null | grep -B1 "Lines executed:0.00%" | grep "^Function" |
-            sed "s/Function '//; s/'//" | grep -v "^\(sb_add\|estr\|numtostr\|signal_\)" | tr '\n' ' ')
+            sed "s/Function '//; s/'//" | grep -v "^\(sb_add\|sbuf_\|estr\|numtostr\|signal_\)" | tr '\n' ' ')
     [ -n "$never" ] && echo "$o: $never"
 done
 true
