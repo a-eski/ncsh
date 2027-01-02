@@ -94,8 +94,6 @@ static int builtins_cd(Str* restrict strs);
 #define NCSH_PWD "pwd"
 static int builtins_pwd(Str* restrict strs);
 
-#define NCSH_KILL "kill"
-
 #define NCSH_VERSION_CMD "version"
 static int builtins_version(Str* restrict strs);
 
@@ -118,13 +116,6 @@ static int builtins_disable(Str* restrict strs);
 #define NCSH_PROMPT_TYPE_SHORT "-t"
 static int builtins_prompt(Str* restrict strs);
 
-// TODO: finish implementation
-// #define NCSH_EXPORT "export"
-// int builtins_export(Statements* restrict toks, size_t* restrict buf_lens);
-
-// #define NCSH_SET "set"
-// static int builtins_set(Str* restrict strs, Env* restrict env);
-
 #define NCSH_UNSET "unset"
 static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch);
 
@@ -137,7 +128,6 @@ enum Builtins_Disabled : long unsigned int {
     BF_HELP =        1 << 2,
     BF_CD =          1 << 3,
     BF_PWD =         1 << 4,
-    BF_KILL =        1 << 5,
     BF_VERSION =     1 << 6,
     BF_ALIAS =       1 << 7,
     BF_UNALIAS =     1 << 8,
@@ -149,8 +139,6 @@ enum Builtins_Disabled : long unsigned int {
     BF_HISTORY =     1 << 14,
     BF_UNSET =       1 << 16,
     BF_PROMPT =      1 << 17,
-    // BF_SET =         1 << 13,
-    // BF_EXPORT =      1 << 9,
 };
 // clang-format on
 
@@ -177,8 +165,6 @@ static const Builtin builtins[] = {
     {.flag = BF_FALSE, .str.length = sizeof(NCSH_FALSE), .str.value = NCSH_FALSE, .func = &builtins_false},
     {.flag = BF_ENABLE, .str.length = sizeof(NCSH_ENABLE), .str.value = NCSH_ENABLE, .func = &builtins_enable},
     {.flag = BF_DISABLE, .str.length = sizeof(NCSH_DISABLE), .str.value = NCSH_DISABLE, .func = &builtins_disable},
-    /*{.flag = BF_EXPORT, .str.length = sizeof(NCSH_EXPORT), .str.value = NCSH_EXPORT, .func = &builtins_export},
-    {.flag = BF_SET, .str.length = sizeof(NCSH_SET), .str.value = NCSH_SET, .func = &builtins_set},*/
     {.flag = BF_PROMPT, .str.length = sizeof(NCSH_PROMPT), .str.value = NCSH_PROMPT, .func = &builtins_prompt}
 };
 
@@ -302,11 +288,6 @@ static int builtins_history(Str* restrict strs)
     return EXIT_FAILURE_CONTINUE;
 }
 
-#define ALIAS_ADD_USAGE "ncsh: alias: add usage: alias add {alias} {command}."
-#define ALIAS_REMOVE_USAGE "ncsh: alias: remove/rm usage: alias {remove/rm} {alias} {command}."
-#define ALIAS_USAGE                                                                                                    \
-    "ncsh: alias: option not found. Options are alias or alias -p to print aliases, alias add, alias remove/rm, and "  \
-    "alias delete to delete all aliases."
 
 [[nodiscard]]
 static int builtins_alias(Str* restrict strs, Arena* restrict arena)
@@ -357,9 +338,6 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
     return status;
 }
 
-#define UNALIAS_USAGE                                                                                                  \
-    "ncsh: unalias: usage is unalias, unalias -a to delete all aliases, or unalias {aliases} to remove specific "      \
-    "alias(es)."
 
 [[nodiscard]]
 static int builtins_unalias(Str* restrict strs)
@@ -640,9 +618,6 @@ static int builtins_pwd([[maybe_unused]] Str* restrict strs)
     return EXIT_SUCCESS;
 }
 
-#define KILL_NOTHING_TO_KILL "ncsh kill: nothing to kill, please pass in a process ID (PID)."
-#define KILL_COULDNT_PARSE_PID "ncsh kill: could not parse process ID (PID) from arguments."
-
 
 [[nodiscard]]
 static int builtins_version([[maybe_unused]] Str* restrict strs)
@@ -707,7 +682,6 @@ static int builtins_disable__(Str* restrict str)
 }
 
 #define DISABLE_BUILTIN_NOT_FOUND "ncsh disable: command not found, could not disable."
-#define DISABLE_NO_COMMAND_ARG "ncsh enable: no command passed in to disable."
 [[nodiscard]]
 static int builtins_disable(Str* restrict strs)
 {
@@ -779,7 +753,6 @@ static int builtins_enable(Str* restrict strs)
     "--type (-t): short, normal, none, fish"
 #define PROMPT_USER_OPTION_NOT_SUPPORTED "ncsh prompt: unsupported option for user."
 #define PROMPT_TYPE_OPTION_NOT_SUPPORTED "ncsh prompt: unsupported option for type."
-#define PROMPT_OPTION_NO_VALUE "ncsh prompt: no value found for option."
 [[nodiscard]]
 static int builtins_prompt(Str* restrict strs)
 {
@@ -841,94 +814,6 @@ static int builtins_prompt(Str* restrict strs)
     return EXIT_SUCCESS;
 }
 
-// TODO: implement export
-/*#define EXPORT_OPTION_NOT_SUPPORTED "ncsh export: command not found, options entered not supported."
-#define EXPORT_OPTIONS \*/
-//     "ncsh export: please pass in at least once argument. export currently supports modifying $PATH and $HOME."
-
-// [[nodiscard]]
-// static int builtins_export(Tokens* restrict toks, size_t* restrict buf_lens)
-// {
-//     (void)buf_lens;
-//     assert(toks && toks->head && toks->head->next);
-//
-//     // skip first position since we know it is 'export'
-//     Token* tok = toks->head->next->next;
-//     if (!tok || !tok->val) {
-//         if (builtins_write(vm_output_fd, EXPORT_OPTION_NOT_SUPPORTED,
-//                            sizeof(EXPORT_OPTION_NOT_SUPPORTED) - 1) == -1) {
-//             return EXIT_FAILURE;
-//         }
-//         return EXIT_FAILURE_CONTINUE;
-//     }
-//
-//     if (estrcmp(tok->val, tok->len, NCSH_PATH_VAR, sizeof(NCSH_PATH_VAR))) {
-//         puts("export $PATH found");
-//     }
-//     else if (estrcmp(tok->val, tok->len, NCSH_HOME_VAR, sizeof(NCSH_HOME_VAR))) {
-//         puts("export $HOME found");
-//     }
-//     else {
-//         if (builtins_write(vm_output_fd, EXPORT_OPTION_NOT_SUPPORTED,
-//                            sizeof(EXPORT_OPTION_NOT_SUPPORTED) - 1) == -1) {
-//             return EXIT_FAILURE;
-//         }
-//     }
-//
-//     return EXIT_SUCCESS;
-// }
-
-// // TODO: implement declare
-
-// // NOTE: set is not implemented.
-// // TODO: finish set/unset implementations
-// [[nodiscard]]
-// static int builtins_set_e()
-// {
-//     puts("set e detected");
-//     return EXIT_SUCCESS;
-// }
-//
-// #define SET_NOTHING_TO_SET "ncsh set: nothing to set, please pass in a value to set (i.e. '-e', '-c')"
-// #define SET_VALID_OPERATIONS "ncsh set: valid set operations are in the form '-e', '-c', etc."
-// [[nodiscard]]
-// static int builtins_set(Tokens* restrict toks, size_t* restrict buf_lens)
-// {
-//     (void)buf_lens;
-//     assert(toks && toks->head && toks->head->next);
-//
-//     // skip first position since we know it is 'set'
-//     Token* tok = toks->head->next->next;
-//     if (!tok || !tok->val) {
-//         if (builtins_write(vm_output_fd, SET_NOTHING_TO_SET, sizeof(SET_NOTHING_TO_SET) - 1) == -1) {
-//             return EXIT_FAILURE;
-//         }
-//
-//         return EXIT_SUCCESS;
-//     }
-//
-//     if (tok->len > 3 || tok->val[0] != '-') {
-//         if (builtins_write(vm_output_fd, SET_VALID_OPERATIONS, sizeof(SET_VALID_OPERATIONS) - 1) ==
-//             -1) {
-//             return EXIT_FAILURE;
-//         }
-//
-//         return EXIT_SUCCESS;
-//     }
-//
-//     switch (tok->val[1]) {
-//     case 'e': {
-//         return builtins_set_e();
-//     }
-//     default: {
-//         break;
-//     }
-//     }
-//
-//     return EXIT_SUCCESS;
-// }
-
-#define UNSET_NOTHING_TO_UNSET "ncsh unset: nothing to unset, please pass in a value to unset."
 [[nodiscard]]
 static int builtins_unset(Str* restrict strs, Shell* restrict shell, Arena* restrict scratch)
 {

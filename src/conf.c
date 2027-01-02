@@ -16,14 +16,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "alias.h"
 #include "arena.h"
 #include "conf.h"
 #include "debug.h"
 #include "defines.h" // used for macro NCSH_MAX_INPUT
 #include "env.h"
 #include "types.h"
-#include "eskilib/efile.h"
 #include "eskilib/eresult.h"
 #include "eskilib/str.h"
 // #include "ttyio/ttyio.h"
@@ -117,76 +115,10 @@ enum eresult conf_history_file_set(Shell* restrict shell)
 #endif /* ifdef NCSH_HISTORY_TEST */
 }
 
-/* conf_path_add
- * The function which handles config items which add values to PATH.
- */
-#define PATH "PATH"
-#define PATH_ADD "PATH+="
-void conf_path_add(Str* path, char* restrict val, int len, Arena* restrict arena)
-{
-    assert(val && *val); assert(len > 0); assert(path->value);
-    if (len <= 0 || !path->length) {
-        return;
-    }
-
-    assert(!val[len - 1]);
-    debugf("adding to add %s to path\n", val);
-
-    Str new_path = {.length = path->length + (size_t)len};
-    new_path.value = arena_realloc(arena, new_path.length, char, path->value, path->length);
-    memcpy(new_path.value, path->value, path->length - 1);
-    new_path.value[path->length - 1] = ':';
-    memcpy(new_path.value + path->length, val, (size_t)len);
-    path->value = new_path.value;
-    path->length = new_path.length;
-    debugf("Got new path to set %s\n", new_path.value);
-}
-
-/* conf_process
- * Iterate through the .ncshrc config file and perform any actions needed.
- */
-#define PATH_ADD "PATH+="
-#define ALIAS_ADD "ALIAS "
-void conf_process(FILE* restrict file, Shell* shell)
-{
-    int buffer_length;
-    char buffer[NCSH_MAX_INPUT] = {0};
-    bool update_path = false;
-    Str path_key = Str_Lit(NCSH_PATH_VAL);
-    Str* path = env_add_or_get(shell->env, path_key);
-
-    while ((buffer_length = efgets(buffer, sizeof(buffer), file)) != EOF) {
-        // efgets returns the number of bytes read: it counts the newline but not the null terminator, so it only
-        // matches the string length plus the null terminator when the line ends with a newline. use the real length.
-        int read_length = buffer_length;
-        size_t line_length = strlen(buffer);
-        if (line_length && buffer[line_length - 1] == '\r') { // ncshrc saved with CRLF line endings
-            buffer[--line_length] = '\0';
-        }
-        buffer_length = (int)line_length + 1;
-
-        // Add to path (6 because PATH+=)
-        // > 7: at least one character after PATH+= or ALIAS
-        if (buffer_length > 7 && !memcmp(buffer, PATH_ADD, sizeof(PATH_ADD) - 1)) {
-            conf_path_add(path, buffer + 6, buffer_length - 6, &shell->arena);
-            update_path = true;
-        }
-        // Aliasing (6 because 'ALIAS aliased=alias')
-        else if (buffer_length > 7 && !memcmp(buffer, ALIAS_ADD, sizeof(ALIAS_ADD) - 1)) {
-            alias_add(Str(buffer + 6, (size_t)(buffer_length - 6)));
-        }
-
-        memset(buffer, '\0', (size_t)read_length);
-    }
-
-    if (path->length && update_path) {
-        setenv(PATH, path->value, true);
-    }
-}
-
 /* conf_file_load
- * Loads the .ncshrc file and processes it by calling conf_process if file could be loaded.
- * Returns: enum eresult, E_SUCCESS if config file loaded or user doesn't want one.
+ * Make sure the rc file exists: an empty one is created when there's none. It's a script, main.c runs it once the
+ * shell is set up.
+ * Returns: enum eresult, E_SUCCESS when it exists or was created.
  */
 [[nodiscard]]
 enum eresult conf_file_load(Shell* restrict shell)
@@ -222,7 +154,6 @@ enum eresult conf_file_load(Shell* restrict shell)
         return E_SUCCESS;
     }
 
-    // the rc file is a script: main.c runs it once the shell is set up (rc_run)
     fclose(file);
     return E_SUCCESS;
 }

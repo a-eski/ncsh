@@ -17,8 +17,6 @@
 #include "debug.h"
 #endif /* ifdef NCSH_DEBUG */
 
-#include "eskilib/efile.c"
-
 #ifndef TERMINFO_DIRS
 #define TERMINFO_DIRS "" // this is defined at compile time.
 #endif /* ifndef TERMINFO_DIRS */

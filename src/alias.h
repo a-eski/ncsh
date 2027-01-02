@@ -15,12 +15,6 @@ Str alias_check(Str alias);
 [[nodiscard]]
 const char* alias_name(size_t i);
 
-/* alias_add
- * Add an alias from a line read from .ncshrc config file.
- * val is in form "cmd=command".
- */
-void alias_add(Str alias);
-
 /* alias_remove
  * Remove the alias named alias. Returns: false when there's no such alias.
  */

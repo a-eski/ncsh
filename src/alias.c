@@ -36,22 +36,6 @@ const char* alias_name(size_t i)
     return i < aliases.count ? aliases.keys[i].value : NULL;
 }
 
-void alias_add(Str alias)
-{
-    assert(alias.value); assert(strlen(alias.value) + 1 == alias.length);
-    debugf("trying to add alias: %s\n", alias.value);
-
-    const char* equals = strchr(alias.value, '=');
-    if (!equals || equals == alias.value) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
-        return;
-    }
-    Str name = estrown(alias);
-    name.value[equals - alias.value] = '\0';
-    name.length = (size_t)(equals - alias.value) + 1;
-    alias_set(name, Str_Get((char*)equals + 1));
-    free(name.value);
-}
-
 bool alias_remove(Str alias)
 {
     Str* command = hash_get(&aliases, alias);

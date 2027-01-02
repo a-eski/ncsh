@@ -236,6 +236,8 @@ printf 'if true; then\n' > login/.profile
 check "a profile with a syntax error" "on" 0 in_home "$NCSH" -lc 'echo on'
 printf 'PATH+=":$HOME/a"\nPATH+="$HOME/b"\nPATH+=/old/c\nPATH+=~/d\n' > login/.config/ncsh/ncshrc
 check "PATH+= in ncshrc" "$TMP/login/a:$TMP/login/b:/old/c:$TMP/login/d" 0 in_home "$NCSH" -ic 'echo ${PATH#"'"$PATH"':"}'
+printf 'ALIAS\r\nALIAS ll=echo "it'"'"'s"\r\nALIAS g=echo last' > login/.config/ncsh/ncshrc
+check "ALIAS in an ncshrc with Windows line ends" $'it'"'"$'s\nlast' 0 in_home bash -c "printf 'll\ng\n' | \"$NCSH\" -i 2>/dev/null"
 check "--version" "$("$NCSH" --version)" 0 "$NCSH" --version
 check "--help" "$("$NCSH" --help)" 0 "$NCSH" --help
 

@@ -145,7 +145,6 @@ make fuzz_lex # or make fp, lexer
 make fuzz_parse # or make fpa, lexer + parser
 make fuzz_expand # or make fex, word expansion of every word in the syntax tree
 make fuzz_vm_math # or make fvm, $(( )) arithmetic and test conditions
-make fuzz_conf # or make fcf, rc file (ncshrc) processing
 make fuzz_script # or make fsc, noninteractive mode: scripts split into commands, lexed and parsed (nothing runs)
 make fuzz_history # or make fh, history file loading + autocompletion hints
 make fuzz_z # or make fz, z directory matching
