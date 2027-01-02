@@ -461,31 +461,19 @@ static void startup_file_run(Shell* restrict shell, const char* restrict path, b
     fclose(file);
 
     Script script = script_init(Str(sbuf_str(&text).value, text.used));
-    while (true) {
-        Arena cmd_scratch = scratch;
-        Str cmd;
-        if (!script_next(&script, &cmd, &cmd_scratch)) {
-            break;
-        }
-        if (script.unterminated) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", path, script.cmd_line);
-            break;
-        }
-        shell->input.buffer = cmd.value;
-        shell->input.pos = cmd.length;
-        shell->line_base = script.cmd_line;
-        int rv = interpreter_run(shell, cmd_scratch);
+    int rv;
+    while (interpreter_run_next(shell, &script, 1, &rv, scratch)) {
         if (rv == EXIT_SYNTAX_ERROR) {
             tty_fprintln(stderr, "ncsh: %s: line %zu: syntax error", path, script.cmd_line);
         }
         if (rv == EXIT_SUCCESS_END || shell->exit_requested) { // exit in the file: keep the shell running
             shell->exit_requested = false;
-            break;
+            return;
         }
     }
-    shell->input.buffer = NULL;
-    shell->input.pos = 0;
-    shell->line_base = 0;
+    if (script.unterminated) {
+        tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", path, script.cmd_line);
+    }
 }
 
 /* Options
@@ -778,25 +766,8 @@ static char* noninteractive_read_all(int fd, size_t* restrict len)
 [[nodiscard]]
 static int script_run(Script* restrict script, const char* restrict name, Shell* restrict shell)
 {
-    while (true) {
-        Arena scratch = shell->scratch; // reset for each command
-        Str cmd;
-        if (!script_next(script, &cmd, &scratch)) {
-            break;
-        }
-
-        if (script->unterminated) {
-            tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", name, script->cmd_line);
-            return 2;
-        }
-
-        shell->input.buffer = cmd.value;
-        shell->input.pos = cmd.length;
-        shell->line_base = script->cmd_line;
-        int rv = interpreter_run(shell, scratch);
-        shell->input.buffer = NULL;
-        shell->input.pos = 0;
-
+    int rv;
+    while (interpreter_run_next(shell, script, 1, &rv, shell->scratch)) {
         if (rv == EXIT_SUCCESS_END) {
             break;
         }
@@ -807,6 +778,10 @@ static int script_run(Script* restrict script, const char* restrict name, Shell*
         if (rv == EXIT_FAILURE) {
             return EXIT_FAILURE;
         }
+    }
+    if (script->unterminated) {
+        tty_fprintln(stderr, "ncsh: %s: line %zu: unexpected end of file", name, script->cmd_line);
+        return 2;
     }
 
     exec_exit_trap(shell, shell->scratch);

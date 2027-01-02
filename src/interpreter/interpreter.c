@@ -3,6 +3,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -295,35 +296,44 @@ int interpreter_run(Shell* restrict shell, Arena scratch)
     return exec_run(parsed.root, shell, scratch);
 }
 
+bool interpreter_run_next(Shell* restrict shell, Script* restrict script, size_t base, int* restrict rv, Arena scratch)
+{
+    assert(shell); assert(script); assert(rv);
+
+    Str cmd;
+    if (!script_next(script, &cmd, &scratch) || script->unterminated) {
+        return false;
+    }
+
+    char* buffer = shell->input.buffer;
+    size_t pos = shell->input.pos;
+    size_t line_base = shell->line_base;
+    shell->input.buffer = cmd.value;
+    shell->input.pos = cmd.length;
+    shell->line_base = base + script->cmd_line - 1;
+    *rv = interpreter_run(shell, scratch);
+    shell->input.buffer = buffer;
+    shell->input.pos = pos;
+    shell->line_base = line_base;
+    return true;
+}
+
 int interpreter_run_source(Shell* restrict shell, Str source, Arena scratch)
 {
     Script script = script_init(source);
     size_t base = shell->lineno ? shell->lineno : 1; // $( ) on line 5: its first line is line 5
-    while (true) {
-        Arena cmd_scratch = scratch; // reset for each command
-        Str cmd;
-        if (!script_next(&script, &cmd, &cmd_scratch)) {
-            return EXIT_SUCCESS;
-        }
-        if (script.unterminated) {
-            tty_fprintln(stderr, "ncsh: unexpected end of file");
-            shell->status = 2;
-            return EXIT_SYNTAX_ERROR;
-        }
-
-        char* buffer = shell->input.buffer;
-        size_t pos = shell->input.pos;
-        shell->input.buffer = cmd.value;
-        shell->input.pos = cmd.length;
-        shell->line_base = base + script.cmd_line - 1;
-        int rv = interpreter_run(shell, cmd_scratch);
-        shell->input.buffer = buffer;
-        shell->input.pos = pos;
-
+    int rv;
+    while (interpreter_run_next(shell, &script, base, &rv, scratch)) {
         if (rv == EXIT_SUCCESS_END || rv == EXIT_FAILURE || rv == EXIT_SYNTAX_ERROR) {
             return rv;
         }
     }
+    if (script.unterminated) {
+        tty_fprintln(stderr, "ncsh: unexpected end of file");
+        shell->status = 2;
+        return EXIT_SYNTAX_ERROR;
+    }
+    return EXIT_SUCCESS;
 }
 
 Str interpreter_command_substitution(Shell* restrict shell, Str cmd, Arena* restrict scratch, int* restrict status)

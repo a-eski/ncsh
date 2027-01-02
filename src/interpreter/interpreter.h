@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../types.h"
+#include "script.h"
 
 /* interpreter_run
  * Lex, parse, perform semantic analysis, and execute.
@@ -16,6 +17,14 @@
  * needs more lines (if without fi, an open quote): nothing ran.
  */
 int interpreter_run(Shell* restrict shell, Arena scratch);
+
+/* interpreter_run_next
+ * Run the next command of script, whose first line is line number base.
+ * rv is what interpreter_run returned.
+ * Returns: false when nothing ran: at the end, or when the rest of it isn't a complete command (script->unterminated).
+ */
+[[nodiscard]]
+bool interpreter_run_next(Shell* restrict shell, Script* restrict script, size_t base, int* restrict rv, Arena scratch);
 
 /* interpreter_run_source
  * Run source (several lines, like a script or the inside of $( )) command by command.
