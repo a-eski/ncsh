@@ -18,43 +18,20 @@
 #include "ps1.h"
 #include "word.h"
 
-typedef struct {
-    char* buf;
-    size_t len;
-    size_t cap;
-    Arena* scratch;
-} Ps1;
-
-static void ps1_add(Ps1* restrict p, const char* restrict s, size_t n)
-{
-    if (p->len + n + 1 > p->cap) {
-        size_t capacity = (p->len + n + 1) * 2;
-        char* grown = arena_malloc(p->scratch, capacity, char);
-        if (p->len) {
-            memcpy(grown, p->buf, p->len);
-        }
-        p->buf = grown;
-        p->cap = capacity;
-    }
-    memcpy(p->buf + p->len, s, n);
-    p->len += n;
-    p->buf[p->len] = 0;
-}
-
 /* ps1_add_name
  * Text that isn't the prompt's own, like a directory: a $ in it isn't expanded.
  */
-static void ps1_add_name(Ps1* restrict p, const char* restrict s, bool expanded)
+static void ps1_add_name(Str_Buffer* restrict p, const char* restrict s, bool expanded)
 {
     for (; *s; ++s) {
         if (expanded && strchr("$`\\", *s)) {
-            ps1_add(p, "\\", 1);
+            sbuf_add(p, "\\", 1);
         }
-        ps1_add(p, s, 1);
+        sbuf_add(p, s, 1);
     }
 }
 
-static void ps1_add_time(Ps1* restrict p, const char* restrict format)
+static void ps1_add_time(Str_Buffer* restrict p, const char* restrict format)
 {
     char buf[256];
     time_t now = time(NULL);
@@ -63,14 +40,14 @@ static void ps1_add_time(Ps1* restrict p, const char* restrict format)
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
     size_t n = localtime_r(&now, &tm) ? strftime(buf, sizeof(buf), format, &tm) : 0;
 #pragma GCC diagnostic pop
-    ps1_add(p, buf, n);
+    sbuf_add(p, buf, n);
 }
 
 /* ps1_directory
  * \w: the current directory with ~ for $HOME, and only its last $PROMPT_DIRTRIM parts when that's set.
  * \W: its last part.
  */
-static void ps1_directory(Ps1* restrict p, Shell* restrict shell, bool last, bool expanded)
+static void ps1_directory(Str_Buffer* restrict p, Shell* restrict shell, bool last, bool expanded)
 {
     char cwd[PATH_MAX];
     const char* pwd = getenv("PWD");
@@ -102,35 +79,35 @@ static void ps1_directory(Ps1* restrict p, Shell* restrict shell, bool last, boo
             ;
     }
     if (trim > 0 && start > first) {
-        ps1_add(p, dir, (size_t)(first - dir));
-        ps1_add(p, *dir == '~' ? "/..." : "...", *dir == '~' ? 4 : 3);
+        sbuf_add(p, dir, (size_t)(first - dir));
+        sbuf_add(p, *dir == '~' ? "/..." : "...", *dir == '~' ? 4 : 3);
         dir = start;
     }
     ps1_add_name(p, dir, expanded);
 }
 
-static void ps1_number(Ps1* restrict p, unsigned long long n)
+static void ps1_number(Str_Buffer* restrict p, unsigned long long n)
 {
     char buf[32];
-    ps1_add(p, buf, (size_t)snprintf(buf, sizeof(buf), "%llu", n));
+    sbuf_add(p, buf, (size_t)snprintf(buf, sizeof(buf), "%llu", n));
 }
 
 /* ps1_escape
  * The escape after a backslash, s[0]. Returns: how many characters it has, 0 when it isn't one.
  */
 [[nodiscard]]
-static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restrict shell, bool expanded)
+static size_t ps1_escape(Str_Buffer* restrict p, const char* restrict s, Shell* restrict shell, bool expanded)
 {
     switch (s[0]) {
-    case 'a': ps1_add(p, "\a", 1); return 1;
-    case 'e': ps1_add(p, "\033", 1); return 1;
-    case 'n': ps1_add(p, "\n", 1); return 1;
-    case 'r': ps1_add(p, "\r", 1); return 1;
+    case 'a': sbuf_add(p, "\a", 1); return 1;
+    case 'e': sbuf_add(p, "\033", 1); return 1;
+    case 'n': sbuf_add(p, "\n", 1); return 1;
+    case 'r': sbuf_add(p, "\r", 1); return 1;
     case '[':
     case ']': return 1;
-    case '\\': ps1_add(p, "\\", 1); return 1;
+    case '\\': sbuf_add(p, "\\", 1); return 1;
     case '$':
-        ps1_add(p, geteuid() ? (expanded ? "\\$" : "$") : "#", geteuid() && expanded ? 2 : 1);
+        sbuf_add(p, geteuid() ? (expanded ? "\\$" : "$") : "#", geteuid() && expanded ? 2 : 1);
         return 1;
     case 'd': ps1_add_time(p, "%a %b %d"); return 1;
     case 't': ps1_add_time(p, "%H:%M:%S"); return 1;
@@ -143,7 +120,7 @@ static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restric
             return 0;
         }
         size_t n = (size_t)(end - s) - 2;
-        ps1_add_time(p, n ? estrndup(s + 2, n, p->scratch).value : "%X");
+        ps1_add_time(p, n ? estrndup(s + 2, n, p->arena).value : "%X");
         return n + 3;
     }
     case 'u': {
@@ -174,7 +151,7 @@ static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restric
         return 1;
     }
     case 'v':
-    case 'V': ps1_add(p, NCSH_VERSION, strlen(NCSH_VERSION)); return 1;
+    case 'V': sbuf_add(p, NCSH_VERSION, strlen(NCSH_VERSION)); return 1;
     case 'j': ps1_number(p, jobs_count(&shell->pcs)); return 1;
     case '!': ps1_number(p, bestlineHistoryCount() + 1ULL); return 1;
     case '#': ps1_number(p, shell->command_number + 1ULL); return 1;
@@ -188,7 +165,7 @@ static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restric
                 value = value * 8 + (unsigned)(s[n] - '0');
             }
             char c = (char)value;
-            ps1_add(p, &c, c ? 1 : 0);
+            sbuf_add(p, &c, c ? 1 : 0);
             return n;
         }
         return 0;
@@ -197,18 +174,17 @@ static size_t ps1_escape(Ps1* restrict p, const char* restrict s, Shell* restric
 
 Str ps1_expand(Str text, Shell* restrict shell, Arena* restrict scratch)
 {
-    Ps1 p = {.scratch = scratch};
-    ps1_add(&p, "", 0);
+    Str_Buffer p = {.arena = scratch};
     bool expanded = shell->shopt[SHOPT_PROMPTVARS];
     for (const char* s = text.value ? text.value : ""; *s;) {
         size_t n = *s == '\\' ? ps1_escape(&p, s + 1, shell, expanded) : 0;
         if (!n) {
-            ps1_add(&p, s, 1);
+            sbuf_add(&p, s, 1);
         }
         s += n + 1;
     }
-    Str decoded = {.value = p.buf, .length = p.len + 1};
-    if (!expanded || !strpbrk(p.buf, "$`\\")) {
+    Str decoded = sbuf_str(&p);
+    if (!expanded || !strpbrk(decoded.value, "$`\\")) {
         return decoded;
     }
     int status = shell->status; // $? in the prompt, and after it, is the last command's

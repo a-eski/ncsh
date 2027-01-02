@@ -333,6 +333,21 @@ void vars_append_str_test()
     VARS_TEST_TEARDOWN;
 }
 
+void vars_set_num_test()
+{
+    VARS_TEST_SETUP;
+
+    eassert(vars_set_num(&shell, Str_Lit("n"), 42));
+    eassert(estrcmp(vars_str(shell.vars, Str_Lit("n")), Str_Lit("42")));
+    eassert(vars_set_num(&shell, Str_Lit("n"), LLONG_MIN));
+    eassert(estrcmp(vars_str(shell.vars, Str_Lit("n")), Str_Lit("-9223372036854775808")));
+    vars_get(shell.vars, Str_Lit("n"))->readonly = true;
+    eassert(!vars_set_num(&shell, Str_Lit("n"), 1));
+    eassert(estrcmp(vars_str(shell.vars, Str_Lit("n")), Str_Lit("-9223372036854775808")));
+
+    VARS_TEST_TEARDOWN;
+}
+
 void vars_tests()
 {
     etest_start();
@@ -351,6 +366,7 @@ void vars_tests()
     etest_run(assoc_insertion_order_test);
     etest_run(assoc_many_keys_test);
     etest_run(vars_str_test);
+    etest_run(vars_set_num_test);
     etest_run(vars_long_name_exported_test);
     etest_run(assoc_from_scalar_and_array_test);
 

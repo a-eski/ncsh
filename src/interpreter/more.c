@@ -438,9 +438,7 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
     else {
         stored = vars_unset(shell, Str_Lit("OPTARG"));
     }
-    char number[32];
-    int n = snprintf(number, sizeof(number), "%zu", at + 1);
-    stored &= vars_set_str(shell, Str_Lit("OPTIND"), (Str){.value = number, .length = (size_t)n + 1});
+    stored &= vars_set_num(shell, Str_Lit("OPTIND"), (long long)at + 1);
     shell->getopts_pos = status ? 0 : pos;
     if (!named) {
         tty_fprintln(stderr, "ncsh: getopts: `%s': not a valid identifier", name.value);

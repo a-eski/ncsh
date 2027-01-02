@@ -25,9 +25,7 @@
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 
 typedef struct {
-    char* buf;
-    size_t len;
-    size_t cap;
+    Str_Buffer out;
     Arena* scratch;
     bool stop;  // \c in a %b argument: no more output at all
     int status; // 1 after an invalid number
@@ -42,21 +40,7 @@ static void pf_add(Printf* restrict p, const char* restrict s, size_t n)
     if (p->stop) {
         return;
     }
-    if (p->len + n + 1 > p->cap) {
-        size_t capacity = p->cap ? p->cap * 2 : 256;
-        while (capacity < p->len + n + 1) {
-            capacity *= 2;
-        }
-        char* grown = arena_malloc(p->scratch, capacity, char);
-        if (p->len) {
-            memcpy(grown, p->buf, p->len);
-        }
-        p->buf = grown;
-        p->cap = capacity;
-    }
-    memcpy(p->buf + p->len, s, n);
-    p->len += n;
-    p->buf[p->len] = 0;
+    sbuf_add(&p->out, s, n);
 }
 
 static void pf_addc(Printf* restrict p, char c)
@@ -188,7 +172,7 @@ static size_t pf_escape(Printf* restrict p, const char* restrict s, bool in_b)
 
 size_t printf_echo_escapes(char* restrict out, Str text, bool* restrict stop, Arena* restrict scratch)
 {
-    Printf p = {.scratch = scratch};
+    Printf p = {.out.arena = scratch, .scratch = scratch};
     for (const char* s = text.value; *s && !p.stop;) {
         if (*s != '\\') {
             pf_addc(&p, *s++);
@@ -203,10 +187,10 @@ size_t printf_echo_escapes(char* restrict out, Str text, bool* restrict stop, Ar
         }
     }
     *stop = p.stop;
-    if (p.len) {
-        memcpy(out, p.buf, p.len); // an escape is never longer than its text
+    if (p.out.used) {
+        memcpy(out, p.out.value, p.out.used); // an escape is never longer than its text
     }
-    return p.len;
+    return p.out.used;
 }
 
 [[nodiscard]]
@@ -521,7 +505,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 arg = "";
             }
             if (conv != 's') { // the converted text, then the width and precision of %s
-                Printf inner = {.scratch = p->scratch};
+                Printf inner = {.out.arena = p->scratch, .scratch = p->scratch};
                 if (conv == 'b') {
                     for (size_t a = 0; arg[a] && !inner.stop; ++a) {
                         if (arg[a] == '\\') {
@@ -535,7 +519,7 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 else {
                     pf_quote(&inner, arg);
                 }
-                arg = inner.buf ? inner.buf : "";
+                arg = sbuf_str(&inner.out).value;
                 if (inner.stop) { // \c: this argument's text up to it, then no more output
                     spec[n] = 's';
                     spec[n + 1] = 0;
@@ -579,7 +563,8 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
         return 2;
     }
 
-    Printf p = {.scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1, .shell = shell};
+    Printf p = {
+        .out.arena = scratch, .scratch = scratch, .args = argv + i + 1, .argc = argc - i - 1, .shell = shell};
     const char* format = argv[i].value;
     do {
         size_t before = p.next;
@@ -590,14 +575,13 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
     } while (p.next < p.argc && !p.stop);
 
     if (var.value) {
-        Str value = {.value = p.buf ? p.buf : "", .length = p.len + 1};
-        int set = exec_assign_to(shell, var, value, scratch);
+        int set = exec_assign_to(shell, var, sbuf_str(&p.out), scratch);
         if (set == 2) {
             tty_fprintln(stderr, "ncsh: printf: `%s': not a valid identifier", var.value);
         }
         return set ? set : p.status;
     }
-    if (tty_dwrite(STDOUT_FILENO, p.buf, p.len) == EOF) {
+    if (tty_dwrite(STDOUT_FILENO, p.out.value, p.out.used) == EOF) {
         tty_fprintln(stderr, "ncsh: printf: write error: %s", strerror(errno));
         return EXIT_FAILURE;
     }

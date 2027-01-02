@@ -222,10 +222,8 @@ static void arith_var_set_sub(Arith* restrict a, const char* restrict name, size
     if (a->skip) {
         return;
     }
-    char num[32];
-    int n = snprintf(num, sizeof(num), "%lld", (long long)value);
     Str key = estrndup(name, name_len, a->scratch);
-    Str v = {.value = num, .length = (size_t)n + 1};
+    Str v = estrnum(value, a->scratch);
     if (vars_assoc_get(a->sh->vars, key)) {
         Assoc* m = vars_assoc(a->sh, key, false);
         if (!m) {

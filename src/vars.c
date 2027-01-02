@@ -299,6 +299,13 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
     return true;
 }
 
+bool vars_set_num(Shell* restrict shell, Str key, long long value)
+{
+    char text[32];
+    Arena memory = {.start = text, .end = text + sizeof(text)}; // there's a copy in the variable
+    return vars_set_str(shell, key, estrnum(value, &memory));
+}
+
 /* str_concat
  * a and b joined, on the heap.
  */

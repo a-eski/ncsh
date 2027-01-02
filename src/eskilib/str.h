@@ -336,6 +336,74 @@ enodiscard static inline Str* sb_to_joined_str(Str_Builder* restrict sb, char jo
     return estrsjoin(sb->strs, sb->n, joiner, a);
 }
 
+/* Str_Buffer
+ * Text that grows while it's added to: {.arena = arena} is an empty one.
+ */
+typedef struct {
+    char* value; // NULL until something is added, then null-terminated
+    size_t used; // without the null terminator, unlike the length of a Str
+    size_t capacity;
+    Arena* arena;
+} Str_Buffer;
+
+/* sbuf_reserve
+ * Make room for n more characters and the null terminator.
+ */
+[[maybe_unused]]
+static void sbuf_reserve(Str_Buffer* restrict b, size_t n)
+{
+    assert(b); assert(b->arena);
+    size_t needed = b->used + n + 1;
+    if (needed <= b->capacity) {
+        return;
+    }
+    size_t capacity = b->capacity ? b->capacity * 2 : 128;
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    char* grown = arena_malloc(b->arena, capacity, char);
+    if (b->used) {
+        memcpy(grown, b->value, b->used);
+    }
+    b->value = grown;
+    b->capacity = capacity;
+}
+
+/* sbuf_add
+ * Add the n characters at s.
+ */
+[[maybe_unused]]
+static void sbuf_add(Str_Buffer* restrict b, const char* restrict s, size_t n)
+{
+    sbuf_reserve(b, n);
+    memcpy(b->value + b->used, s, n);
+    b->used += n;
+    b->value[b->used] = 0;
+}
+
+/* sbuf_read
+ * Add the rest of file.
+ */
+[[maybe_unused]]
+static void sbuf_read(Str_Buffer* restrict b, FILE* restrict file)
+{
+    size_t n;
+    do {
+        sbuf_reserve(b, 4095);
+        n = fread(b->value + b->used, 1, b->capacity - b->used - 1, file);
+        b->used += n;
+    } while (n);
+    b->value[b->used] = 0;
+}
+
+/* sbuf_str
+ * The text, not a copy: it's valid until something is added.
+ */
+enodiscard static inline Str sbuf_str(const Str_Buffer* restrict b)
+{
+    return b->value ? (Str){.value = b->value, .length = b->used + 1} : Str_Lit("");
+}
+
 // start with non decimal numbers
 // TODO: work on a solution for parsing out integers
 // TODO: work on a solution for checking then parsing out decimals
@@ -426,6 +494,15 @@ enodiscard static inline Num estrtonum(Str s)
     }
 
     return (Num){.type = N_INT, .value.i = (int)(is_negative ? -rv : rv)};
+}
+
+/* estrnum
+ * An integer as text.
+ */
+enodiscard static inline Str estrnum(long long n, Arena* restrict a)
+{
+    char text[32];
+    return estrndup(text, (size_t)snprintf(text, sizeof(text), "%lld", n), a);
 }
 
 enodiscard static inline Str* numtostr(Num n, Arena* restrict arena)

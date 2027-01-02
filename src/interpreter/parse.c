@@ -1123,10 +1123,7 @@ Node* ast_copy(Node* restrict node, Arena* restrict arena)
 /* AST text, for jobs and type */
 
 typedef struct {
-    char* buf;
-    size_t len;
-    size_t cap;
-    Arena* a;
+    Str_Buffer out;
     bool full;    // ast_source: with here-documents, and however deep the commands are
     Redir** docs; // here-documents whose bodies come after the next newline
     size_t docs_count;
@@ -1136,21 +1133,7 @@ typedef struct {
 
 static void text_add(Text* restrict t, const char* restrict s, size_t n)
 {
-    if (t->len + n + 1 > t->cap) {
-        size_t capacity = t->cap ? t->cap * 2 : 128;
-        while (capacity < t->len + n + 1) {
-            capacity *= 2;
-        }
-        char* grown = arena_malloc(t->a, capacity, char);
-        if (t->len) {
-            memcpy(grown, t->buf, t->len);
-        }
-        t->buf = grown;
-        t->cap = capacity;
-    }
-    memcpy(t->buf + t->len, s, n);
-    t->len += n;
-    t->buf[t->len] = 0;
+    sbuf_add(&t->out, s, n);
 }
 
 static void text_str(Text* restrict t, const char* restrict s)
@@ -1193,7 +1176,7 @@ static void text_doc_push(Text* restrict t, Redir* restrict r)
     text_delimiter(t, r->target);
     text_str(t, r->quoted ? "'" : "");
     if (t->docs_count % 8 == 0) {
-        Redir** docs = arena_malloc(t->a, t->docs_count + 8, Redir*);
+        Redir** docs = arena_malloc(t->out.arena, t->docs_count + 8, Redir*);
         if (t->docs_count) {
             memcpy(docs, t->docs, t->docs_count * sizeof(Redir*));
         }
@@ -1449,17 +1432,15 @@ static void text_node(Text* restrict t, Node* restrict n, int depth)
 
 char* ast_text(Node* restrict node, Arena* restrict arena)
 {
-    Text t = {.a = arena};
-    text_add(&t, "", 0);
+    Text t = {.out.arena = arena};
     text_node(&t, node, 0);
-    return t.buf;
+    return sbuf_str(&t.out).value;
 }
 
 char* ast_source(Node* restrict node, Arena* restrict arena)
 {
-    Text t = {.a = arena, .full = true};
-    text_add(&t, "", 0);
+    Text t = {.out.arena = arena, .full = true};
     text_node(&t, node, 0);
     (void)text_docs(&t);
-    return t.buf;
+    return sbuf_str(&t.out).value;
 }

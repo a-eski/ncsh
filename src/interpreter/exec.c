@@ -1109,9 +1109,7 @@ static bool redir_store(Exec* restrict ex, Str name, int fd, Redir_Save* restric
         tty_perror("ncsh: redirection");
         return false;
     }
-    char number[16];
-    int n = snprintf(number, sizeof(number), "%d", high);
-    if (!vars_set_str(ex->sh, name, (Str){.value = number, .length = (size_t)n + 1})) {
+    if (!vars_set_num(ex->sh, name, high)) {
         tty_fprintln(stderr, "ncsh: %s: cannot assign fd to variable", name.value);
         close(high);
         return false;
@@ -1714,9 +1712,7 @@ static int exec_builtin_exec(Exec* restrict ex, Str* restrict argv, size_t argc,
     const char* level = ex->forked ? NULL : getenv("SHLVL"); // a subshell counts
     char* old_level = level ? estrdup(&Str_Get((char*)level), scratch)->value : NULL;
     if (old_level) {
-        char number[32];
-        snprintf(number, sizeof(number), "%ld", strtol(old_level, NULL, 10) - 1);
-        setenv("SHLVL", number, 1);
+        setenv("SHLVL", estrnum(strtol(old_level, NULL, 10) - 1, scratch).value, 1);
     }
     fflush(stdout);
     fflush(stderr);
@@ -1878,20 +1874,9 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
         tty_fprintln(stderr, "ncsh: %s: %s", path, strerror(errno));
         return EXIT_FAILURE;
     }
-    size_t capacity = 4096, len = 0;
-    char* buf = arena_malloc(scratch, capacity, char);
-    size_t r;
-    while ((r = fread(buf + len, 1, capacity - len - 1, f)) > 0) {
-        len += r;
-        if (len + 1 >= capacity) {
-            char* grown = arena_malloc(scratch, capacity * 2, char);
-            memcpy(grown, buf, len);
-            buf = grown;
-            capacity *= 2;
-        }
-    }
+    Str_Buffer text = {.arena = scratch};
+    sbuf_read(&text, f);
     fclose(f);
-    buf[len] = 0;
 
     // arguments after the file are its positional parameters while it runs
     Params_Save saved = {0};
@@ -1900,7 +1885,7 @@ static int exec_builtin_source(Exec* restrict ex, Str* restrict argv, size_t arg
     }
     ++ex->func_depth; // return works in a sourced file
     frames_push(ex->sh, "source", false);
-    int status = exec_source_text(ex, (Str){.value = buf, .length = len + 1}, 1, *scratch);
+    int status = exec_source_text(ex, sbuf_str(&text), 1, *scratch);
     frames_pop(ex->sh, false);
     --ex->func_depth;
     if (ex->returning) {
@@ -2328,12 +2313,8 @@ static int exec_builtin_wait(Exec* restrict ex, Str* restrict argv, size_t argc)
         id = (pid_t)pid;
         status = exec_wait_pid(ex, id, &interrupted);
     }
-    if (var.value && id) {
-        char number[32];
-        int n = snprintf(number, sizeof(number), "%ld", (long)id);
-        if (!vars_set_str(ex->sh, var, (Str){.value = number, .length = (size_t)n + 1})) {
-            return EXIT_FAILURE;
-        }
+    if (var.value && id && !vars_set_num(ex->sh, var, id)) {
+        return EXIT_FAILURE;
     }
     return status;
 }

@@ -452,8 +452,7 @@ static void startup_file_run(Shell* restrict shell, const char* restrict path, b
         return;
     }
     Arena scratch = shell->scratch;
-    size_t capacity = 4096, len = 0;
-    char* text = arena_malloc(&scratch, capacity, char);
+    Str_Buffer text = {.arena = &scratch};
     char line[NCSH_MAX_INPUT];
     while (fgets(line, sizeof(line), file)) {
         size_t line_len = strlen(line);
@@ -466,22 +465,12 @@ static void startup_file_run(Shell* restrict shell, const char* restrict path, b
         }
         Str translated = rc ? rc_translate_line(line, line_len, &scratch)
                             : (Str){.value = line, .length = line_len + 1};
-        size_t need = len + translated.length + 1;
-        if (need > capacity) {
-            while (capacity < need) {
-                capacity *= 2;
-            }
-            char* grown = arena_malloc(&scratch, capacity, char);
-            memcpy(grown, text, len);
-            text = grown;
-        }
-        memcpy(text + len, translated.value, translated.length - 1);
-        len += translated.length - 1;
-        text[len++] = '\n';
+        sbuf_add(&text, translated.value, translated.length - 1);
+        sbuf_add(&text, "\n", 1);
     }
     fclose(file);
 
-    Script script = script_init((Str){.value = text, .length = len});
+    Script script = script_init(Str(sbuf_str(&text).value, text.used));
     while (true) {
         Arena cmd_scratch = scratch;
         Str cmd;
@@ -557,10 +546,8 @@ static void params_init(Shell* restrict shell, const Options* restrict options)
  */
 static void variable_init(Shell* restrict shell, Str name, long value, bool constant)
 {
-    char number[32];
-    int n = snprintf(number, sizeof(number), "%ld", value);
     (void)vars_unset(shell, name); // from the environment
-    (void)vars_set_str(shell, name, (Str){.value = number, .length = (size_t)n + 1});
+    (void)vars_set_num(shell, name, value);
     Var* var = vars_get(shell->vars, name);
     var->attrs.integer = constant;
     var->readonly = constant;

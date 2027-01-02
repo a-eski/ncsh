@@ -112,6 +112,12 @@ Var* vars_add_or_get(Vars* restrict vars, Str key);
 [[nodiscard]]
 bool vars_set_str(Shell* restrict shell, Str key, Str value);
 
+/* vars_set_num
+ * vars_set_str with an integer.
+ */
+[[nodiscard]]
+bool vars_set_num(Shell* restrict shell, Str key, long long value);
+
 /* vars_append_str
  * NAME+=value: append to the string, or to element 0 of an array. The string has room to grow, so appending in a loop
  * doesn't copy it each time. value must not be the variable's own.

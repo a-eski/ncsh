@@ -1099,6 +1099,106 @@ void numpowi_test()
     eassert(powi(1, INT_MAX) == 1);
 }
 
+void estrnum_test()
+{
+    {
+        SCRATCH_ARENA_TEST_SETUP;
+        eassert(is(estrnum(0, &s), "0") && is(estrnum(-15, &s), "-15"));
+        eassert(is(estrnum(LLONG_MAX, &s), "9223372036854775807"));
+        SCRATCH_ARENA_TEST_TEARDOWN;
+    }
+
+    EXACTLY(longest, estrnum(LLONG_MIN, &s));
+    eassert(is(longest, "-9223372036854775808"));
+    EXACTLY_TEARDOWN;
+}
+
+void sbuf_empty_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Str_Buffer b = {.arena = &s};
+    eassert(is(sbuf_str(&b), ""));
+    sbuf_add(&b, "", 0);
+    eassert(is(sbuf_str(&b), "") && !b.used);
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void sbuf_add_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Str_Buffer b = {.arena = &s};
+    sbuf_add(&b, "one, ", 5);
+    sbuf_add(&b, "two and more", 3); // only what's asked for
+    eassert(is(sbuf_str(&b), "one, two") && b.used == 8);
+    sbuf_add(&b, "!", 1); // it can go on after sbuf_str
+    eassert(is(sbuf_str(&b), "one, two!"));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+static Str sbuf_of(size_t n, size_t step, Arena* restrict a) // n characters, step at a time
+{
+    char text[1000];
+    memset(text, 'x', sizeof(text));
+    Str_Buffer b = {.arena = a};
+    for (size_t i = 0; i < n; i += step) {
+        sbuf_add(&b, text, step);
+    }
+    return sbuf_str(&b);
+}
+
+void sbuf_grows_test()
+{
+    // around where it grows, and by more than twice what it has
+    size_t sizes[] = {1, 2, 126, 127, 128, 129, 255, 256, 257, 1000};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        for (size_t all = 0; all < 2; ++all) {
+            EXACTLY(str, sbuf_of(sizes[i], all ? sizes[i] : 1, &s));
+            eassert(str.length == sizes[i] + 1 && strlen(str.value) == sizes[i]);
+            eassert(strspn(str.value, "x") == sizes[i]);
+            EXACTLY_TEARDOWN;
+        }
+    }
+}
+
+static Str sbuf_of_file(FILE* file, const char* before, Arena* restrict a)
+{
+    rewind(file);
+    Str_Buffer b = {.arena = a};
+    sbuf_add(&b, before, strlen(before));
+    sbuf_read(&b, file);
+    return sbuf_str(&b);
+}
+
+void sbuf_read_test()
+{
+    size_t sizes[] = {0, 1, 4094, 4095, 4096, 4097, 8191, 8192, 20000}; // around where it grows
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        FILE* file = tmpfile();
+        eassert(file);
+        for (size_t k = 0; k < sizes[i]; ++k) {
+            fputc('a' + (int)(k % 26), file);
+        }
+        EXACTLY(str, sbuf_of_file(file, "", &s));
+        eassert(str.length == sizes[i] + 1 && strlen(str.value) == sizes[i]);
+        for (size_t k = 0; k < sizes[i]; ++k) {
+            eassert(str.value[k] == 'a' + (char)(k % 26));
+        }
+        EXACTLY_TEARDOWN;
+        fclose(file);
+    }
+}
+
+void sbuf_read_after_add_test()
+{
+    FILE* file = tmpfile();
+    eassert(file);
+    fputs("of the file\n", file);
+    EXACTLY(str, sbuf_of_file(file, "text ", &s));
+    eassert(is(str, "text of the file\n"));
+    EXACTLY_TEARDOWN;
+    fclose(file);
+}
+
 void str_tests()
 {
     etest_start();
@@ -1204,6 +1304,13 @@ void str_tests()
     etest_run(estrsjoin_exact_test);
     etest_run(estrsjoin_empty_parts_test);
     etest_run(estrisnum_not_numbers_test);
+    etest_run(estrnum_test);
+    etest_run(sbuf_empty_test);
+    etest_run(sbuf_add_test);
+    etest_run(sbuf_grows_test);
+    etest_run(sbuf_read_test);
+    etest_run(sbuf_read_after_add_test);
+
     etest_run(numtostr_test);
     etest_run(numtostr_long_double_test);
     etest_run(num_compare_test);

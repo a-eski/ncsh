@@ -110,14 +110,6 @@ static inline bool word_is_special_param(char c)
     return c == '@' || c == '*' || c == '#' || c == '?' || c == '$' || c == '!' || c == '-' || c == '0';
 }
 
-[[nodiscard]]
-static Str word_str_num(long long n, Arena* restrict scratch)
-{
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%lld", n);
-    return estrndup(buf, (size_t)len, scratch);
-}
-
 static void expand_text(Wctx* restrict ctx, Wbuf* restrict out, const char* restrict w, size_t len, bool in_dq,
                         bool tilde);
 
@@ -168,19 +160,19 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
     if (n == 1) {
         switch (name[0]) {
         case '#':
-            *value = word_str_num((long long)sh->params_count, ctx->scratch);
+            *value = estrnum((long long)sh->params_count, ctx->scratch);
             return true;
         case '?':
-            *value = word_str_num(sh->status, ctx->scratch);
+            *value = estrnum(sh->status, ctx->scratch);
             return true;
         case '$':
-            *value = word_str_num(sh->pid ? sh->pid : getpid(), ctx->scratch);
+            *value = estrnum(sh->pid ? sh->pid : getpid(), ctx->scratch);
             return true;
         case '!':
             if (!sh->last_bg_pid) {
                 return false;
             }
-            *value = word_str_num(sh->last_bg_pid, ctx->scratch);
+            *value = estrnum(sh->last_bg_pid, ctx->scratch);
             return true;
         case '-': { // the set options that are on
             char flags[16];
@@ -207,7 +199,7 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
 
     // bash's dynamic variables
     if (n == 6 && !memcmp(name, "LINENO", 6)) {
-        *value = word_str_num((long long)sh->lineno, ctx->scratch);
+        *value = estrnum((long long)sh->lineno, ctx->scratch);
         return true;
     }
     if (n == 6 && !memcmp(name, "RANDOM", 6)) {
@@ -216,16 +208,16 @@ static bool param_get(Wctx* restrict ctx, const char* restrict name, size_t n, S
             srand((unsigned)time(NULL) ^ (unsigned)getpid());
             seeded = true;
         }
-        *value = word_str_num(rand() % 32768, ctx->scratch);
+        *value = estrnum(rand() % 32768, ctx->scratch);
         return true;
     }
     if (n == 7 && !memcmp(name, "BASHPID", 7)) { // in a subshell: its own pid, $$ is the shell's
-        *value = word_str_num(getpid(), ctx->scratch);
+        *value = estrnum(getpid(), ctx->scratch);
         return true;
     }
     if (n == 7 && !memcmp(name, "SECONDS", 7)) {
         long now = (long)time(NULL);
-        *value = word_str_num(sh->start_time ? now - sh->start_time : 0, ctx->scratch);
+        *value = estrnum(sh->start_time ? now - sh->start_time : 0, ctx->scratch);
         return true;
     }
 
@@ -554,7 +546,7 @@ static void arith_substitute(Wctx* restrict ctx, Wbuf* restrict out, const char*
 {
     int64_t v;
     if (arith_text(ctx, expr, n, &v)) {
-        push_value(out, word_str_num((long long)v, ctx->scratch), in_dq);
+        push_value(out, estrnum((long long)v, ctx->scratch), in_dq);
     }
 }
 
@@ -875,7 +867,7 @@ static Array* array_lookup(Wctx* restrict ctx, const char* restrict name, size_t
         a->count = sh->pipestatus_count;
         for (size_t i = 0; i < a->count; ++i) {
             a->idx[i] = (int64_t)i;
-            a->vals[i] = word_str_num(sh->pipestatus[i], ctx->scratch);
+            a->vals[i] = estrnum(sh->pipestatus[i], ctx->scratch);
         }
         return a;
     }
@@ -1368,7 +1360,7 @@ static void expand_transform(Wctx* restrict ctx, Wbuf* restrict out, Param_Ref* 
     if (ref->list && array && form == 'k') { // the keys and values, each one a field
         Str* list = arena_malloc(ctx->scratch, ref->count * 2 + 1, Str);
         for (size_t i = 0; i < ref->count; ++i) {
-            list[2 * i] = ref->keys ? ref->keys[i] : word_str_num((long long)ref->idx[i], ctx->scratch);
+            list[2 * i] = ref->keys ? ref->keys[i] : estrnum((long long)ref->idx[i], ctx->scratch);
             list[2 * i + 1] = ref->values[i];
         }
         push_param_list(ctx, out, list, ref->count * 2, ref->which, in_dq, dq_marker);
@@ -1567,7 +1559,7 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             }
             Str* keys = arena_malloc(ctx->scratch, ref.count + 1, Str);
             for (size_t i = 0; i < ref.count; ++i) {
-                keys[i] = word_str_num((long long)ref.idx[i], ctx->scratch);
+                keys[i] = estrnum((long long)ref.idx[i], ctx->scratch);
             }
             push_param_list(ctx, out, keys, ref.count, ref.which, in_dq, dq_marker);
             return;
@@ -1610,12 +1602,12 @@ static void expand_brace(Wctx* restrict ctx, Wbuf* restrict out, const char* res
             return;
         }
         if (ref.list) {
-            push_value(out, word_str_num((long long)ref.count, ctx->scratch), in_dq);
+            push_value(out, estrnum((long long)ref.count, ctx->scratch), in_dq);
             return;
         }
         Str value;
         (void)ref_get(ctx, &ref, &value, true);
-        push_value(out, word_str_num((long long)char_count(value, locale_utf8(ctx->sh)), ctx->scratch), in_dq);
+        push_value(out, estrnum((long long)char_count(value, locale_utf8(ctx->sh)), ctx->scratch), in_dq);
         return;
     }
 
@@ -2435,7 +2427,7 @@ bool word_attributes(Str name, Str* restrict value, Shell* restrict shell, Arena
         if (!arith_eval(value->value, word_str_len(*value), shell, scratch, &v)) {
             return false;
         }
-        *value = word_str_num((long long)v, scratch);
+        *value = estrnum((long long)v, scratch);
     }
     if (var->attrs.lower || var->attrs.upper) {
         Transform t = {.op = var->attrs.upper ? '^' : ',', .doubled = true, .pattern = "", .utf8 = locale_utf8(shell)};

@@ -137,22 +137,11 @@ static int fc_edit(Str editor, long first, long last, bool reverse, Shell* restr
         shell->history_skip = true;
         return status ? status : EXIT_FAILURE;
     }
-    size_t capacity = 4096, len = 0;
-    char* text = arena_malloc(&scratch, capacity, char);
-    size_t n;
-    while ((n = fread(text + len, 1, capacity - len - 1, file)) > 0) {
-        len += n;
-        if (len + 1 == capacity) {
-            char* grown = arena_malloc(&scratch, capacity * 2, char);
-            memcpy(grown, text, len);
-            text = grown;
-            capacity *= 2;
-        }
-    }
-    text[len] = 0;
+    Str_Buffer text = {.arena = &scratch};
+    sbuf_read(&text, file);
     fclose(file);
     unlink(path);
-    return fc_rerun(text, stderr, shell, run, context, scratch);
+    return fc_rerun(sbuf_str(&text).value, stderr, shell, run, context, scratch);
 }
 
 int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run run, void* context,

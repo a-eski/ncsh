@@ -38,7 +38,7 @@ done | sort
 echo "== functions that never ran (interpreter)"
 for o in exec parse lex word arith test printf jobs script interpreter builtins; do
     never=$(gcov -n -f "$o.o" 2>/dev/null | grep -B1 "Lines executed:0.00%" | grep "^Function" |
-            sed "s/Function '//; s/'//" | grep -v "^\(sb_add\|estr\|numtostr\|signal_\)" | tr '\n' ' ')
+            sed "s/Function '//; s/'//" | grep -v "^\(sb_add\|sbuf_\|estr\|numtostr\|signal_\)" | tr '\n' ' ')
     [ -n "$never" ] && echo "$o: $never"
 done
 true
