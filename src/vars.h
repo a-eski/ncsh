@@ -22,6 +22,12 @@ void vars_new(Shell* restrict shell);
  */
 void vars_free(Shell* restrict shell);
 
+/* vars_at
+ * Returns: variable number i, up to vars->table.count. Its name is vars->table.keys[i]. It can be V_EMPTY.
+ */
+[[nodiscard]]
+Var* vars_at(const Vars* restrict vars, size_t i);
+
 /* var_clear
  * Free the value: the variable becomes V_EMPTY, and isn't readonly and has no attributes.
  */

@@ -1148,30 +1148,31 @@ bool builtins_set_letter(Shell* restrict shell, char letter, bool on)
 static int builtins_set(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
     if (argc < 2) {
-        for (size_t k = 0; k < shell->vars->capacity; ++k) {
-            Var_Entry* entry = shell->vars->slots[k];
-            if (!entry || entry->var.type == V_EMPTY) {
+        for (size_t k = 0; k < shell->vars->table.count; ++k) {
+            const char* name = shell->vars->table.keys[k].value;
+            Var* var = vars_at(shell->vars, k);
+            if (var->type == V_EMPTY) {
                 continue;
             }
-            Var* var = &entry->var;
             if (var->type == V_ASSOC) { // name=([key]="value" )
-                Assoc* m = var->val.m;
-                tty_print("%s=(", entry->name.value);
-                for (size_t e = 0; e < m->count; ++e) {
-                    tty_print("[%s]=\"%s\" ", m->keys[e].value, m->vals[e].value);
+                Hash* table = &var->val.m->table;
+                Str* vals = table->values;
+                tty_print("%s=(", name);
+                for (size_t e = 0; e < table->count; ++e) {
+                    tty_print("[%s]=\"%s\" ", table->keys[e].value, vals[e].value);
                 }
                 tty_print(")\n");
             }
             else if (var->type == V_ARRAY) { // name=([0]="a" [1]="b")
                 Array* arr = var->val.a;
-                tty_print("%s=(", entry->name.value);
+                tty_print("%s=(", name);
                 for (size_t e = 0; e < arr->count; ++e) {
                     tty_print("%s[%lld]=\"%s\"", e ? " " : "", (long long)arr->idx[e], arr->vals[e].value);
                 }
                 tty_print(")\n");
             }
             else {
-                tty_print("%s=%s\n", entry->name.value, var->val.s.value);
+                tty_print("%s=%s\n", name, var->val.s.value);
             }
         }
         return EXIT_SUCCESS;

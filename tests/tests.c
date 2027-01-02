@@ -8,7 +8,7 @@ extern void lexer_tests();
 extern void parser_tests();
 extern void vars_tests();
 extern void ac_tests();
-extern void hashset_tests();
+extern void hash_tests();
 extern void history_tests();
 extern void prompt_tests();
 extern void z_tests();
@@ -23,7 +23,7 @@ int main(int argc, char** argv)
     env_tests();
     str_tests();
     ac_tests();
-    hashset_tests();
+    hash_tests();
     history_tests();
     prompt_tests();
     z_tests();

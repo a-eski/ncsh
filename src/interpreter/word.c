@@ -968,9 +968,9 @@ static void ref_list_load(Wctx* restrict ctx, Param_Ref* restrict ref)
     }
     Assoc* m = vars_assoc_get(ctx->sh->vars, estrndup(ref->name, ref->name_len, ctx->scratch));
     if (m) {
-        ref->values = m->vals;
-        ref->count = m->count;
-        ref->keys = m->keys ? m->keys : arena_malloc(ctx->scratch, 1, Str);
+        ref->values = m->table.values;
+        ref->count = m->table.count;
+        ref->keys = m->table.keys ? m->table.keys : arena_malloc(ctx->scratch, 1, Str);
         return;
     }
     Array* a = array_lookup(ctx, ref->name, ref->name_len);
@@ -1248,12 +1248,13 @@ static void declared_elements(Wbuf* restrict out, Var* restrict v, bool pairs)
         }
         return;
     }
-    Assoc* m = v->val.m; // each one with a blank after it, like bash
-    for (size_t i = 0; i < m->count; ++i) {
+    Hash* table = &v->val.m->table; // each one with a blank after it, like bash
+    Str* vals = table->values;
+    for (size_t i = 0; i < table->count; ++i) {
         wb_push_n(out, open, strlen(open), M_QUOTED);
-        declared_key(out, m->keys[i].value);
+        declared_key(out, table->keys[i].value);
         wb_push_n(out, close, strlen(close), M_QUOTED);
-        declared_value(out, m->vals[i].value);
+        declared_value(out, vals[i].value);
         wb_push(out, ' ', M_QUOTED);
     }
 }
@@ -1428,16 +1429,16 @@ static void push_names(Wctx* restrict ctx, Wbuf* restrict out, const char* restr
                        bool in_dq, size_t dq_marker)
 {
     Vars* vars = ctx->sh->vars;
-    size_t capacity = vars->count + 1;
+    size_t capacity = vars->table.count + 1;
     for (char** e = environ; *e; ++e) {
         ++capacity;
     }
     Str* names = arena_malloc(ctx->scratch, capacity, Str);
     size_t count = 0;
-    for (size_t i = 0; i < vars->capacity; ++i) {
-        Var_Entry* entry = vars->slots[i];
-        if (entry && entry->var.type != V_EMPTY && !strncmp(entry->name.value, prefix, n)) {
-            names[count++] = entry->name;
+    for (size_t i = 0; i < vars->table.count; ++i) {
+        Str name = vars->table.keys[i];
+        if (vars_at(vars, i)->type != V_EMPTY && !strncmp(name.value, prefix, n)) {
+            names[count++] = name;
         }
     }
     for (char** e = environ; *e; ++e) {

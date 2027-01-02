@@ -93,6 +93,9 @@ typedef struct {
 } Vars;
 ```
 
+(Since then the table itself moved to `src/hash.c`, which the environment, associative arrays and `hash` use too. `Vars`
+keeps a `Var*` for each name in it.)
+
 Entries are allocated one by one, so growing the table moves the pointers in `slots` and not the entries. `Var*` stays
 valid while other variables are added.
 

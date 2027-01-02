@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/ttyio/ttyio.h"
 #include "../src/vars.h"
@@ -26,6 +27,7 @@ extern char** environ;
 
 #define VARS_TEST_TEARDOWN                                                                                             \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
     ARENA_TEST_TEARDOWN
 
 static bool str_is(Str* s, const char* expected)
@@ -139,21 +141,22 @@ void assoc_insertion_order_test()
 {
     VARS_TEST_SETUP;
     Assoc* m = vars_assoc(&shell, Str_Lit("m"), true);
-    eassert(m && m->count == 0);
+    eassert(m && m->table.count == 0);
     assoc_set(m, Str_Lit("zebra"), Str_Lit("z"));
     assoc_set(m, Str_Lit("apple"), Str_Lit("a"));
     assoc_set(m, Str_Lit("mango"), Str_Lit("m"));
-    eassert(m->count == 3);
-    eassert(str_is(&m->keys[0], "zebra") && str_is(&m->keys[1], "apple") && str_is(&m->keys[2], "mango"));
+    eassert(m->table.count == 3);
+    eassert(str_is(&m->table.keys[0], "zebra") && str_is(&m->table.keys[1], "apple"));
+    eassert(str_is(&m->table.keys[2], "mango"));
     eassert(str_is(assoc_get(m, Str_Lit("apple")), "a"));
     eassert(!assoc_get(m, Str_Lit("nope")));
     assoc_set(m, Str_Lit("apple"), Str_Lit("A")); // replaces in place
-    eassert(m->count == 3 && str_is(&m->keys[1], "apple") && str_is(assoc_get(m, Str_Lit("apple")), "A"));
+    eassert(m->table.count == 3 && str_is(&m->table.keys[1], "apple") && str_is(assoc_get(m, Str_Lit("apple")), "A"));
     assoc_unset(m, Str_Lit("zebra"));
-    eassert(m->count == 2 && !assoc_get(m, Str_Lit("zebra")));
+    eassert(m->table.count == 2 && !assoc_get(m, Str_Lit("zebra")));
     eassert(str_is(assoc_get(m, Str_Lit("mango")), "m")); // the index still finds the others
     assoc_unset(m, Str_Lit("nope"));
-    eassert(m->count == 2);
+    eassert(m->table.count == 2);
     eassert(vars_assoc_get(shell.vars, Str_Lit("m")) == m);
     VARS_TEST_TEARDOWN;
 }
@@ -168,7 +171,7 @@ void assoc_many_keys_test()
         snprintf(v, sizeof(v), "%d", i * 2);
         assoc_set(m, Str_Get(k), Str_Get(v));
     }
-    eassert(m->count == 2000);
+    eassert(m->table.count == 2000);
     for (int i = 0; i < 2000; i += 7) {
         char k[16], v[16];
         snprintf(k, sizeof(k), "key%d", i);
@@ -180,9 +183,9 @@ void assoc_many_keys_test()
         snprintf(k, sizeof(k), "key%d", i);
         assoc_unset(m, Str_Get(k));
     }
-    eassert(m->count == 1000);
+    eassert(m->table.count == 1000);
     eassert(!assoc_get(m, Str_Lit("key10")) && str_is(assoc_get(m, Str_Lit("key11")), "22"));
-    eassert(str_is(&m->keys[0], "key1")); // order kept after removals
+    eassert(str_is(&m->table.keys[0], "key1")); // order kept after removals
     VARS_TEST_TEARDOWN;
 }
 
@@ -233,10 +236,32 @@ void vars_unset_names_are_reused_test()
         eassert(vars_set_str(&shell, Str_Get(name), Str_Lit("x")));
         eassert(vars_unset(&shell, Str_Get(name)));
     }
-    eassert(shell.vars->capacity <= 1024);
+    eassert(shell.vars->table.capacity <= 1024);
     eassert(!vars_get(shell.vars, Str_Lit("v5")));
     eassert(vars_set_str(&shell, Str_Lit("v5"), Str_Lit("again")));
     eassert(str_is(&vars_get(shell.vars, Str_Lit("v5"))->val.s, "again"));
+
+    VARS_TEST_TEARDOWN;
+}
+
+// dropping the unset variables goes through all of them: it must not happen for every name when most are in use
+void vars_unset_names_in_full_table_test()
+{
+    VARS_TEST_SETUP;
+
+    char name[32];
+    for (int i = 0; i < (1 << 16) - 2; ++i) {
+        snprintf(name, sizeof(name), "live%d", i);
+        eassert(vars_set_str(&shell, Str_Get(name), Str_Lit("x")));
+    }
+    alarm(10); // a few ms, or minutes when it does
+    for (int i = 0; i < 50000; ++i) {
+        snprintf(name, sizeof(name), "v%d", i);
+        eassert(vars_set_str(&shell, Str_Get(name), Str_Lit("x")));
+        eassert(vars_unset(&shell, Str_Get(name)));
+    }
+    alarm(0);
+    eassert(shell.vars->table.capacity <= 1 << 17);
 
     VARS_TEST_TEARDOWN;
 }
@@ -315,6 +340,7 @@ void vars_tests()
     etest_run(vars_set_get_unset_test);
     etest_run(vars_table_grows_test);
     etest_run(vars_unset_names_are_reused_test);
+    etest_run(vars_unset_names_in_full_table_test);
     etest_run(var_take_put_test);
     etest_run(vars_append_str_test);
     etest_run(vars_replaced_values_are_freed_test);

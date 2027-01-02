@@ -96,10 +96,9 @@ extern char** environ;
 
 static void complete_variable_names(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
 {
-    for (size_t i = 0; i < shell_->vars->capacity; ++i) {
-        Var_Entry* entry = shell_->vars->slots[i];
-        if (entry && entry->var.type != V_EMPTY) {
-            complete_name(entry->name.value, start, len, c, a);
+    for (size_t i = 0; i < shell_->vars->table.count; ++i) {
+        if (vars_at(shell_->vars, i)->type != V_EMPTY) {
+            complete_name(shell_->vars->table.keys[i].value, start, len, c, a);
         }
     }
     for (char** env = environ; *env; ++env) {
@@ -695,6 +694,7 @@ static void cleanup(Shell* restrict shell)
         z_exit(&shell->z_db);
     }
     vars_free(shell);
+    env_free(shell);
     exec_free(shell);
     alias_delete();
 }

@@ -152,6 +152,25 @@ void alias_remove_by_name_test()
     eassert(!alias_remove(Str_Lit("g")));
 }
 
+void alias_many_test()
+{
+    alias_delete();
+    char name[16];
+    char value[16];
+    for (int i = 0; i < 1000; ++i) {
+        snprintf(name, sizeof(name), "a%d", i);
+        snprintf(value, sizeof(value), "echo %d", i);
+        alias_set(Str_Get(name), Str_Get(value));
+    }
+    eassert(!strcmp(alias_name(0), "a0") && !strcmp(alias_name(999), "a999") && !alias_name(1000));
+    eassert(alias_remove(Str_Lit("a0")) && !strcmp(alias_name(0), "a1")); // the order stays
+    alias_set(Str_Lit("a5"), alias_check(Str_Lit("a5"))); // to its own value
+    eassert(!strcmp(alias_check(Str_Lit("a5")).value, "echo 5") && !alias_name(999));
+    eassert(!strcmp(alias_check(Str_Lit("a999")).value, "echo 999"));
+    alias_delete();
+    eassert(!alias_name(0) && !alias_check(Str_Lit("a5")).value);
+}
+
 void alias_print_one_quotes_test()
 {
     alias_delete();
@@ -187,6 +206,7 @@ void alias_tests()
     etest_run(alias_add_then_delete_test);
     etest_run(alias_set_replaces_test);
     etest_run(alias_remove_by_name_test);
+    etest_run(alias_many_test);
     etest_run(alias_print_one_quotes_test);
     etest_run(alias_print_all_test);
 

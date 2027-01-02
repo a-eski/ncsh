@@ -26,7 +26,7 @@ bool more_is(Str name);
 bool more_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch, int* restrict status);
 
 /* more_free
- * Free the hash table and the stack of directories.
+ * Free the paths of programs and the stack of directories.
  */
 void more_free(Shell* restrict shell);
 
@@ -42,19 +42,19 @@ char* find_in_path(const char* restrict name, Arena* restrict scratch);
 [[nodiscard]]
 char* find_in_path_list(const char* restrict name, const char** restrict list, Arena* restrict scratch);
 
-/* hash_lookup
- * The path of the program name, from the hash table. One that isn't in it is looked up in $PATH and added. Counts as
- * a hit: it's about to run.
+/* program_lookup
+ * The path of the program name, from those the hash builtin shows. One that isn't there is looked up in $PATH and
+ * added. Counts as a hit: it's about to run.
  * Returns: NULL when it isn't found, or name has a /. Valid until the table changes.
  */
 [[nodiscard]]
-const char* hash_lookup(Shell* restrict shell, Str name, Arena* restrict scratch);
+const char* program_lookup(Shell* restrict shell, Str name, Arena* restrict scratch);
 
-/* hash_path
- * Returns: the path the hash table has for name, NULL when it has none.
+/* program_path
+ * Returns: the path the hash builtin has for name, NULL when it has none.
  */
 [[nodiscard]]
-const char* hash_path(Shell* restrict shell, Str name);
+const char* program_path(Shell* restrict shell, Str name);
 
 /* dirs_get, dirs_find
  * Directory number i of the stack of pushd, 0 is the current one. dirs_find takes what's after the ~ in ~1, ~+1 and ~-1

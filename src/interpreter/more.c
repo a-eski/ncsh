@@ -473,84 +473,68 @@ static int more_let(Str* restrict argv, size_t argc, Shell* restrict shell, Aren
 /* hash */
 
 typedef struct {
-    Str name;
-    Str path;
+    Str path; // on the heap
     unsigned hits;
-} Hashed;
+} Program;
 
-/* Hash_Table
- * The programs that were found in $PATH, in the order they ran. They're forgotten when PATH changes.
+/* Programs
+ * The programs that were found in $PATH, by name. They're forgotten when PATH changes.
  */
-typedef struct Hash_Table {
+typedef struct Programs {
     char* env_path; // $PATH then
-    Hashed* items;
-    size_t count;
-    size_t capacity;
-} Hash_Table;
+    Hash table;     // values are Program
+} Programs;
 
-static void hash_remove(Hash_Table* restrict t, size_t i)
+static void programs_clear(Programs* restrict programs)
 {
-    free(t->items[i].name.value);
-    free(t->items[i].path.value);
-    memmove(t->items + i, t->items + i + 1, (t->count - i - 1) * sizeof(Hashed));
-    --t->count;
+    Program* items = programs->table.values;
+    for (size_t i = 0; i < programs->table.count; ++i) {
+        free(items[i].path.value);
+    }
+    hash_free(&programs->table);
 }
 
-/* hash_get
- * The shell's table, emptied when PATH is another one now.
+/* programs_get
+ * The shell's programs, none when PATH is another one now.
  */
 [[nodiscard]]
-static Hash_Table* hash_get(Shell* restrict shell)
+static Programs* programs_get(Shell* restrict shell)
 {
-    if (!shell->hash) {
-        shell->hash = heap_malloc(1, Hash_Table);
+    if (!shell->programs) {
+        shell->programs = heap_malloc(1, Programs);
+        shell->programs->table = Hash_Of(Program);
     }
-    Hash_Table* t = shell->hash;
+    Programs* programs = shell->programs;
     const char* env_path = getenv("PATH");
     env_path = env_path ? env_path : "";
-    if (!t->env_path || strcmp(t->env_path, env_path)) {
-        while (t->count) {
-            hash_remove(t, t->count - 1);
-        }
-        free(t->env_path);
-        t->env_path = estrown(Str_Get((char*)env_path)).value;
+    if (!programs->env_path || strcmp(programs->env_path, env_path)) {
+        programs_clear(programs);
+        free(programs->env_path);
+        programs->env_path = estrown(Str_Get((char*)env_path)).value;
     }
-    return t;
+    return programs;
 }
 
-[[nodiscard]]
-static Hashed* hash_find(Hash_Table* restrict t, Str name)
+static Program* program_set(Programs* restrict programs, Str name, Str path)
 {
-    for (size_t i = 0; i < t->count; ++i) {
-        if (estrcmp(t->items[i].name, name)) {
-            return &t->items[i];
-        }
-    }
-    return NULL;
+    Str copy = estrown(path);
+    Program* program = hash_add_or_get(&programs->table, name);
+    free(program->path.value);
+    *program = (Program){.path = copy};
+    return program;
 }
 
-[[nodiscard]]
-static Hashed* hash_set(Hash_Table* restrict t, Str name, Str path)
+/* program_forget
+ * Returns: false when name isn't one of the programs.
+ */
+static bool program_forget(Programs* restrict programs, Str name)
 {
-    Hashed* h = hash_find(t, name);
-    if (h) {
-        free(h->path.value);
-        h->path = estrown(path);
-        h->hits = 0;
-        return h;
+    Program* program = hash_get(&programs->table, name);
+    if (!program) {
+        return false;
     }
-    if (t->count == t->capacity) {
-        size_t capacity = t->capacity ? t->capacity * 2 : 32;
-        Hashed* items = heap_malloc(capacity, Hashed);
-        if (t->count) {
-            memcpy(items, t->items, t->count * sizeof(Hashed));
-        }
-        free(t->items);
-        t->items = items;
-        t->capacity = capacity;
-    }
-    t->items[t->count] = (Hashed){.name = estrown(name), .path = estrown(path)};
-    return &t->items[t->count++];
+    free(program->path.value);
+    return hash_remove(&programs->table, name);
 }
 
 [[nodiscard]]
@@ -589,31 +573,30 @@ char* find_in_path_list(const char* restrict name, const char** restrict list, A
     return NULL;
 }
 
-const char* hash_path(Shell* restrict shell, Str name)
+const char* program_path(Shell* restrict shell, Str name)
 {
-    Hashed* h = hash_find(hash_get(shell), name);
-    return h ? h->path.value : NULL;
+    Program* program = hash_get(&programs_get(shell)->table, name);
+    return program ? program->path.value : NULL;
 }
 
-const char* hash_lookup(Shell* restrict shell, Str name, Arena* restrict scratch)
+const char* program_lookup(Shell* restrict shell, Str name, Arena* restrict scratch)
 {
     if (strchr(name.value, '/')) {
         return NULL;
     }
-    Hash_Table* t = hash_get(shell);
-    Hashed* h = hash_find(t, name);
-    if (!h || !path_is_program(h->path.value)) { // it can have moved since: bash only looks again with checkhash
+    Programs* programs = programs_get(shell);
+    Program* program = hash_get(&programs->table, name);
+    // it can have moved since: bash only looks again with checkhash
+    if (!program || !path_is_program(program->path.value)) {
         char* path = find_in_path(name.value, scratch);
         if (!path) {
-            if (h) {
-                hash_remove(t, (size_t)(h - t->items));
-            }
+            (void)program_forget(programs, name);
             return NULL;
         }
-        h = hash_set(t, name, Str_Get(path));
+        program = program_set(programs, name, Str_Get(path));
     }
-    ++h->hits;
-    return h->path.value;
+    ++program->hits;
+    return program->path.value;
 }
 
 /* more_hash
@@ -651,11 +634,9 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
         }
     }
 
-    Hash_Table* t = hash_get(shell);
+    Programs* programs = programs_get(shell);
     if (clear) {
-        while (t->count) {
-            hash_remove(t, t->count - 1);
-        }
+        programs_clear(programs);
     }
     if (i >= argc) {
         if (clear) {
@@ -665,19 +646,21 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
             tty_fprintln(stderr, "ncsh: hash: -%c: option requires an argument", forget ? 'd' : 't');
             return EXIT_FAILURE;
         }
-        if (!t->count) {
+        Hash* table = &programs->table;
+        if (!table->count) {
             tty_println("hash: hash table empty");
             return EXIT_SUCCESS;
         }
         if (!list) {
             tty_println("hits\tcommand");
         }
-        for (size_t k = 0; k < t->count; ++k) {
+        Program* items = table->values;
+        for (size_t k = 0; k < table->count; ++k) {
             if (list) {
-                tty_println("builtin hash -p %s %s", t->items[k].path.value, t->items[k].name.value);
+                tty_println("builtin hash -p %s %s", items[k].path.value, table->keys[k].value);
             }
             else {
-                tty_println("%4u\t%s", t->items[k].hits, t->items[k].path.value);
+                tty_println("%4u\t%s", items[k].hits, items[k].path.value);
             }
         }
         return EXIT_SUCCESS;
@@ -688,26 +671,26 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
     for (; i < argc; ++i) {
         Str name = argv[i];
         if (path.value) {
-            (void)hash_set(t, name, path);
+            (void)program_set(programs, name, path);
             continue;
         }
         if (strchr(name.value, '/')) {
             continue;
         }
         if (forget || show) {
-            Hashed* h = hash_find(t, name);
-            if (!h) {
+            const char* known = program_path(shell, name);
+            if (!known) {
                 tty_fprintln(stderr, "ncsh: hash: %s: not found", name.value);
                 status = EXIT_FAILURE;
             }
             else if (forget) {
-                hash_remove(t, (size_t)(h - t->items));
+                (void)program_forget(programs, name);
             }
             else if (list) {
-                tty_println("builtin hash -p %s %s", h->path.value, name.value);
+                tty_println("builtin hash -p %s %s", known, name.value);
             }
             else {
-                tty_println("%s%s%s", several ? name.value : "", several ? "\t" : "", h->path.value);
+                tty_println("%s%s%s", several ? name.value : "", several ? "\t" : "", known);
             }
             continue;
         }
@@ -720,7 +703,7 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
             status = EXIT_FAILURE;
             continue;
         }
-        (void)hash_set(t, name, Str_Get(found));
+        (void)program_set(programs, name, Str_Get(found));
     }
     return status;
 }
@@ -997,13 +980,10 @@ void more_free(Shell* restrict shell)
     }
     free(shell->dirs);
     shell->dirs = NULL;
-    if (shell->hash) {
-        while (shell->hash->count) {
-            hash_remove(shell->hash, shell->hash->count - 1);
-        }
-        free(shell->hash->items);
-        free(shell->hash->env_path);
-        free(shell->hash);
-        shell->hash = NULL;
+    if (shell->programs) {
+        programs_clear(shell->programs);
+        free(shell->programs->env_path);
+        free(shell->programs);
+        shell->programs = NULL;
     }
 }

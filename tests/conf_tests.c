@@ -51,6 +51,7 @@ void conf_init_creates_rc_file_test()
 
     alias_delete();
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -97,6 +98,7 @@ void conf_init_finds_rc_file_test()
     eassert(kept);
 
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -127,6 +129,7 @@ void conf_location_xdg_config_home_test()
     eassert(created);
 
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -159,6 +162,7 @@ void conf_location_home_test()
     eassert(created);
 
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -186,6 +190,7 @@ void conf_process_alias_test()
 
     alias_delete();
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -202,6 +207,7 @@ void conf_process_crlf_test()
 
     alias_delete();
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -218,6 +224,7 @@ void conf_process_invalid_lines_test()
 
     alias_delete();
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -238,6 +245,7 @@ void conf_process_path_test()
     setenv("PATH", original, 1);
     free(original);
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
 }
 

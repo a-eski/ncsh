@@ -41,6 +41,7 @@ static char dir[] = "/tmp/ncsh-more-tests.XXXXXX"; // the current directory
 #define MORE_TEST_TEARDOWN                                                                                             \
     more_free(&shell);                                                                                                 \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
     ARENA_TEST_TEARDOWN
 
 // The status of a builtin of more.c, -1 when there's none with that name
@@ -160,19 +161,19 @@ void more_let_test()
     MORE_TEST_TEARDOWN;
 }
 
-void hash_lookup_test()
+void program_lookup_test()
 {
     MORE_TEST_SETUP;
-    const char* path = hash_lookup(&shell, Str_Lit("sh"), &scratch);
+    const char* path = program_lookup(&shell, Str_Lit("sh"), &scratch);
     eassert(path && path[0] == '/' && !strcmp(path + strlen(path) - 3, "/sh"));
-    eassert(hash_path(&shell, Str_Lit("sh")) == path);
-    eassert(!hash_path(&shell, Str_Lit("cat"))); // not looked up yet
-    eassert(!hash_lookup(&shell, Str_Lit("ncsh-nosuch-program"), &scratch));
-    eassert(!hash_lookup(&shell, Str_Lit("/bin/sh"), &scratch));
+    eassert(program_path(&shell, Str_Lit("sh")) == path);
+    eassert(!program_path(&shell, Str_Lit("cat"))); // not looked up yet
+    eassert(!program_lookup(&shell, Str_Lit("ncsh-nosuch-program"), &scratch));
+    eassert(!program_lookup(&shell, Str_Lit("/bin/sh"), &scratch));
     eassert(RUN(Str_Lit("hash"), Str_Lit("-p"), Str_Lit("/bin/cat"), Str_Lit("mine")) == 0);
-    eassert(!strcmp(hash_path(&shell, Str_Lit("mine")), "/bin/cat"));
+    eassert(!strcmp(program_path(&shell, Str_Lit("mine")), "/bin/cat"));
     eassert(RUN(Str_Lit("hash"), Str_Lit("-r")) == 0);
-    eassert(!hash_path(&shell, Str_Lit("mine")) && !hash_path(&shell, Str_Lit("sh")));
+    eassert(!program_path(&shell, Str_Lit("mine")) && !program_path(&shell, Str_Lit("sh")));
     MORE_TEST_TEARDOWN;
 }
 
@@ -280,7 +281,7 @@ void more_tests()
     etest_run(more_umask_test);
     etest_run(more_getopts_test);
     etest_run(more_let_test);
-    etest_run(hash_lookup_test);
+    etest_run(program_lookup_test);
     etest_run(dirs_stack_test);
     etest_run(shopt_builtin_test);
     etest_run(ps1_expand_test);

@@ -62,6 +62,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         int64_t result;
         (void)arith_eval((const char*)Data, Size, &shell, &shell.scratch, &result);
         vars_free(&shell);
+        env_free(&shell);
     }
 
     Parser_Output rv;

@@ -221,8 +221,8 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   * `${m[key]}`, `$m` (`${m[0]}`), `${m[@]}`, `"${m[@]}"`, `${!m[@]}` (the keys), `${#m[@]}`, the `${}` forms
     per element, `unset 'm[key]'`, `m[key]` in arithmetic
   * `local -A`, `declare -A`, `declare -p` for them
-  * a new variable type next to `V_ARRAY` (`Assoc` in `vars.c`): the keys in the order they were added, with a hash
-    index. `${!m[@]}` lists them in that order, bash in its hash order (neither is specified)
+  * a new variable type next to `V_ARRAY` (`Assoc` in `vars.c`): the keys in the order they were added, in a table
+    from `hash.c`. `${!m[@]}` lists them in that order, bash in its hash order (neither is specified)
 - [x] `test -v NAME`, `[[ -v NAME ]]`, also `a[i]` and `m[key]`
 - [x] `mapfile`/`readarray`: `-t`, `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`, `-C CALLBACK -c COUNT`; with `-n` the input is
   read a byte at a time so the rest is left for the commands after it

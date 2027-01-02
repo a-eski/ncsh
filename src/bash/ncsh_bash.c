@@ -924,6 +924,7 @@ int main(int argc, char** argv, char** envp)
     }
 
     tty_deinit_caps();
+    env_free(&shell);
     free(memory);
     return rv;
 }

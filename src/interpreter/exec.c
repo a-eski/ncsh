@@ -120,9 +120,9 @@ static struct {
 /* vm_output_fd: where builtins write their output. Pipes and redirections are on file descriptor 1 itself. */
 int vm_output_fd = STDOUT_FILENO;
 
-/* Func_Table
- * The shell's functions. Each one is a block on the heap with its name and a copy of its body, freed when it's defined
- * again or unset. Not while it runs: a function can do that to itself.
+/* Func
+ * One of the shell's functions, shell->funcs has them by name. It's a block on the heap with its name and a copy of its
+ * body, freed when it's defined again or unset. Not while it runs: a function can do that to itself.
  */
 typedef struct {
     Str name;
@@ -131,12 +131,6 @@ typedef struct {
     bool removed;  // freed when running gets to 0
     bool exported; // export -f: in the environment of programs, for shells that they start
 } Func;
-
-typedef struct Func_Table {
-    Func** items;
-    size_t count;
-    size_t capacity;
-} Func_Table;
 
 /* Saved_Var
  * A variable's value before local or a NAME=value prefix changed it, restored afterwards. It owns the value: the
@@ -873,13 +867,8 @@ static void func_export(Func* restrict func, Arena scratch)
 [[nodiscard]]
 static Func* func_find(Shell* restrict sh, Str name)
 {
-    Func_Table* t = sh->funcs;
-    for (size_t i = 0; t && i < t->count; ++i) {
-        if (estrcmp(t->items[i]->name, name)) {
-            return t->items[i];
-        }
-    }
-    return NULL;
+    Func** func = hash_get(&sh->funcs, name);
+    return func ? *func : NULL;
 }
 
 static void func_remove(Func* restrict func)
@@ -898,13 +887,10 @@ bool exec_is_function(Shell* restrict shell, Str name)
 
 void exec_unset_function(Shell* restrict shell, Str name)
 {
-    Func_Table* t = shell->funcs;
-    for (size_t i = 0; t && i < t->count; ++i) {
-        if (estrcmp(t->items[i]->name, name)) {
-            func_remove(t->items[i]);
-            t->items[i] = t->items[--t->count];
-            return;
-        }
+    Func* func = func_find(shell, name);
+    if (func) {
+        (void)hash_remove(&shell->funcs, name); // first: name can be the function's own
+        func_remove(func);
     }
 }
 
@@ -918,14 +904,11 @@ void exec_free(Shell* restrict shell)
     free(shell->frames);
     shell->frames = NULL;
     shell->frames_count = shell->frames_capacity = 0;
-    if (shell->funcs) {
-        for (size_t i = 0; i < shell->funcs->count; ++i) {
-            free(shell->funcs->items[i]);
-        }
-        free(shell->funcs->items);
-        free(shell->funcs);
-        shell->funcs = NULL;
+    Func** funcs = shell->funcs.values;
+    for (size_t i = 0; i < shell->funcs.count; ++i) {
+        free(funcs[i]);
     }
+    hash_free(&shell->funcs);
 }
 
 static void func_define(Shell* restrict sh, Str name, Node* restrict body, Arena scratch)
@@ -945,32 +928,19 @@ static void func_define(Shell* restrict sh, Str name, Node* restrict body, Arena
     func->name = *estrdup(&name, &memory);
     func->body = ast_copy(body, &memory);
 
-    if (!sh->funcs) {
-        sh->funcs = heap_malloc(1, Func_Table);
+    if (!sh->funcs.value_size) {
+        sh->funcs = Hash_Of(Func*);
     }
-    Func_Table* t = sh->funcs;
-    for (size_t i = 0; i < t->count; ++i) {
-        if (estrcmp(t->items[i]->name, name)) {
-            bool exported = t->items[i]->exported;
-            func_remove(t->items[i]);
-            t->items[i] = func;
-            if (exported) {
-                func_export(func, scratch);
-            }
-            return;
+    Func** known = hash_add_or_get(&sh->funcs, name);
+    Func* old = *known;
+    *known = func;
+    if (old) {
+        bool exported = old->exported;
+        func_remove(old);
+        if (exported) {
+            func_export(func, scratch);
         }
     }
-    if (t->count == t->capacity) {
-        size_t capacity = t->capacity ? t->capacity * 2 : 16;
-        Func** items = heap_malloc(capacity, Func*);
-        if (t->count) {
-            memcpy(items, t->items, t->count * sizeof(Func*));
-        }
-        free(t->items);
-        t->items = items;
-        t->capacity = capacity;
-    }
-    t->items[t->count++] = func;
 }
 
 void exec_functions_import(Shell* restrict shell, Arena scratch)
@@ -1998,7 +1968,7 @@ const char* exec_name(Shell* restrict shell, size_t i)
         return more_name(i).value;
     }
     i -= more_count;
-    return shell->funcs && i < shell->funcs->count ? shell->funcs->items[i]->name.value : NULL;
+    return i < shell->funcs.count ? shell->funcs.keys[i].value : NULL;
 }
 
 [[nodiscard]]
@@ -2019,7 +1989,7 @@ static bool exec_is_own_builtin(Str name)
 [[nodiscard]]
 static size_t type_programs(Exec* restrict ex, Str name, char style, bool all, Arena* restrict scratch)
 {
-    const char* hashed = all ? NULL : hash_path(ex->sh, name);
+    const char* hashed = all ? NULL : program_path(ex->sh, name);
     size_t count = 0;
     const char* rest = strchr(name.value, '/') ? NULL : getenv("PATH");
     while (true) {
@@ -2867,12 +2837,10 @@ static int print_functions(Shell* restrict sh, Str* restrict names, size_t count
                            Arena* restrict scratch)
 {
     bool all = !count;
-    if (all && sh->funcs && sh->funcs->count) {
-        count = sh->funcs->count;
+    if (all && sh->funcs.count) {
+        count = sh->funcs.count;
         names = arena_malloc(scratch, count, Str);
-        for (size_t i = 0; i < count; ++i) {
-            names[i] = sh->funcs->items[i]->name;
-        }
+        memcpy(names, sh->funcs.keys, count * sizeof(Str));
         qsort(names, count, sizeof(Str), estrorder);
     }
     int status = EXIT_SUCCESS;
@@ -2900,8 +2868,9 @@ static int print_functions(Shell* restrict sh, Str* restrict names, size_t count
 static int export_functions(Shell* restrict sh, Str* restrict names, size_t count, bool undo, const char* restrict cmd,
                             Arena* restrict scratch)
 {
-    for (size_t i = 0; !count && sh->funcs && i < sh->funcs->count; ++i) {
-        Func* func = sh->funcs->items[i];
+    Func** funcs = sh->funcs.values;
+    for (size_t i = 0; !count && i < sh->funcs.count; ++i) {
+        Func* func = funcs[i];
         if (func->exported) {
             tty_println("%s () %s\ndeclare -fx %s", func->name.value, ast_source(func->body, scratch),
                         func->name.value);
@@ -3056,27 +3025,23 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
                 tty_println("declare -x %.*s=%s", (int)(eq - *e), *e, word_declared_value(eq + 1, &memory).value);
             }
         }
-        for (size_t k = 0; k < sh->vars->capacity; ++k) { // without a value they aren't in the environment
-            Var_Entry* entry = sh->vars->slots[k];
-            if (entry && entry->var.type == V_EMPTY && entry->var.attrs.exported &&
-                !vars_env_get(sh->vars, entry->name)) {
-                tty_println("declare -x %s", entry->name.value);
+        for (size_t k = 0; k < sh->vars->table.count; ++k) { // without a value they aren't in the environment
+            Str name = sh->vars->table.keys[k];
+            Var* v = vars_at(sh->vars, k);
+            if (v->type == V_EMPTY && v->attrs.exported && !vars_env_get(sh->vars, name)) {
+                tty_println("declare -x %s", name.value);
             }
         }
         fflush(stdout);
         return EXIT_SUCCESS;
     }
     if (i >= argc || (opt_p && kind != DECL_EXPORT && i >= argc)) {
-        for (size_t k = 0; k < sh->vars->capacity; ++k) {
-            Var_Entry* entry = sh->vars->slots[k];
-            if (!entry || (entry->var.type == V_EMPTY && !entry->var.readonly)) {
+        for (size_t k = 0; k < sh->vars->table.count; ++k) {
+            Var* v = vars_at(sh->vars, k);
+            if (!v->readonly && (v->type == V_EMPTY || kind == DECL_READONLY)) {
                 continue;
             }
-            Var* v = &entry->var;
-            if (kind == DECL_READONLY && !v->readonly) {
-                continue;
-            }
-            tty_println("%s", word_declaration(entry->name, v, sh, scratch).value);
+            tty_println("%s", word_declaration(sh->vars->table.keys[k], v, sh, scratch).value);
         }
         fflush(stdout);
         return EXIT_SUCCESS;
@@ -3956,7 +3921,7 @@ static int exec_external(Exec* restrict ex, Str* restrict argv, size_t argc, Str
         }
         own_path |= estrcmp(names[i], Str_Lit("PATH"));
     }
-    const char* path = own_path ? NULL : hash_lookup(ex->sh, argv[0], &scratch);
+    const char* path = own_path ? NULL : program_lookup(ex->sh, argv[0], &scratch);
     if (!path && argc == 1 && !assigns && !redirs && ex->sh->interactive && ex->sh->shopt[SHOPT_AUTOCD]) {
         struct stat st;
         if (!stat(argv[0].value, &st) && S_ISDIR(st.st_mode)) {

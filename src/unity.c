@@ -44,7 +44,6 @@
 #include "io/bestline.c"
 #include "io/ac.c"
 #include "io/complete.c"
-#include "io/hashset.c"
 #include "io/history.c"
 #include "io/prompt.c"
 
@@ -63,6 +62,7 @@
 #include "arena.c"
 #include "conf.c"
 #include "env.c"
+#include "hash.c"
 #include "vars.c"
 
 #include "main.c"

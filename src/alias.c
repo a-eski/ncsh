@@ -9,23 +9,13 @@
 #include <string.h>
 
 #include "alias.h"
-#include "arena.h"
 #include "debug.h"
+#include "hash.h"
 #include "eskilib/str.h"
 #include "ttyio/ttyio.h"
 
-// on the heap: aliases are replaced and removed while the shell runs
-static size_t aliases_count;
-static size_t aliases_cap;
-static Alias* aliases;
-
-[[nodiscard]]
-static Str alias_copy(const char* restrict text, size_t len)
-{
-    Str s = {.value = heap_malloc(len + 1, char), .length = len + 1};
-    memcpy(s.value, text, len);
-    return s;
-}
+// the command of each alias, on the heap
+static Hash aliases = Hash_Init(Str);
 
 /* alias_check
  * Checks if the input matches to any of the user defined aliases for commands.
@@ -37,17 +27,13 @@ Str alias_check(Str alias)
     if (!alias.value || alias.length < 2) {
         return Str_Empty;
     }
-    for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(aliases[i].alias, alias)) {
-            return aliases[i].actual_command;
-        }
-    }
-    return Str_Empty;
+    Str* command = hash_get(&aliases, alias);
+    return command ? *command : Str_Empty;
 }
 
 const char* alias_name(size_t i)
 {
-    return i < aliases_count ? aliases[i].alias.value : NULL;
+    return i < aliases.count ? aliases.keys[i].value : NULL;
 }
 
 void alias_add(Str alias)
@@ -59,64 +45,44 @@ void alias_add(Str alias)
     if (!equals || equals == alias.value) { // not in the form alias=command, like 'ALIAS ll' in ncshrc
         return;
     }
-    Str name = alias_copy(alias.value, (size_t)(equals - alias.value));
+    Str name = estrown(alias);
+    name.value[equals - alias.value] = '\0';
+    name.length = (size_t)(equals - alias.value) + 1;
     alias_set(name, Str_Get((char*)equals + 1));
     free(name.value);
 }
 
 bool alias_remove(Str alias)
 {
-    for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(alias, aliases[i].alias)) { // by name, not by its command
-            free(aliases[i].alias.value);
-            free(aliases[i].actual_command.value);
-            memmove(aliases + i, aliases + i + 1, (aliases_count - i - 1) * sizeof(Alias));
-            --aliases_count;
-            return true;
-        }
+    Str* command = hash_get(&aliases, alias);
+    if (!command) {
+        return false;
     }
-    return false;
+    free(command->value);
+    return hash_remove(&aliases, alias);
 }
 
 void alias_set(Str name, Str value)
 {
-    Str command = alias_copy(value.value, value.length ? value.length - 1 : 0); // before freeing: it can be the old one
-    for (size_t i = 0; i < aliases_count; ++i) {
-        if (estrcmp(name, aliases[i].alias)) {
-            free(aliases[i].actual_command.value);
-            aliases[i].actual_command = command;
-            return;
-        }
-    }
-    if (aliases_count == aliases_cap) {
-        size_t capacity = aliases_cap ? aliases_cap * 2 : 16;
-        Alias* grown = heap_malloc(capacity, Alias);
-        if (aliases_count) {
-            memcpy(grown, aliases, aliases_count * sizeof(Alias));
-        }
-        free(aliases);
-        aliases = grown;
-        aliases_cap = capacity;
-    }
-    aliases[aliases_count++] = (Alias){.alias = alias_copy(name.value, name.length - 1), .actual_command = command};
+    Str copy = estrown(value); // before freeing: it can be the old one
+    Str* command = hash_add_or_get(&aliases, name);
+    free(command->value);
+    *command = copy;
 }
 
 void alias_delete()
 {
-    for (size_t i = 0; i < aliases_count; ++i) {
-        free(aliases[i].alias.value);
-        free(aliases[i].actual_command.value);
+    Str* commands = aliases.values;
+    for (size_t i = 0; i < aliases.count; ++i) {
+        free(commands[i].value);
     }
-    free(aliases);
-    aliases = NULL;
-    aliases_count = 0;
-    aliases_cap = 0;
+    hash_free(&aliases);
 }
 
 void alias_print(void)
 {
-    for (size_t i = 0; i < aliases_count; ++i) {
-        (void)alias_print_one(aliases[i].alias);
+    for (size_t i = 0; i < aliases.count; ++i) {
+        (void)alias_print_one(aliases.keys[i]);
     }
 }
 

@@ -46,6 +46,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     alias_delete();                        // the alias table lives in this run's arena
     setenv("PATH", original_path, 1);     // conf_process sets PATH for PATH+= lines
     vars_free(&shell);
+    env_free(&shell);
     ARENA_TEST_TEARDOWN;
     return 0;
 }

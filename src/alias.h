@@ -4,11 +4,6 @@
 
 #include "eskilib/str.h"
 
-typedef struct {
-    Str alias;
-    Str actual_command;
-} Alias;
-
 /* alias_check
  * Return the actual command for input if it is an alias.
  */

@@ -19,6 +19,11 @@
 
 void env_new(Shell* restrict shell, char** envp, Arena* restrict arena);
 
+/* env_free
+ * Free the table, when the shell exits. The text of the values is in the arena given to env_new.
+ */
+void env_free(Shell* restrict shell);
+
 /* env_get
  * Returns: the value of key, or NULL when it isn't in env.
  */
@@ -26,8 +31,7 @@ Str* env_get(Env* env, Str key);
 
 /* env_add_or_get
  * Returns: the value of key. A key that isn't in env is added with an empty value (value is NULL).
- * Only for the few names the shell needs at startup, env has a fixed number of slots: use env_get for any other name.
- * The key isn't copied, it has to outlive env.
+ * For the few names the shell needs at startup: use env_get for any other name.
  */
 Str* env_add_or_get(Env* env, Str key);
 

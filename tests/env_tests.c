@@ -24,6 +24,7 @@ void env_add_or_get_home_test()
     eassert(home->length == env_home_len);
     eassert(!memcmp(home->value, env_home, home->length - 1));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -43,6 +44,7 @@ void env_add_or_get_path_test()
     eassert(path->length == env_path_len);
     eassert(!memcmp(path->value, env_path, path->length - 1));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -62,6 +64,7 @@ void env_add_or_get_user_test()
     eassert(usr->length == env_usr_len);
     eassert(!memcmp(usr->value, env_usr, usr->length - 1));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -80,6 +83,7 @@ void env_home_get_with_xdg_config_home_test()
     eassert(home && home->value);
     eassert(!strcmp(home->value, "/home/env_test"));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -113,6 +117,7 @@ void env_new_many_variables_test()
     eassert(env_home_get(s.env));
     alarm(0);
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -134,6 +139,7 @@ void env_get_missing_does_not_add_test()
     alarm(0);
     eassert(!strcmp(env_get(s.env, Str_Lit(NCSH_HOME_VAL))->value, "/home/env_test"));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 
@@ -147,6 +153,7 @@ void env_new_empty_environment_test()
     eassert(!env_get(s.env, Str_Lit(NCSH_HOME_VAL)));
     eassert(env_home_get(s.env));
 
+    env_free(&s);
     ARENA_TEST_TEARDOWN;
 }
 

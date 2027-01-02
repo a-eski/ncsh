@@ -5,6 +5,7 @@
 #include <termios.h>
 
 #include "arena.h"
+#include "hash.h"
 #include "z/z.h"
 #include "io/ac.h"
 #include "shopts.h"
@@ -58,13 +59,11 @@ typedef struct {
 } Processes;
 
 /* Env
- * The environment variables ncsh was started with, in a hashtable sized for them by env_new.
- * It doesn't grow: pointers to its values stay valid. capacity is a power of 2.
+ * The environment variables ncsh was started with. The values are Str*, so a pointer to one stays valid when others are
+ * added.
  */
 typedef struct {
-    Str* keys;
-    Str* vals;
-    size_t capacity;
+    Hash table;
 } Env;
 
 /* Array
@@ -78,15 +77,10 @@ typedef struct {
 } Array;
 
 /* Assoc
- * An associative array (bash's declare -A): string keys, kept in the order they were added, with a hash index.
+ * An associative array (bash's declare -A): string keys, kept in the order they were added. The values are Str.
  */
 typedef struct {
-    Str* keys;
-    Str* vals;
-    size_t count;
-    size_t cap;
-    uint32_t* slots; // the position + 1 of the key with that hash, 0 when empty
-    size_t nslots;
+    Hash table;
 } Assoc;
 
 /* Var
@@ -117,19 +111,12 @@ typedef struct {
 } Var;
 
 /* Vars
- * The shell's variables: a hashtable with open addressing that grows. Entries are allocated one by one, so a Var* stays
- * valid when other variables are added. See vars.h for who owns what.
+ * The shell's variables, in the order they were added. The values are Var*, allocated one by one: a Var* stays valid
+ * when other variables are added. See vars.h for who owns what. One that's V_EMPTY was unset, or has only attributes.
  */
 typedef struct {
-    Str name;
-    uint64_t hash;
-    Var var; // V_EMPTY when it was unset, or has only attributes
-} Var_Entry;
-
-typedef struct {
-    Var_Entry** slots; // NULL when empty
-    size_t capacity;   // a power of 2
-    size_t count;      // entries, also those that are V_EMPTY
+    Hash table;
+    size_t sweep_at; // the count to drop the variables that were unset at
 } Vars;
 
 /* Config
@@ -165,8 +152,7 @@ typedef struct {
  * Certain parts of Args are freed in the main shell loop,
  * they live for the lifetime of the main shell loop.
  */
-struct Func_Table; // the shell's functions (exec.c)
-struct Hash_Table; // the paths of programs that ran (more.c)
+struct Programs;   // the paths of programs that ran (more.c)
 
 typedef struct Shell {
     __pid_t pgid;
@@ -212,7 +198,7 @@ typedef struct Shell {
 
     Str* dirs;               // pushd: the directories after the current one. Each one and the array are on the heap
     size_t dirs_count;
-    struct Hash_Table* hash;
+    struct Programs* programs;
 
     size_t line_base;    // the line number of the first line of the input being run (scripts)
     size_t lineno;       // $LINENO: the line of the command running
@@ -241,5 +227,5 @@ typedef struct Shell {
 
     z_Database z_db;
 
-    struct Func_Table* funcs;
+    Hash funcs; // the shell's functions, by name. Func* (exec.c)
 } Shell;

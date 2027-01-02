@@ -14,15 +14,15 @@
 #include "ttyio/ttyio.h"
 #include "eskilib/str.h"
 
-constexpr size_t vars_initial_capacity = 128;
+constexpr size_t vars_sweep_min = 64;
 
 void vars_new(Shell* restrict shell)
 {
     assert(shell);
 
     shell->vars = heap_malloc(1, Vars);
-    shell->vars->slots = heap_malloc(vars_initial_capacity, Var_Entry*);
-    shell->vars->capacity = vars_initial_capacity;
+    shell->vars->table = Hash_Of(Var*);
+    shell->vars->sweep_at = vars_sweep_min;
 }
 
 static void array_free(Array* restrict a)
@@ -37,13 +37,11 @@ static void array_free(Array* restrict a)
 
 static void assoc_free(Assoc* restrict m)
 {
-    for (size_t i = 0; i < m->count; ++i) {
-        free(m->keys[i].value);
-        free(m->vals[i].value);
+    Str* vals = m->table.values;
+    for (size_t i = 0; i < m->table.count; ++i) {
+        free(vals[i].value);
     }
-    free(m->keys);
-    free(m->vals);
-    free(m->slots);
+    hash_free(&m->table);
     free(m);
 }
 
@@ -93,13 +91,6 @@ static bool var_is_unused(const Var* restrict var)
            !var->attrs.nameref && !var->attrs.integer && !var->attrs.lower && !var->attrs.upper;
 }
 
-static void var_entry_free(Var_Entry* entry)
-{
-    var_clear(&entry->var);
-    free(entry->name.value);
-    free(entry);
-}
-
 void vars_free(Shell* restrict shell)
 {
     assert(shell);
@@ -109,88 +100,34 @@ void vars_free(Shell* restrict shell)
     if (!vars) {
         return;
     }
-    for (size_t i = 0; i < vars->capacity; ++i) {
-        if (vars->slots[i]) {
-            var_entry_free(vars->slots[i]);
-        }
+    for (size_t i = 0; i < vars->table.count; ++i) {
+        Var* var = vars_at(vars, i);
+        var_clear(var);
+        free(var);
     }
-    free(vars->slots);
+    hash_free(&vars->table);
     free(vars);
     shell->vars = NULL;
 }
 
-#define VARS_FNV_OFFSET 14695981039346656037ULL
-#define VARS_FNV_PRIME 1099511628211ULL
-
-/* vars_hash
- * FNV-1a.
+/* vars_keep
+ * For hash_filter: drops the variables that were unset.
  */
 [[nodiscard]]
-static uint64_t vars_hash(Str key)
+static bool vars_keep(void* value)
 {
-    uint64_t hash = VARS_FNV_OFFSET;
-    size_t len = key.length ? key.length - 1 : 0; // length includes the null terminator
-    for (size_t i = 0; i < len; ++i) {
-        hash ^= (uint8_t)key.value[i];
-        hash *= VARS_FNV_PRIME;
+    Var* var = *(Var**)value;
+    if (var_is_unused(var)) {
+        free(var);
+        return false;
     }
-    return hash;
+    return true;
 }
 
-/* Keys are compared by length (which includes the null terminator), they don't need to be null terminated:
- * lookups pass names from the middle of a word.
- */
-[[nodiscard]]
-static bool vars_key_eq(Str a, Str b)
+Var* vars_at(const Vars* restrict vars, size_t i)
 {
-    return a.length == b.length && !memcmp(a.value, b.value, a.length - 1);
-}
-
-/* vars_find
- * Returns: index of key's slot, or of the empty slot where it would go. There always is one: the table is never full.
- */
-[[nodiscard]]
-static size_t vars_find(Vars* restrict vars, Str key, uint64_t hash)
-{
-    size_t mask = vars->capacity - 1;
-    size_t i = (size_t)hash & mask;
-    while (vars->slots[i] && (vars->slots[i]->hash != hash || !vars_key_eq(vars->slots[i]->name, key))) {
-        i = (i + 1) & mask;
-    }
-    return i;
-}
-
-/* vars_rebuild
- * Make room: drop the entries of variables that were unset, and double the capacity when that isn't enough.
- */
-static void vars_rebuild(Vars* restrict vars)
-{
-    size_t live = 0;
-    for (size_t i = 0; i < vars->capacity; ++i) {
-        Var_Entry* entry = vars->slots[i];
-        live += entry && !var_is_unused(&entry->var);
-    }
-
-    Vars old = *vars;
-    vars->capacity = live >= old.capacity / 2 ? old.capacity * 2 : old.capacity;
-    vars->slots = heap_malloc(vars->capacity, Var_Entry*);
-    vars->count = live;
-    for (size_t i = 0; i < old.capacity; ++i) {
-        Var_Entry* entry = old.slots[i];
-        if (!entry) {
-            continue;
-        }
-        if (var_is_unused(&entry->var)) {
-            var_entry_free(entry);
-            continue;
-        }
-        size_t k = (size_t)entry->hash & (vars->capacity - 1);
-        while (vars->slots[k]) {
-            k = (k + 1) & (vars->capacity - 1);
-        }
-        vars->slots[k] = entry;
-    }
-    free(old.slots);
+    assert(vars); assert(i < vars->table.count);
+    return ((Var**)vars->table.values)[i];
 }
 
 Var* vars_slot(Vars* restrict vars, Str key)
@@ -200,8 +137,8 @@ Var* vars_slot(Vars* restrict vars, Str key)
         return NULL;
     }
     assert(!key.value[key.length - 1]); // the environment functions need it
-    Var_Entry* entry = vars->slots[vars_find(vars, key, vars_hash(key))];
-    return entry ? &entry->var : NULL;
+    Var** var = hash_get(&vars->table, key);
+    return var ? *var : NULL;
 }
 
 #define VARS_MAX_REFS 8 // declare -n a=b; declare -n b=a never ends otherwise
@@ -255,19 +192,18 @@ Var* vars_add_or_get(Vars* restrict vars, Str key)
     }
     assert(!key.value[key.length - 1]);
 
-    uint64_t hash = vars_hash(key);
-    size_t i = vars_find(vars, key, hash);
-    if (!vars->slots[i]) {
-        if ((vars->count + 1) * 4 > vars->capacity * 3) {
-            vars_rebuild(vars);
-            i = vars_find(vars, key, hash);
-        }
-        Var_Entry* entry = heap_malloc(1, Var_Entry);
-        *entry = (Var_Entry){.name = estrown(key), .hash = hash};
-        vars->slots[i] = entry;
-        ++vars->count;
+    Var* known = vars_slot(vars, key);
+    if (known) {
+        return known;
     }
-    return &vars->slots[i]->var;
+    if (vars->table.count >= vars->sweep_at) {
+        hash_filter(&vars->table, vars_keep);
+        // not before as many were added as it goes through
+        vars->sweep_at = vars->table.count * 2 > vars_sweep_min ? vars->table.count * 2 : vars_sweep_min;
+    }
+    Var** var = hash_add_or_get(&vars->table, key);
+    *var = heap_malloc(1, Var);
+    return *var;
 }
 
 /* vars_to_change
@@ -544,119 +480,26 @@ Array* vars_array(Shell* restrict shell, Str key, bool clear)
 
 /* Associative arrays */
 
-[[nodiscard]]
-static uint32_t assoc_hash(Str key)
-{
-    uint32_t h = 2166136261u; // FNV-1a
-    for (size_t i = 0; i + 1 < key.length; ++i) {
-        h ^= (unsigned char)key.value[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-static void assoc_reindex(Assoc* restrict m)
-{
-    size_t nslots = 16;
-    while (nslots < m->count * 2 + 2) {
-        nslots *= 2;
-    }
-    if (nslots != m->nslots) {
-        free(m->slots);
-        m->slots = heap_malloc(nslots, uint32_t);
-        m->nslots = nslots;
-    }
-    else {
-        memset(m->slots, 0, nslots * sizeof(uint32_t));
-    }
-    for (size_t i = 0; i < m->count; ++i) {
-        size_t s = assoc_hash(m->keys[i]) & (m->nslots - 1);
-        while (m->slots[s]) {
-            s = (s + 1) & (m->nslots - 1);
-        }
-        m->slots[s] = (uint32_t)i + 1;
-    }
-}
-
-/* assoc_find
- * Returns: the position of key, or count when it isn't there.
- */
-[[nodiscard]]
-static size_t assoc_find(Assoc* restrict m, Str key)
-{
-    if (!m->nslots) {
-        return m->count;
-    }
-    size_t s = assoc_hash(key) & (m->nslots - 1);
-    while (m->slots[s]) {
-        size_t i = m->slots[s] - 1;
-        if (estrcmp(m->keys[i], key)) {
-            return i;
-        }
-        s = (s + 1) & (m->nslots - 1);
-    }
-    return m->count;
-}
-
 Str* assoc_get(Assoc* restrict m, Str key)
 {
-    if (!m) {
-        return NULL;
-    }
-    size_t i = assoc_find(m, key);
-    return i < m->count ? &m->vals[i] : NULL;
+    return m ? hash_get(&m->table, key) : NULL;
 }
 
 void assoc_set(Assoc* restrict m, Str key, Str value)
 {
-    Str v = estrown(value);
-    size_t i = assoc_find(m, key);
-    if (i < m->count) {
-        free(m->vals[i].value);
-        m->vals[i] = v;
-        return;
-    }
-    if (m->count == m->cap) {
-        size_t capacity = m->cap ? m->cap * 2 : 8;
-        Str* keys = heap_malloc(capacity, Str);
-        Str* vals = heap_malloc(capacity, Str);
-        if (m->count) {
-            memcpy(keys, m->keys, m->count * sizeof(Str));
-            memcpy(vals, m->vals, m->count * sizeof(Str));
-        }
-        free(m->keys);
-        free(m->vals);
-        m->keys = keys;
-        m->vals = vals;
-        m->cap = capacity;
-    }
-    m->keys[m->count] = estrown(key);
-    m->vals[m->count] = v;
-    ++m->count;
-    if (m->count * 2 + 2 > m->nslots) {
-        assoc_reindex(m);
-    }
-    else {
-        size_t s = assoc_hash(key) & (m->nslots - 1);
-        while (m->slots[s]) {
-            s = (s + 1) & (m->nslots - 1);
-        }
-        m->slots[s] = (uint32_t)m->count;
-    }
+    Str copy = estrown(value); // before freeing: it can be the old one
+    Str* val = hash_add_or_get(&m->table, key);
+    free(val->value);
+    *val = copy;
 }
 
 void assoc_unset(Assoc* restrict m, Str key)
 {
-    size_t i = assoc_find(m, key);
-    if (i >= m->count) {
-        return;
+    Str* val = hash_get(&m->table, key);
+    if (val) {
+        free(val->value);
+        (void)hash_remove(&m->table, key);
     }
-    free(m->keys[i].value);
-    free(m->vals[i].value);
-    memmove(m->keys + i, m->keys + i + 1, (m->count - i - 1) * sizeof(Str));
-    memmove(m->vals + i, m->vals + i + 1, (m->count - i - 1) * sizeof(Str));
-    --m->count;
-    assoc_reindex(m); // positions after i moved
 }
 
 Assoc* vars_assoc_get(Vars* restrict vars, Str key)
@@ -680,6 +523,7 @@ Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
         return NULL;
     }
     Assoc* m = heap_malloc(1, Assoc);
+    m->table = Hash_Of(Str);
     if (!clear && var->type == V_STR) { // a scalar becomes the element "0"
         assoc_set(m, Str_Lit("0"), var->val.s);
     }

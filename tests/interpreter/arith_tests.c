@@ -43,6 +43,7 @@ static bool var_is(Shell* shell, const char* name, const char* expected)
 
 #define ARITH_TEST_TEARDOWN                                                                                            \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
     ARENA_TEST_TEARDOWN
 
 void arith_basic_test()

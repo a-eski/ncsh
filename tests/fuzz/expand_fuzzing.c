@@ -188,6 +188,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     }
 
     vars_free(&shell);
+    env_free(&shell);
     alias_delete(); // the alias table lives in this run's arena
     ARENA_TEST_TEARDOWN;
     SCRATCH_ARENA_TEST_TEARDOWN;

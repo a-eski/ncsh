@@ -33,6 +33,7 @@ extern char** environ;
 
 #define EXEC_TEST_TEARDOWN                                                                                             \
     vars_free(&shell);                                                                                                 \
+    env_free(&shell);                                                                                                  \
     exec_free(&shell);                                                                                                 \
     SCRATCH_ARENA_TEST_TEARDOWN;                                                                                       \
     ARENA_TEST_TEARDOWN
@@ -133,6 +134,29 @@ void exec_functions_test()
     run(&shell, "u() { local unset_local; r=${unset_local-none}; }; unset_local=set; u", s);
     eassert(var_is(&shell, "r", "none"));
     eassert(var_is(&shell, "unset_local", "set"));
+
+    EXEC_TEST_TEARDOWN;
+}
+
+void exec_functions_table_test()
+{
+    EXEC_TEST_SETUP;
+
+    eassert(!exec_is_function(&shell, Str_Lit("f1"))); // none yet
+    exec_unset_function(&shell, Str_Lit("f1"));
+    run(&shell, "for i in {1..100}; do eval \"f$i() { r=$i; }\"; done", s);
+    eassert(shell.funcs.count == 100);
+    run(&shell, "f1; r1=$r; f100", s);
+    eassert(var_is(&shell, "r1", "1") && var_is(&shell, "r", "100"));
+
+    run(&shell, "unset -f f1", s); // the others stay in order
+    eassert(shell.funcs.count == 99 && !exec_is_function(&shell, Str_Lit("f1")));
+    eassert(estrcmp(shell.funcs.keys[0], Str_Lit("f2")) && estrcmp(shell.funcs.keys[98], Str_Lit("f100")));
+
+    run(&shell, "f2() { f2() { r=new; }; unset -f f3; r=old; }; f3() { f2; r=$r-3; }; f3", s); // while they run
+    eassert(var_is(&shell, "r", "old-3") && shell.funcs.count == 98);
+    run(&shell, "f2", s);
+    eassert(var_is(&shell, "r", "new"));
 
     EXEC_TEST_TEARDOWN;
 }
@@ -419,6 +443,7 @@ void exec_tests()
     etest_run(exec_loops_test);
     etest_run(exec_case_test);
     etest_run(exec_functions_test);
+    etest_run(exec_functions_table_test);
     etest_run(exec_and_or_not_test);
     etest_run(exec_cond_test);
     etest_run(exec_test_builtin_test);
