@@ -101,24 +101,16 @@ static int fc_rerun(const char* restrict text, FILE* restrict shown, Shell* rest
     return status;
 }
 
-[[nodiscard]]
-static const char* fc_variable(Shell* restrict shell, Str name)
-{
-    Var* var = vars_get(shell->vars, name);
-    const char* value = var ? (var->type == V_STR ? var->val.s.value : NULL) : vars_env_get(shell->vars, name);
-    return value && *value ? value : NULL;
-}
-
 /* fc_edit
  * Edit commands first to last in a file, then run it. Nothing runs when the editor fails.
  */
 [[nodiscard]]
-static int fc_edit(const char* restrict editor, long first, long last, bool reverse, Shell* restrict shell, Fc_Run run,
+static int fc_edit(Str editor, long first, long last, bool reverse, Shell* restrict shell, Fc_Run run,
                    void* context, Arena scratch)
 {
-    editor = editor ? editor : fc_variable(shell, Str_Lit("FCEDIT"));
-    editor = editor ? editor : fc_variable(shell, Str_Lit("EDITOR"));
-    editor = editor ? editor : "vi";
+    editor = editor.value ? editor : vars_str(shell->vars, Str_Lit("FCEDIT")); // the first one that isn't empty
+    editor = editor.length > 1 ? editor : vars_str(shell->vars, Str_Lit("EDITOR"));
+    editor = editor.length > 1 ? editor : Str_Lit("vi");
     const char* dir = getenv("TMPDIR");
     dir = dir && *dir ? dir : "/tmp";
     size_t path_size = strlen(dir) + sizeof("/ncsh-fc.XXXXXX");
@@ -136,9 +128,9 @@ static int fc_edit(const char* restrict editor, long first, long last, bool reve
     }
     fclose(file);
 
-    size_t size = strlen(editor) + path_size + 4;
+    size_t size = editor.length + path_size + 4;
     char* command = arena_malloc(&scratch, size, char);
-    snprintf(command, size, "%s '%s'", editor, path);
+    snprintf(command, size, "%s '%s'", editor.value, path);
     int status = run(context, (Str){.value = command, .length = strlen(command) + 1}, scratch);
     file = status ? NULL : fopen(path, "r");
     if (!file) {
@@ -168,20 +160,21 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
                Arena* restrict scratch)
 {
     bool list = false, numbers = true, reverse = false, again = false;
-    const char* editor = NULL;
+    Str editor = {0};
     size_t i = 1;
     for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1] && !fc_is_number(argv[i].value); ++i) {
-        if (!strcmp(argv[i].value, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             break;
         }
         for (const char* c = argv[i].value + 1; *c; ++c) {
             if (*c == 'e' && (c[1] || i + 1 < argc)) {
-                editor = c[1] ? c + 1 : argv[++i].value;
+                editor = c[1] ? Str_Get((char*)c + 1) : argv[++i];
                 break;
             }
             if (!strchr("lnrs", *c)) {
-                tty_fprintln(stderr, "ncsh: fc: -%c: %s", *c, *c == 'e' ? "option requires an argument" : "invalid option");
+                tty_fprintln(stderr, "ncsh: fc: -%c: %s", *c,
+                             *c == 'e' ? "option requires an argument" : "invalid option");
                 return 2;
             }
             list |= *c == 'l';
@@ -192,7 +185,7 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
     }
 
     long count = (long)bestlineHistoryCount();
-    if (again || (editor && !strcmp(editor, "-"))) {
+    if (again || estrcmp(editor, Str_Lit("-"))) {
         size_t replacements = i;
         while (i < argc && strchr(argv[i].value, '=')) {
             ++i;
@@ -237,6 +230,5 @@ int fc_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Fc_Run ru
         }
         tty_println("\t %s", bestlineHistory()[k]);
     }
-    fflush(stdout);
     return EXIT_SUCCESS;
 }

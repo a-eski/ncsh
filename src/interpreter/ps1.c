@@ -93,8 +93,8 @@ static void ps1_directory(Ps1* restrict p, Shell* restrict shell, bool last, boo
         return;
     }
 
-    Var* var = vars_get(shell->vars, Str_Lit("PROMPT_DIRTRIM"));
-    long trim = var && var->type == V_STR ? strtol(var->val.s.value, NULL, 10) : 0;
+    Str dirtrim = vars_str(shell->vars, Str_Lit("PROMPT_DIRTRIM"));
+    long trim = dirtrim.length ? strtol(dirtrim.value, NULL, 10) : 0;
     char* start = dir + strlen(dir);
     char* first = *dir == '~' ? dir + 1 : dir; // where the parts start
     for (long i = 0; i < trim && start > first; ++i) {

@@ -57,8 +57,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
         Shell shell = {0};
         char* envp[] = {NULL};
         shell_init(&shell, &a, envp);
-        vars_set_str(&shell, Str_Lit("x"), Str_Lit("3"));
-        vars_set_str(&shell, Str_Lit("e"), Str_Lit("x * 2 + 1"));
+        (void)vars_set_str(&shell, Str_Lit("x"), Str_Lit("3"));
+        (void)vars_set_str(&shell, Str_Lit("e"), Str_Lit("x * 2 + 1"));
         int64_t result;
         (void)arith_eval((const char*)Data, Size, &shell, &shell.scratch, &result);
         vars_free(&shell);

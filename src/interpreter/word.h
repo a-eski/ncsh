@@ -103,6 +103,18 @@ bool word_arith(Str expr, Shell* restrict shell, Arena* restrict scratch, int64_
 [[nodiscard]]
 size_t word_braces(Str word, Arena* restrict scratch, Str** restrict out);
 
+/* word_ifs
+ * IFS, " \t\n" when it isn't set. Borrowed, like vars_str.
+ */
+[[nodiscard]]
+Str word_ifs(Shell* restrict shell);
+
+/* word_declared_value
+ * A value in double quotes, with " \ $ ` escaped, like declare -p shows it.
+ */
+[[nodiscard]]
+Str word_declared_value(const char* restrict v, Arena* restrict scratch);
+
 /* word_needs_expansion
  * Whether s contains anything word_expand would change: quotes, backslashes, $, `, ~, or * ? [.
  */

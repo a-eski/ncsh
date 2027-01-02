@@ -202,7 +202,7 @@ void exec_redirection_test()
 
     char dir[] = "/tmp/ncsh-exec-test-XXXXXX";
     eassert(mkdtemp(dir));
-    vars_set_str(&shell, Str_Lit("dir"), Str_Get(dir));
+    (void)vars_set_str(&shell, Str_Lit("dir"), Str_Get(dir));
 
     run(&shell, "echo one > $dir/f; echo two >> $dir/f; r=$(cat $dir/f)", s);
     eassert(var_is(&shell, "r", "one\ntwo"));
@@ -298,7 +298,7 @@ void exec_eval_source_test()
     const char* script = "sourced=$1\nf() { r3=fn; }\n";
     eassert(write(fd, script, strlen(script)) == (ssize_t)strlen(script));
     close(fd);
-    vars_set_str(&shell, Str_Lit("path"), Str_Get(path));
+    (void)vars_set_str(&shell, Str_Lit("path"), Str_Get(path));
     run(&shell, ". $path arg; f", s);
     eassert(var_is(&shell, "sourced", "arg"));
     eassert(var_is(&shell, "r3", "fn"));

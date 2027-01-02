@@ -101,30 +101,35 @@ void alias_add_then_delete_test()
     eassert(result.value == NULL);
 }
 
-// what fn prints to a file descriptor
-static char* captured(void (*fn)(int fd, void* arg), void* arg)
+// what fn prints
+static char* captured(void (*fn)(void* arg), void* arg)
 {
     static char buf[1024];
     int fds[2];
     if (pipe(fds)) {
         return NULL;
     }
-    fn(fds[1], arg);
+    fflush(stdout);
+    int out = dup(STDOUT_FILENO);
+    dup2(fds[1], STDOUT_FILENO);
     close(fds[1]);
+    fn(arg);
+    dup2(out, STDOUT_FILENO);
+    close(out);
     ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
     close(fds[0]);
     buf[n > 0 ? n : 0] = 0;
     return buf;
 }
 
-static void print_one(int fd, void* name)
+static void print_one(void* name)
 {
-    alias_print_one(fd, *(Str*)name);
+    (void)alias_print_one(*(Str*)name);
 }
 
-static void print_all(int fd, [[maybe_unused]] void* arg)
+static void print_all([[maybe_unused]] void* arg)
 {
-    alias_print(fd);
+    alias_print();
 }
 
 void alias_set_replaces_test()
@@ -154,7 +159,7 @@ void alias_print_one_quotes_test()
     Str name = Str_Lit("q");
     eassert(!strcmp(captured(print_one, &name), "alias q='echo it'\\''s'\n"));
     Str missing = Str_Lit("nosuch");
-    eassert(!alias_print_one(STDOUT_FILENO, missing));
+    eassert(!alias_print_one(missing));
 }
 
 void alias_print_all_test()

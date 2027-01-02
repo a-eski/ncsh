@@ -11,11 +11,10 @@
 
 #include "arena.h"
 #include "vars.h"
+#include "ttyio/ttyio.h"
 #include "eskilib/str.h"
 
 constexpr size_t vars_initial_capacity = 128;
-
-extern char** environ;
 
 void vars_new(Shell* restrict shell)
 {
@@ -24,20 +23,6 @@ void vars_new(Shell* restrict shell)
     shell->vars = heap_malloc(1, Vars);
     shell->vars->slots = heap_malloc(vars_initial_capacity, Var_Entry*);
     shell->vars->capacity = vars_initial_capacity;
-}
-
-/* str_own
- * A copy of s on the heap, null terminated.
- */
-[[nodiscard]]
-static Str str_own(Str s)
-{
-    size_t len = s.length ? s.length - 1 : 0;
-    char* copy = heap_malloc(len + 1, char);
-    if (len) {
-        memcpy(copy, s.value, len);
-    }
-    return (Str){.value = copy, .length = len + 1};
 }
 
 static void array_free(Array* restrict a)
@@ -214,6 +199,7 @@ Var* vars_slot(Vars* restrict vars, Str key)
     if (!key.value || key.length < 2) {
         return NULL;
     }
+    assert(!key.value[key.length - 1]); // the environment functions need it
     Var_Entry* entry = vars->slots[vars_find(vars, key, vars_hash(key))];
     return entry ? &entry->var : NULL;
 }
@@ -239,13 +225,7 @@ const char* vars_env_get(Vars* restrict vars, Str key)
     if (key.length < 2 || (var && var->attrs.hidden)) {
         return NULL;
     }
-    size_t len = key.length - 1;
-    for (char** env = environ; env && *env; ++env) { // not getenv: key isn't null terminated
-        if (!strncmp(*env, key.value, len) && (*env)[len] == '=') {
-            return *env + len + 1;
-        }
-    }
-    return NULL;
+    return getenv(key.value);
 }
 
 Var* vars_get(Vars* restrict vars, Str key)
@@ -257,12 +237,23 @@ Var* vars_get(Vars* restrict vars, Str key)
     return var && var->type != V_EMPTY ? var : NULL;
 }
 
+Str vars_str(Vars* restrict vars, Str key)
+{
+    Var* var = vars_get(vars, key);
+    if (var) {
+        return var->type == V_STR ? var->val.s : (Str){0};
+    }
+    const char* env = vars_env_get(vars, key);
+    return env ? Str_Get((char*)env) : (Str){0};
+}
+
 Var* vars_add_or_get(Vars* restrict vars, Str key)
 {
     assert(vars);
     if (!key.value || key.length < 2) {
         return NULL;
     }
+    assert(!key.value[key.length - 1]);
 
     uint64_t hash = vars_hash(key);
     size_t i = vars_find(vars, key, hash);
@@ -272,7 +263,7 @@ Var* vars_add_or_get(Vars* restrict vars, Str key)
             i = vars_find(vars, key, hash);
         }
         Var_Entry* entry = heap_malloc(1, Var_Entry);
-        *entry = (Var_Entry){.name = str_own(key), .hash = hash};
+        *entry = (Var_Entry){.name = estrown(key), .hash = hash};
         vars->slots[i] = entry;
         ++vars->count;
     }
@@ -291,7 +282,7 @@ static Var* vars_to_change(Shell* restrict shell, Str* restrict name)
     Str key = *name;
     Var* var = vars_add_or_get(shell->vars, key);
     if (var && var->readonly) {
-        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: %.*s: readonly variable", (int)(key.length - 1), key.value);
         return NULL;
     }
     return var;
@@ -302,27 +293,20 @@ static Var* vars_to_change(Shell* restrict shell, Str* restrict name)
  */
 static void vars_env_update(Shell* restrict shell, Str key, const Var* restrict var)
 {
-    const char* value = var->val.s.value;
-    char name[256];
-    size_t key_len = key.length - 1;
-    if (key_len < sizeof(name)) {
-        memcpy(name, key.value, key_len);
-        name[key_len] = 0;
-        if (var->attrs.exported || shell->opt.allexport || getenv(name)) { // set -a exports every assignment
-            setenv(name, value, 1);
-        }
+    if (var->attrs.exported || shell->opt.allexport || getenv(key.value)) { // set -a exports every assignment
+        setenv(key.value, var->val.s.value, 1);
     }
 }
 
 void vars_export(Shell* restrict shell, Str key, bool exported)
 {
-    key = str_own(vars_resolve(shell->vars, key)); // the name can be the value of a reference
+    key = estrown(vars_resolve(shell->vars, key)); // the name can be the value of a reference
     const char* env = vars_env_get(shell->vars, key);
     Var* var = vars_add_or_get(shell->vars, key);
     if (var) {
         if (!exported && var->type == V_EMPTY && env) { // it was only in the environment
             bool readonly = var->readonly;
-            Str copy = str_own((Str){.value = (char*)env, .length = strlen(env) + 1});
+            Str copy = estrown((Str){.value = (char*)env, .length = strlen(env) + 1});
             var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
             var->readonly = readonly;
         }
@@ -344,10 +328,10 @@ bool vars_ref_set(Shell* restrict shell, Str key, Str target)
         return false;
     }
     if (var->readonly) {
-        fprintf(stderr, "ncsh: %.*s: readonly variable\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: %.*s: readonly variable", (int)(key.length - 1), key.value);
         return false;
     }
-    Str copy = str_own(target);
+    Str copy = estrown(target);
     var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
     var->attrs.nameref = true;
     return true;
@@ -368,12 +352,12 @@ bool vars_set_str(Shell* restrict shell, Str key, Str value)
         return true;
     }
 
-    Str copy = str_own(value); // before the old value is freed: value can be part of it
+    Str copy = estrown(value); // before the old value is freed: value can be part of it
     var_replace(var, (Var){.type = V_STR, .capacity = copy.length, .val.s = copy});
     if (!var->attrs.nameref) { // the first value of declare -n NAME is the name it refers to
         vars_env_update(shell, key, var);
     }
-    if (key.length == sizeof("OPTIND") && !memcmp(key.value, "OPTIND", key.length - 1)) {
+    if (estrcmp(key, Str_Lit("OPTIND"))) {
         shell->getopts_pos = 0; // getopts starts again, at that argument
     }
     return true;
@@ -442,7 +426,7 @@ bool vars_unset(Shell* restrict shell, Str key)
     key = vars_resolve(shell->vars, key);
     Var* var = vars_slot(shell->vars, key);
     if (var && var->readonly) {
-        fprintf(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: unset: %.*s: cannot unset: readonly variable", (int)(key.length - 1), key.value);
         return false;
     }
     unsetenv(key.value); // first: the key can be var's own
@@ -491,7 +475,7 @@ int64_t array_max(Array* restrict a)
 
 void array_set(Array* restrict a, int64_t idx, Str value)
 {
-    Str v = str_own(value);
+    Str v = estrown(value);
 
     bool found;
     size_t i = array_find(a, idx, &found);
@@ -625,7 +609,7 @@ Str* assoc_get(Assoc* restrict m, Str key)
 
 void assoc_set(Assoc* restrict m, Str key, Str value)
 {
-    Str v = str_own(value);
+    Str v = estrown(value);
     size_t i = assoc_find(m, key);
     if (i < m->count) {
         free(m->vals[i].value);
@@ -646,7 +630,7 @@ void assoc_set(Assoc* restrict m, Str key, Str value)
         m->vals = vals;
         m->cap = capacity;
     }
-    m->keys[m->count] = str_own(key);
+    m->keys[m->count] = estrown(key);
     m->vals[m->count] = v;
     ++m->count;
     if (m->count * 2 + 2 > m->nslots) {
@@ -691,7 +675,8 @@ Assoc* vars_assoc(Shell* restrict shell, Str key, bool clear)
         return var->val.m;
     }
     if (var->type == V_ARRAY) {
-        fprintf(stderr, "ncsh: %.*s: cannot convert indexed to associative array\n", (int)(key.length - 1), key.value);
+        tty_fprintln(stderr, "ncsh: %.*s: cannot convert indexed to associative array", (int)(key.length - 1),
+                     key.value);
         return NULL;
     }
     Assoc* m = heap_malloc(1, Assoc);

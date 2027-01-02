@@ -107,11 +107,6 @@ static bool glob_is_dir(const char* restrict path, bool follow)
     return !(follow ? stat(path, &st) : lstat(path, &st)) && S_ISDIR(st.st_mode);
 }
 
-static int glob_compare_names(const void* a, const void* b)
-{
-    return strcmp(((const Str*)a)->value, ((const Str*)b)->value);
-}
-
 /* glob_names
  * The names in the directory dir ("" for the current one) that match pattern, NULL for all. Sorted.
  * A name that starts with . needs a . in the pattern, or dotglob. . and .. never match, like bash 5.2.
@@ -154,7 +149,7 @@ static size_t glob_names(Glob* restrict g, const char* restrict dir, const char*
     }
     closedir(stream);
     if (count) {
-        qsort(*names, count, sizeof(Str), glob_compare_names);
+        qsort(*names, count, sizeof(Str), estrorder);
     }
     return count;
 }
@@ -295,7 +290,7 @@ size_t glob_expand(const char* restrict pattern, Shell* restrict shell, Arena* r
     glob_match(&g, "", pattern, work);
     scratch->start = kept.start;
     if (g.count) {
-        qsort(g.files, g.count, sizeof(Str), glob_compare_names);
+        qsort(g.files, g.count, sizeof(Str), estrorder);
     }
     *files = g.files;
     return g.count;

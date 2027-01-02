@@ -63,9 +63,9 @@ const char* signal_name(int sig)
 void signal_list(FILE* restrict out)
 {
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
-        fprintf(out, "%2d) SIG%s%s", signals[i].number, signals[i].name, (i + 1) % 5 ? "\t" : "\n");
+        tty_fprint(out, "%2d) SIG%s%s", signals[i].number, signals[i].name, (i + 1) % 5 ? "\t" : "\n");
     }
-    fputc('\n', out);
+    tty_fprint(out, "\n");
 }
 
 /* Jobs */
@@ -350,10 +350,10 @@ void jobs_print(Processes* restrict pcs, Job* restrict job, FILE* restrict out, 
         }
     }
     if (long_format) {
-        fprintf(out, "[%d]%c %d %-24s%s%s\n", job->number, mark, job->pgid, state, job->text, suffix);
+        tty_fprint(out, "[%d]%c %d %-24s%s%s\n", job->number, mark, job->pgid, state, job->text, suffix);
     }
     else {
-        fprintf(out, "[%d]%c  %-24s%s%s\n", job->number, mark, state, job->text, suffix);
+        tty_fprint(out, "[%d]%c  %-24s%s%s\n", job->number, mark, state, job->text, suffix);
     }
     fflush(out);
 }

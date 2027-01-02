@@ -23,11 +23,11 @@ enum Shopt_Kind : uint8_t {
 };
 
 static const struct {
-    const char* name;
+    Str name;
     bool on; // the default
     enum Shopt_Kind kind;
 } shopt_options[SHOPT_COUNT] = {
-#define X(id, name, on, kind) [SHOPT_##id] = {name, on, kind},
+#define X(id, name, on, kind) [SHOPT_##id] = {Str_Init(name), on, kind},
     SHOPTS(X)
 #undef X
 };
@@ -36,14 +36,16 @@ static const struct {
  * Options of set -o that ncsh doesn't have, and whether what they do is on: shopt -oq posix.
  */
 static const struct {
-    const char* name;
+    Str name;
     bool on;
 } shopt_set_names[] = {
-    {"braceexpand", true}, {"emacs", false},   {"errtrace", false},   {"functrace", false}, {"hashall", true},
-    {"histexpand", false}, {"history", false}, {"ignoreeof", false},  {"interactive-comments", true},
-    {"keyword", false},    {"monitor", false}, {"noexec", false},     {"nolog", false},     {"notify", false},
-    {"onecmd", false},     {"physical", false}, {"posix", false},     {"privileged", false}, {"verbose", false},
-    {"vi", false},
+    {Str_Init("braceexpand"), true}, {Str_Init("emacs"), false},     {Str_Init("errtrace"), false},
+    {Str_Init("functrace"), false},  {Str_Init("hashall"), true},    {Str_Init("histexpand"), false},
+    {Str_Init("history"), false},    {Str_Init("ignoreeof"), false}, {Str_Init("interactive-comments"), true},
+    {Str_Init("keyword"), false},    {Str_Init("monitor"), false},   {Str_Init("noexec"), false},
+    {Str_Init("nolog"), false},      {Str_Init("notify"), false},    {Str_Init("onecmd"), false},
+    {Str_Init("physical"), false},   {Str_Init("posix"), false},     {Str_Init("privileged"), false},
+    {Str_Init("verbose"), false},    {Str_Init("vi"), false},
 };
 
 void shopt_init(Shell* restrict shell, bool login)
@@ -56,13 +58,14 @@ void shopt_init(Shell* restrict shell, bool login)
     lex_extglob = false;
 }
 
-static void shopt_print(const char* restrict name, bool on, bool as_command, bool set_o)
+static void shopt_print(Str name, bool on, bool as_command, bool set_o)
 {
     if (as_command) {
-        set_o ? tty_println("set %co %s", on ? '-' : '+', name) : tty_println("shopt -%c %s", on ? 's' : 'u', name);
+        set_o ? tty_println("set %co %s", on ? '-' : '+', name.value)
+              : tty_println("shopt -%c %s", on ? 's' : 'u', name.value);
     }
     else {
-        tty_println("%-15s\t%s", name, on ? "on" : "off");
+        tty_println("%-15s\t%s", name.value, on ? "on" : "off");
     }
 }
 
@@ -70,14 +73,15 @@ static void shopt_print(const char* restrict name, bool on, bool as_command, boo
  * The value of an option of set -o. Returns: false when there's none with that name.
  */
 [[nodiscard]]
-static bool shopt_set_o(Shell* restrict shell, const char* restrict name, bool* restrict on)
+static bool shopt_set_o(Shell* restrict shell, Str name, bool* restrict on)
 {
     if (builtins_get_option(shell, name, on)) {
         return true;
     }
     for (size_t i = 0; i < sizeof(shopt_set_names) / sizeof(shopt_set_names[0]); ++i) {
-        if (!strcmp(name, shopt_set_names[i].name)) {
-            *on = !strcmp(name, "monitor") ? shell->interactive && !shell->no_job_control : shopt_set_names[i].on;
+        if (estrcmp(name, shopt_set_names[i].name)) {
+            *on = estrcmp(name, Str_Lit("monitor")) ? shell->interactive && !shell->no_job_control
+                                                    : shopt_set_names[i].on;
             return true;
         }
     }
@@ -89,7 +93,7 @@ int shopt_builtin(Str* restrict argv, size_t argc, Shell* restrict shell)
     bool set = false, unset = false, print = false, quiet = false, set_o = false;
     size_t i = 1;
     for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (!strcmp(argv[i].value, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             break;
         }
@@ -120,21 +124,20 @@ int shopt_builtin(Str* restrict argv, size_t argc, Shell* restrict shell)
                 shopt_print(shopt_options[k].name, shell->shopt[k], print, false);
             }
         }
-        const char* name;
-        for (size_t k = 0; set_o && (name = builtins_option_name(k)); ++k) {
+        Str name;
+        for (size_t k = 0; set_o && (name = builtins_option_name(k)).value; ++k) {
             bool on = false;
             (void)builtins_get_option(shell, name, &on);
             if ((!set && !unset) || on == set) {
                 shopt_print(name, on, print, true);
             }
         }
-        fflush(stdout);
         return EXIT_SUCCESS;
     }
 
     int status = EXIT_SUCCESS;
     for (; i < argc; ++i) {
-        const char* name = argv[i].value;
+        Str name = argv[i];
         size_t k = 0;
         bool on = false;
         bool known;
@@ -142,14 +145,14 @@ int shopt_builtin(Str* restrict argv, size_t argc, Shell* restrict shell)
             known = shopt_set_o(shell, name, &on);
         }
         else {
-            while (k < SHOPT_COUNT && strcmp(name, shopt_options[k].name)) {
+            while (k < SHOPT_COUNT && !estrcmp(name, shopt_options[k].name)) {
                 ++k;
             }
             known = k < SHOPT_COUNT;
             on = known && shell->shopt[k];
         }
         if (!known) {
-            tty_fprintln(stderr, "ncsh: shopt: %s: invalid %s name", name, set_o ? "option" : "shell option");
+            tty_fprintln(stderr, "ncsh: shopt: %s: invalid %s name", name.value, set_o ? "option" : "shell option");
             status = EXIT_FAILURE;
             continue;
         }
@@ -165,7 +168,7 @@ int shopt_builtin(Str* restrict argv, size_t argc, Shell* restrict shell)
             continue;
         }
         if (set_o ? !builtins_set_option(shell, name, set) : shopt_options[k].kind == SK_UNSUPPORTED) {
-            tty_fprintln(stderr, "ncsh: shopt: %s: not supported", name);
+            tty_fprintln(stderr, "ncsh: shopt: %s: not supported", name.value);
             status = EXIT_FAILURE;
             continue;
         }

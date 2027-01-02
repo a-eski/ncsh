@@ -22,15 +22,6 @@
 #include "builtins.h"
 #include "more.h"
 
-[[nodiscard]]
-static char* more_strdup(const char* restrict s)
-{
-    size_t len = strlen(s);
-    char* copy = heap_malloc(len + 1, char);
-    memcpy(copy, s, len);
-    return copy;
-}
-
 /* umask */
 
 /* umask_symbolic
@@ -64,7 +55,10 @@ static bool umask_symbolic(const char* restrict text, mode_t* restrict mask)
         bits &= who;
         allowed = op == '+' ? allowed | bits : op == '-' ? allowed & ~bits : (allowed & ~who) | bits;
         if (*c == ',') {
-            ++c;
+            if (!*++c) {
+                tty_fprintln(stderr, "ncsh: umask: `,': invalid symbolic mode character");
+                return false;
+            }
         }
         else if (*c && !strchr("+-=", *c)) {
             tty_fprintln(stderr, "ncsh: umask: `%c': invalid symbolic mode character", *c);
@@ -86,7 +80,7 @@ static int more_umask(Str* restrict argv, size_t argc)
     bool as_command = false, symbolic = false;
     size_t i = 1;
     for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (!strcmp(argv[i].value, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             break;
         }
@@ -216,7 +210,7 @@ static int limit_print(size_t k, bool hard, bool label)
  * Set the soft and the hard limit, or only one of them.
  */
 [[nodiscard]]
-static int limit_set(size_t k, const char* restrict text, bool soft, bool hard)
+static int limit_set(size_t k, Str text, bool soft, bool hard)
 {
     struct rlimit r;
     if (limits[k].resource < 0 || getrlimit(limits[k].resource, &r)) {
@@ -226,24 +220,24 @@ static int limit_set(size_t k, const char* restrict text, bool soft, bool hard)
     }
     rlim_t v;
     char* end;
-    if (!strcmp(text, "unlimited")) {
+    if (estrcmp(text, Str_Lit("unlimited"))) {
         v = RLIM_INFINITY;
     }
-    else if (!strcmp(text, "hard")) {
+    else if (estrcmp(text, Str_Lit("hard"))) {
         v = r.rlim_max;
     }
-    else if (!strcmp(text, "soft")) {
+    else if (estrcmp(text, Str_Lit("soft"))) {
         v = r.rlim_cur;
     }
     else {
         errno = 0;
-        unsigned long long n = strtoull(text, &end, 10);
-        if (*end || *text < '0' || *text > '9') {
-            tty_fprintln(stderr, "ncsh: ulimit: %s: invalid number", text);
+        unsigned long long n = strtoull(text.value, &end, 10);
+        if (*end || *text.value < '0' || *text.value > '9') {
+            tty_fprintln(stderr, "ncsh: ulimit: %s: invalid number", text.value);
             return EXIT_FAILURE;
         }
         if (errno || n > RLIM_INFINITY / limits[k].unit) {
-            tty_fprintln(stderr, "ncsh: ulimit: %s: limit out of range", text);
+            tty_fprintln(stderr, "ncsh: ulimit: %s: limit out of range", text.value);
             return EXIT_FAILURE;
         }
         v = (rlim_t)n * limits[k].unit;
@@ -266,12 +260,12 @@ static int more_ulimit(Str* restrict argv, size_t argc)
     bool soft = false, hard = false, all = false;
     struct {
         size_t limit;
-        const char* value;
+        Str value;
     } wanted[32];
     size_t count = 0;
     size_t i = 1;
     for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (!strcmp(argv[i].value, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             break;
         }
@@ -294,9 +288,9 @@ static int more_ulimit(Str* restrict argv, size_t argc)
                 continue;
             }
             wanted[count].limit = k;
-            wanted[count].value = NULL;
+            wanted[count].value = (Str){0};
             if (!c[1] && i + 1 < argc && argv[i + 1].value[0] != '-') {
-                wanted[count].value = argv[++i].value;
+                wanted[count].value = argv[++i];
                 ++count;
                 break;
             }
@@ -316,12 +310,13 @@ static int more_ulimit(Str* restrict argv, size_t argc)
         while (limits[wanted[0].limit].letter != 'f') {
             ++wanted[0].limit;
         }
-        wanted[0].value = i < argc ? argv[i].value : NULL;
+        wanted[0].value = i < argc ? argv[i] : (Str){0};
         count = 1;
     }
     for (size_t k = 0; k < count && !status; ++k) {
-        status = wanted[k].value ? limit_set(wanted[k].limit, wanted[k].value, soft || !hard, hard || !soft)
-                                 : limit_print(wanted[k].limit, hard && !soft, count > 1);
+        status = wanted[k].value.value
+                     ? limit_set(wanted[k].limit, wanted[k].value, soft || !hard, hard || !soft)
+                     : limit_print(wanted[k].limit, hard && !soft, count > 1);
     }
     return status;
 }
@@ -347,13 +342,6 @@ static int more_times()
 
 /* getopts */
 
-[[nodiscard]]
-static const char* getopts_var(Shell* restrict shell, Str name)
-{
-    Var* var = vars_get(shell->vars, name);
-    return var ? (var->type == V_STR ? var->val.s.value : NULL) : vars_env_get(shell->vars, name);
-}
-
 /* more_getopts
  * getopts OPTSTRING NAME [ARG]...: the next option of the positional parameters, or of the ARGs, in NAME, its argument
  * in OPTARG. OPTIND is the next argument to look at. Status 1 when there are no more.
@@ -361,7 +349,7 @@ static const char* getopts_var(Shell* restrict shell, Str name)
 [[nodiscard]]
 static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
 {
-    size_t first = argc > 1 && !strcmp(argv[1].value, "--") ? 2 : 1;
+    size_t first = argc > 1 && estrcmp(argv[1], Str_Lit("--")) ? 2 : 1;
     if (argc < first + 2) {
         tty_fprintln(stderr, "ncsh: getopts: usage: getopts optstring name [arg ...]");
         return 2;
@@ -374,7 +362,7 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
 
     bool silent = *options == ':';
     options += silent;
-    const char* text = getopts_var(shell, Str_Lit("OPTIND"));
+    const char* text = vars_str(shell->vars, Str_Lit("OPTIND")).value;
     long index = text ? strtol(text, NULL, 10) : 1;
     size_t at = index > 0 ? (size_t)index - 1 : 0;
     size_t pos = text && index > 0 ? shell->getopts_pos : 0;
@@ -390,7 +378,7 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
         status = EXIT_FAILURE;
         at = at < count ? at : count;
     }
-    else if (!pos && !strcmp(args[at].value, "--")) {
+    else if (!pos && estrcmp(args[at], Str_Lit("--"))) {
         status = EXIT_FAILURE;
         ++at;
     }
@@ -399,8 +387,7 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
         letter = args[at].value[pos++];
         const char* option = letter == ':' ? NULL : strchr(options, letter);
         bool ended = !args[at].value[pos];
-        const char* show_errors = getopts_var(shell, Str_Lit("OPTERR"));
-        bool report = !silent && !(show_errors && !strcmp(show_errors, "0"));
+        bool report = !silent && !estrcmp(vars_str(shell->vars, Str_Lit("OPTERR")), Str_Lit("0"));
         static char error_letter[2]; // OPTARG for an error, with a : at the start of the options
         error_letter[0] = letter;
         found[0] = letter;
@@ -410,7 +397,8 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
                 argument = (Str){.value = error_letter, .length = 2};
             }
             if (report) {
-                tty_fprintln(stderr, "%s: illegal option -- %c", shell->name.value ? shell->name.value : "ncsh", letter);
+                tty_fprintln(stderr, "%s: illegal option -- %c", shell->name.value ? shell->name.value : "ncsh",
+                             letter);
             }
         }
         else if (option[1] == ':') {
@@ -468,12 +456,13 @@ static int more_getopts(Str* restrict argv, size_t argc, Shell* restrict shell)
 [[nodiscard]]
 static int more_let(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch)
 {
-    if (argc < 2) {
+    size_t first = argc > 1 && estrcmp(argv[1], Str_Lit("--")) ? 2 : 1;
+    if (argc <= first) {
         tty_fprintln(stderr, "ncsh: let: expression expected");
         return EXIT_FAILURE;
     }
     int64_t v = 0;
-    for (size_t i = 1; i < argc; ++i) {
+    for (size_t i = first; i < argc; ++i) {
         if (!arith_eval(argv[i].value, argv[i].length - 1, shell, scratch, &v)) {
             return EXIT_FAILURE;
         }
@@ -484,8 +473,8 @@ static int more_let(Str* restrict argv, size_t argc, Shell* restrict shell, Aren
 /* hash */
 
 typedef struct {
-    char* name;
-    char* path;
+    Str name;
+    Str path;
     unsigned hits;
 } Hashed;
 
@@ -501,8 +490,8 @@ typedef struct Hash_Table {
 
 static void hash_remove(Hash_Table* restrict t, size_t i)
 {
-    free(t->items[i].name);
-    free(t->items[i].path);
+    free(t->items[i].name.value);
+    free(t->items[i].path.value);
     memmove(t->items + i, t->items + i + 1, (t->count - i - 1) * sizeof(Hashed));
     --t->count;
 }
@@ -524,16 +513,16 @@ static Hash_Table* hash_get(Shell* restrict shell)
             hash_remove(t, t->count - 1);
         }
         free(t->env_path);
-        t->env_path = more_strdup(env_path);
+        t->env_path = estrown(Str_Get((char*)env_path)).value;
     }
     return t;
 }
 
 [[nodiscard]]
-static Hashed* hash_find(Hash_Table* restrict t, const char* restrict name)
+static Hashed* hash_find(Hash_Table* restrict t, Str name)
 {
     for (size_t i = 0; i < t->count; ++i) {
-        if (!strcmp(t->items[i].name, name)) {
+        if (estrcmp(t->items[i].name, name)) {
             return &t->items[i];
         }
     }
@@ -541,12 +530,12 @@ static Hashed* hash_find(Hash_Table* restrict t, const char* restrict name)
 }
 
 [[nodiscard]]
-static Hashed* hash_set(Hash_Table* restrict t, const char* restrict name, const char* restrict path)
+static Hashed* hash_set(Hash_Table* restrict t, Str name, Str path)
 {
     Hashed* h = hash_find(t, name);
     if (h) {
-        free(h->path);
-        h->path = more_strdup(path);
+        free(h->path.value);
+        h->path = estrown(path);
         h->hits = 0;
         return h;
     }
@@ -560,7 +549,7 @@ static Hashed* hash_set(Hash_Table* restrict t, const char* restrict name, const
         t->items = items;
         t->capacity = capacity;
     }
-    t->items[t->count] = (Hashed){.name = more_strdup(name), .path = more_strdup(path)};
+    t->items[t->count] = (Hashed){.name = estrown(name), .path = estrown(path)};
     return &t->items[t->count++];
 }
 
@@ -600,31 +589,31 @@ char* find_in_path_list(const char* restrict name, const char** restrict list, A
     return NULL;
 }
 
-const char* hash_path(Shell* restrict shell, const char* restrict name)
+const char* hash_path(Shell* restrict shell, Str name)
 {
     Hashed* h = hash_find(hash_get(shell), name);
-    return h ? h->path : NULL;
+    return h ? h->path.value : NULL;
 }
 
-const char* hash_lookup(Shell* restrict shell, const char* restrict name, Arena* restrict scratch)
+const char* hash_lookup(Shell* restrict shell, Str name, Arena* restrict scratch)
 {
-    if (strchr(name, '/')) {
+    if (strchr(name.value, '/')) {
         return NULL;
     }
     Hash_Table* t = hash_get(shell);
     Hashed* h = hash_find(t, name);
-    if (!h || !path_is_program(h->path)) { // it can have moved since: bash only looks again with checkhash
-        const char* path = find_in_path(name, scratch);
+    if (!h || !path_is_program(h->path.value)) { // it can have moved since: bash only looks again with checkhash
+        char* path = find_in_path(name.value, scratch);
         if (!path) {
             if (h) {
                 hash_remove(t, (size_t)(h - t->items));
             }
             return NULL;
         }
-        h = hash_set(t, name, path);
+        h = hash_set(t, name, Str_Get(path));
     }
     ++h->hits;
-    return h->path;
+    return h->path.value;
 }
 
 /* more_hash
@@ -634,10 +623,10 @@ const char* hash_lookup(Shell* restrict shell, const char* restrict name, Arena*
 static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch)
 {
     bool list = false, clear = false, forget = false, show = false;
-    const char* path = NULL;
+    Str path = {0};
     size_t i = 1;
     for (; i < argc && argv[i].value[0] == '-' && argv[i].value[1]; ++i) {
-        if (!strcmp(argv[i].value, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             ++i;
             break;
         }
@@ -648,8 +637,8 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
             case 'd': forget = true; break;
             case 't': show = true; break;
             case 'p':
-                path = c[1] ? c + 1 : i + 1 < argc ? argv[++i].value : NULL;
-                if (!path) {
+                path = c[1] ? Str_Get((char*)c + 1) : i + 1 < argc ? argv[++i] : (Str){0};
+                if (!path.value) {
                     tty_fprintln(stderr, "ncsh: hash: -p: option requires an argument");
                     return 2;
                 }
@@ -685,10 +674,10 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
         }
         for (size_t k = 0; k < t->count; ++k) {
             if (list) {
-                tty_println("builtin hash -p %s %s", t->items[k].path, t->items[k].name);
+                tty_println("builtin hash -p %s %s", t->items[k].path.value, t->items[k].name.value);
             }
             else {
-                tty_println("%4u\t%s", t->items[k].hits, t->items[k].path);
+                tty_println("%4u\t%s", t->items[k].hits, t->items[k].path.value);
             }
         }
         return EXIT_SUCCESS;
@@ -697,41 +686,41 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
     int status = EXIT_SUCCESS;
     bool several = argc - i > 1;
     for (; i < argc; ++i) {
-        const char* name = argv[i].value;
-        if (path) {
+        Str name = argv[i];
+        if (path.value) {
             (void)hash_set(t, name, path);
             continue;
         }
-        if (strchr(name, '/')) {
+        if (strchr(name.value, '/')) {
             continue;
         }
         if (forget || show) {
             Hashed* h = hash_find(t, name);
             if (!h) {
-                tty_fprintln(stderr, "ncsh: hash: %s: not found", name);
+                tty_fprintln(stderr, "ncsh: hash: %s: not found", name.value);
                 status = EXIT_FAILURE;
             }
             else if (forget) {
                 hash_remove(t, (size_t)(h - t->items));
             }
             else if (list) {
-                tty_println("builtin hash -p %s %s", h->path, name);
+                tty_println("builtin hash -p %s %s", h->path.value, name.value);
             }
             else {
-                tty_println("%s%s%s", several ? name : "", several ? "\t" : "", h->path);
+                tty_println("%s%s%s", several ? name.value : "", several ? "\t" : "", h->path.value);
             }
             continue;
         }
-        if (builtins_is(argv[i])) {
+        if (builtins_is(name)) {
             continue;
         }
-        const char* found = find_in_path(name, scratch);
+        char* found = find_in_path(name.value, scratch);
         if (!found) {
-            tty_fprintln(stderr, "ncsh: hash: %s: not found", name);
+            tty_fprintln(stderr, "ncsh: hash: %s: not found", name.value);
             status = EXIT_FAILURE;
             continue;
         }
-        (void)hash_set(t, name, found);
+        (void)hash_set(t, name, Str_Get(found));
     }
     return status;
 }
@@ -778,14 +767,14 @@ static void dirs_remove(Shell* restrict shell, size_t i)
     --shell->dirs_count;
 }
 
-static void dirs_insert(Shell* restrict shell, size_t i, const char* restrict dir)
+static void dirs_insert(Shell* restrict shell, size_t i, Str dir)
 {
     Str* dirs = heap_malloc(shell->dirs_count + 1, Str);
     if (shell->dirs_count) {
         memcpy(dirs, shell->dirs, i * sizeof(Str));
         memcpy(dirs + i + 1, shell->dirs + i, (shell->dirs_count - i) * sizeof(Str));
     }
-    dirs[i] = (Str){.value = more_strdup(dir), .length = strlen(dir) + 1};
+    dirs[i] = estrown(dir);
     free(shell->dirs);
     shell->dirs = dirs;
     ++shell->dirs_count;
@@ -823,7 +812,7 @@ static int more_dirs(Str* restrict argv, size_t argc, Shell* restrict shell, Are
     long only = -1;
     for (size_t i = 1; i < argc; ++i) {
         const char* arg = argv[i].value;
-        if (!strcmp(arg, "--")) {
+        if (estrcmp(argv[i], Str_Lit("--"))) {
             continue;
         }
         if ((arg[0] == '-' || arg[0] == '+') && arg[1] >= '0' && arg[1] <= '9') {
@@ -872,15 +861,15 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
     const char* cmd = argv[0].value;
     bool pop = cmd[1] == 'o';
     bool stay = false;
-    const char* dir = NULL;
+    Str dir = {0};
     long index = -1;
     bool options = true;
     for (size_t i = 1; i < argc; ++i) {
         const char* arg = argv[i].value;
-        if (options && !strcmp(arg, "--")) {
+        if (options && estrcmp(argv[i], Str_Lit("--"))) {
             options = false;
         }
-        else if (options && !strcmp(arg, "-n")) {
+        else if (options && estrcmp(argv[i], Str_Lit("-n"))) {
             stay = true;
         }
         else if (options && (arg[0] == '-' || arg[0] == '+') && arg[1] >= '0' && arg[1] <= '9') {
@@ -890,16 +879,16 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
                 return EXIT_FAILURE;
             }
         }
-        else if (pop || dir || (options && arg[0] == '-' && arg[1])) {
+        else if (pop || dir.value || (options && arg[0] == '-' && arg[1])) {
             tty_fprintln(stderr, "ncsh: %s: %s: invalid argument", cmd, arg);
             return 2;
         }
         else {
-            dir = arg;
+            dir = argv[i];
         }
     }
 
-    const char* current = dirs_get(shell, 0, scratch).value;
+    Str current = dirs_get(shell, 0, scratch);
     if (pop) {
         if (!shell->dirs_count) {
             tty_fprintln(stderr, "ncsh: popd: directory stack empty");
@@ -909,13 +898,13 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
             dirs_remove(shell, index > 0 ? (size_t)index - 1 : 0);
         }
         else {
-            if (builtins_cd_dir(shell->dirs[0].value)) {
+            if (builtins_cd_dir(shell->dirs[0])) {
                 return EXIT_FAILURE;
             }
             dirs_remove(shell, 0);
         }
     }
-    else if (dir) {
+    else if (dir.value) {
         if (stay) {
             dirs_insert(shell, 0, dir);
         }
@@ -927,19 +916,19 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
         }
     }
     else {
-        if (!shell->dirs_count) {
+        if (!shell->dirs_count && index < 0) {
             tty_fprintln(stderr, "ncsh: pushd: no other directory");
             return EXIT_FAILURE;
         }
         bool swap = index < 0;
         index = swap ? 1 : index;
         if (index > 0) {
-            if (!stay && builtins_cd_dir(shell->dirs[index - 1].value)) {
+            if (!stay && builtins_cd_dir(shell->dirs[index - 1])) {
                 return EXIT_FAILURE;
             }
             if (swap) {
                 free(shell->dirs[0].value);
-                shell->dirs[0] = (Str){.value = more_strdup(current), .length = strlen(current) + 1};
+                shell->dirs[0] = estrown(current);
             }
             else { // what was before N goes to the end, in the same order
                 dirs_insert(shell, shell->dirs_count, current);
@@ -956,20 +945,37 @@ static int more_pushd(Str* restrict argv, size_t argc, Shell* restrict shell, Ar
     return EXIT_SUCCESS;
 }
 
-static const char* const more_names[] = {"umask", "ulimit", "times", "getopts", "let", "hash", "pushd", "popd", "dirs"};
+static const Str more_names[] = {
+    Str_Init("umask"), Str_Init("ulimit"), Str_Init("times"), Str_Init("getopts"), Str_Init("let"),
+    Str_Init("hash"), Str_Init("pushd"), Str_Init("popd"), Str_Init("dirs"),
+};
 
-const char* more_name(size_t i)
+Str more_name(size_t i)
 {
-    return i < sizeof(more_names) / sizeof(more_names[0]) ? more_names[i] : NULL;
+    return i < sizeof(more_names) / sizeof(more_names[0]) ? more_names[i] : (Str){0};
+}
+
+/* more_index
+ * Returns: the number of the builtin name, the count of them when it isn't one.
+ */
+[[nodiscard]]
+static size_t more_index(Str name)
+{
+    size_t i = 0;
+    while (more_name(i).value && !estrcmp(more_name(i), name)) {
+        ++i;
+    }
+    return i;
+}
+
+bool more_is(Str name)
+{
+    return more_name(more_index(name)).value;
 }
 
 bool more_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* restrict scratch, int* restrict status)
 {
-    size_t i = 0;
-    while (more_name(i) && strcmp(more_name(i), argv[0].value)) {
-        ++i;
-    }
-    switch (i) {
+    switch (more_index(argv[0])) {
     case 0: *status = more_umask(argv, argc); break;
     case 1: *status = more_ulimit(argv, argc); break;
     case 2: *status = more_times(); break;
@@ -981,7 +987,6 @@ bool more_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena* res
     case 8: *status = more_dirs(argv, argc, shell, scratch); break;
     default: return false;
     }
-    fflush(stdout);
     return true;
 }
 

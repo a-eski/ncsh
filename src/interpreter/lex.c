@@ -265,18 +265,6 @@ static inline bool lex_is_operator(char c)
     return c == PIPE || c == AMP || c == SEMICOLON || c == O_PARAN || c == C_PARAN || c == LT || c == GT;
 }
 
-[[nodiscard]]
-static inline bool lex_is_name_start(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-[[nodiscard]]
-static inline bool lex_is_name_char(char c)
-{
-    return lex_is_name_start(c) || (c >= '0' && c <= '9');
-}
-
 /* is_assignment
  * NAME=... where NAME is a valid variable name (not quoted, so the = comes before any quote).
  */
@@ -294,11 +282,11 @@ static bool lex_is_assignment(const char* restrict word, size_t len)
 [[nodiscard]]
 static size_t lex_assignment_eq(const char* restrict word, size_t len)
 {
-    if (!len || !lex_is_name_start(word[0])) {
+    if (!len || !scan_is_name_start(word[0])) {
         return len;
     }
     size_t i = 1;
-    while (i < len && lex_is_name_char(word[i])) {
+    while (i < len && scan_is_name_char(word[i])) {
         ++i;
     }
     if (i < len && word[i] == O_BRACKET) { // a subscript, up to the matching ]
@@ -677,10 +665,11 @@ static size_t operator_add(Lexer* restrict lx)
         const char* op;
         enum Token tok;
     } ops[] = {
-        {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},   {"||", T_OR_IF},
-        {"|&", T_PIPE_AND},   {";;", T_DSEMI},      {";&", T_SEMI_AND}, {">>", T_DGREAT},  {"<<", T_DLESS},      {">&", T_GREATAND}, {"<&", T_LESSAND},
-        {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},  {"|", T_PIPE},      {"&", T_AMP},
-        {";", T_SEMIC},       {"(", T_O_PARAN},  {")", T_C_PARAN},     {"<", T_LT},        {">", T_GT},
+        {"&>>", T_ANDDGREAT}, {"<<<", T_TLESS},  {"<<-", T_DLESSDASH}, {"&&", T_AND_IF},    {"||", T_OR_IF},
+        {"|&", T_PIPE_AND},   {";;", T_DSEMI},   {";&", T_SEMI_AND},   {">>", T_DGREAT},    {"<<", T_DLESS},
+        {">&", T_GREATAND},   {"<&", T_LESSAND}, {"&>", T_ANDGREAT},   {"<>", T_LESSGREAT}, {">|", T_CLOBBER},
+        {"|", T_PIPE},        {"&", T_AMP},      {";", T_SEMIC},       {"(", T_O_PARAN},    {")", T_C_PARAN},
+        {"<", T_LT},          {">", T_GT},
     };
     enum Token tok = T_NONE;
     size_t n = 0;
@@ -705,9 +694,9 @@ static size_t operator_add(Lexer* restrict lx)
     }
     // {name}>file: the file descriptor is stored in the variable
     bool io_name = lx->word_started && !lx->word_expands && lx->word_len > 2 && (s[0] == LT || s[0] == GT) &&
-                   lx->word[0] == '{' && lx->word[lx->word_len - 1] == '}' && lex_is_name_start(lx->word[1]);
+                   lx->word[0] == '{' && lx->word[lx->word_len - 1] == '}' && scan_is_name_start(lx->word[1]);
     for (size_t i = 2; io_name && i < lx->word_len - 1; ++i) {
-        io_name = lex_is_name_char(lx->word[i]);
+        io_name = scan_is_name_char(lx->word[i]);
     }
     if (io_number || io_name) {
         lexer_push(lx, lx->word, lx->word_len, io_number ? T_IO_NUMBER : T_IO_NAME);
@@ -979,7 +968,8 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
             break;
         case TILDE:
             // ~ at the start, or after = and : in a word like an assignment (a=~/x:~/y)
-            if (!lx.word_started || (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
+            if (!lx.word_started ||
+                (lx.word_len && (lx.word[lx.word_len - 1] == EQ || lx.word[lx.word_len - 1] == ':'))) {
                 lx.word_expands = true;
             }
             word_add(&lx, c);

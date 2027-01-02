@@ -1,7 +1,8 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
 /* printf.c: the printf builtin, following bash's printf.def: printf [-v VAR] FORMAT [ARGS...]
  * The format is reused while there are arguments left. Missing arguments are 0 or an empty string.
- * Conversions: d i o u x X e E f F g G a A c s b q % and (FORMAT)T for a time, with flags, width and precision (* takes them from the arguments).
+ * Conversions: d i o u x X e E f F g G a A c s b q % and (FORMAT)T for a time, with flags, width and precision (* takes
+ * them from the arguments).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -17,6 +18,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "printf.h"
+#include "exec.h"
 #include "word.h"
 
 // the conversions are formatted with snprintf and a spec built from the user's format, checked character by character
@@ -419,7 +421,8 @@ static size_t pf_format(Printf* restrict p, const char* restrict f)
                 unsigned long long ignored;
                 long long prec = pf_number(p, pf_next_arg(p), &big, &ignored);
                 ++used;
-                n += (size_t)snprintf(spec + n, sizeof(spec) - n, "%d", (int)(prec > 10000 ? 10000 : prec < 0 ? 0 : prec));
+                int digits = (int)(prec > 10000 ? 10000 : prec < 0 ? 0 : prec);
+                n += (size_t)snprintf(spec + n, sizeof(spec) - n, "%d", digits);
                 ++k;
             }
             else {
@@ -560,7 +563,7 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
 {
     size_t i = 1;
     Str var = {0};
-    if (i < argc && !strcmp(argv[i].value, "-v")) {
+    if (i < argc && estrcmp(argv[i], Str_Lit("-v"))) {
         if (i + 2 >= argc) { // printf -v VAR without a format
             tty_fprintln(stderr, "ncsh: printf: usage: printf [-v var] format [arguments]");
             return 2;
@@ -568,7 +571,7 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
         var = argv[i + 1];
         i += 2;
     }
-    if (i < argc && !strcmp(argv[i].value, "--")) {
+    if (i < argc && estrcmp(argv[i], Str_Lit("--"))) {
         ++i;
     }
     if (i >= argc) {
@@ -588,22 +591,15 @@ int printf_builtin(Str* restrict argv, size_t argc, Shell* restrict shell, Arena
 
     if (var.value) {
         Str value = {.value = p.buf ? p.buf : "", .length = p.len + 1};
-        if (!word_attributes(var, &value, shell, scratch)) {
-            return EXIT_FAILURE;
+        int set = exec_assign_to(shell, var, value, scratch);
+        if (set == 2) {
+            tty_fprintln(stderr, "ncsh: printf: `%s': not a valid identifier", var.value);
         }
-        vars_set_str(shell, var, value);
-        return p.status;
+        return set ? set : p.status;
     }
-    size_t written = 0;
-    while (written < p.len) {
-        ssize_t w = write(STDOUT_FILENO, p.buf + written, p.len - written);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) {
-                continue;
-            }
-            return 1;
-        }
-        written += (size_t)w;
+    if (tty_dwrite(STDOUT_FILENO, p.buf, p.len) == EOF) {
+        tty_fprintln(stderr, "ncsh: printf: write error: %s", strerror(errno));
+        return EXIT_FAILURE;
     }
     return p.status;
 }

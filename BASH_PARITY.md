@@ -174,7 +174,7 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
 - [x] pattern matching: `case`, `${x#p}`, `[[ == ]]`, extglob
 - [ ] arithmetic (`expr.c`), if 2b's evaluator needs to grow
 - [x] `test`, `[`, `[[ ]]` (done in step 3, `test.c`), `BASH_REMATCH`, quoted parts of a `[[ =~ ]]` regex are literal
-- [x] `printf` builtin (`printf.c`): `-v`, flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
+- [x] `printf` builtin (`printf.c`): `-v` (also an element, `-v 'a[1]'`), flags, width and precision with `*`, `d i o u x X e f g a c s b q`,
   escapes, `%(FORMAT)T`, the format reused for the remaining arguments
 - [x] brace expansion: `{a,b}`, nested, `{1..10}`, `{a..e}`, `{1..10..2}`, `{05..10}`, before the other expansions
 
@@ -200,7 +200,10 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   * the terminal's modes are saved around foreground jobs and restored for `fg`
   * without job control (scripts), background jobs read `/dev/null`, like POSIX says
 - [x] `trap`: signals (they run between commands), `EXIT` (also in subshells and `$( )`), `ERR`, `trap - SIG`,
-  `trap '' SIG` (stays ignored in children), `trap -p`, `trap -l`
+  `trap '' SIG` (stays ignored in children), `trap -p`, `trap -l`. `ERR` doesn't run for commands in functions, like
+  bash without `errtrace`
+- [x] a builtin whose output can't be written (a full disk, a closed descriptor) prints an error and returns 1. Also
+  where bash returns 0 for it: `pushd`, `kill -l`, `command -v`, `ulimit -n`
 - [x] aliases are expanded in the lexemes before parsing, like bash: an alias can have pipes, `;`, quotes; the
   first word of a replacement can be an alias; a replacement ending in a blank makes the next word one too
   * `alias name=value`, `alias name`, `alias` (`alias name='value'`), `unalias name`, `unalias -a`; ncsh's own
@@ -221,7 +224,7 @@ replaced the statement list and the VM's state machine (`vm.c`, `vm_math.c`, `ex
   * a new variable type next to `V_ARRAY` (`Assoc` in `vars.c`): the keys in the order they were added, with a hash
     index. `${!m[@]}` lists them in that order, bash in its hash order (neither is specified)
 - [x] `test -v NAME`, `[[ -v NAME ]]`, also `a[i]` and `m[key]`
-- [x] `mapfile`/`readarray`: `-t`, `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`; with `-n` the input is
+- [x] `mapfile`/`readarray`: `-t`, `-n COUNT`, `-s COUNT`, `-O ORIGIN`, `-d DELIM`, `-u FD`, `-C CALLBACK -c COUNT`; with `-n` the input is
   read a byte at a time so the rest is left for the commands after it
 - [x] process substitution `<(cmd)` and `>(cmd)` (bash): `/dev/fd/N` for a pipe to `cmd`, closed when the command
   that used it finishes; works in redirections (`done < <(cmd)`) and in the middle of a word, like bash

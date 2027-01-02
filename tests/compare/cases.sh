@@ -807,3 +807,43 @@ same 'cd -- /; pwd; cd -P /usr; pwd; cd -L ..; pwd; cd -z 2>/dev/null; echo $?'
 same 'echo !(a); echo no'
 same 'time (true) 2>/dev/null; echo $?; { time false; } 2>err; echo $?; sed "s/[0-9]/0/g" err; { time -p sleep 0; } 2>&1 | sed "s/[0-9]/0/g"; { time; } 2>&1 | wc -l; { time ! true | false; } 2>/dev/null; echo $?; f() { time { echo in; }; }; f 2>/dev/null; echo time'
 same 'f() { :; }; type -t f ls if cd nosuch; echo $?; type -p ls; type -P ls cd; type -p cd; echo $?; type -a cd >/dev/null; echo $?; type -f f 2>/dev/null; echo $?; type -ta f; type -z 2>/dev/null; echo $?; mkdir b1 b2; for d in b1 b2; do echo > $d/prg; chmod +x $d/prg; done; PATH=$PWD/b1:$PWD/b2; type -ap prg'
+
+# output that can't be written is an error
+same 'for c in "type ls" "type -a cd" umask "umask -S" "ulimit -a" shopt "shopt -p" dirs times "declare -p PATH" "export -p" pwd "echo x" "printf x" "set" "set -o" "trap -p INT" "declare -f f" "hash -r"; do f() { :; }; trap : INT; $c > /dev/full; echo "$c $?"; done'
+same 'hash ls; hash > /dev/full; echo $?; alias a=b; alias > /dev/full; echo $?; umask >&-; echo $?; type cd >&-; echo $?; umask; eval "type cd > /dev/full"; echo $?; f() { type cd; echo in; }; f > /dev/full; echo $?; builtin type cd > /dev/full || echo or'
+# readonly variables in the builtins and commands that assign
+same 'readonly r=1; for r in 1 2; do echo in; done; echo $?; for r; do echo in; done; echo $?; printf -v r hi; echo $?; echo $r'
+same 'readonly r; echo ${r:=x}; echo no'
+same 'readonly r=1; r=2 env | grep ^r=; r=2 ls -d /; echo $? $r'
+# trap ERR: not in functions, unless they set their own
+same 'trap "echo E" ERR; f() { false; }; f; f || echo or; g() { f; echo g; }; g; echo $?'
+same 'trap "echo E" ERR; f() { trap -p ERR; trap "echo in" ERR; false; }; f; false'
+same 'trap "echo E" ERR; f() { trap - ERR; false; }; f; false; trap -p ERR'
+same 'trap "echo E" ERR; f() { eval false; true; }; f; echo false > s; . ./s; $(false); (false; true); f() { unset -f f; return 3; }; f; echo $?'
+# read: a separator at the end of the last field
+same 'IFS=: read a <<< "x:"; echo "[$a]"; IFS=: read a <<< "x::"; echo "[$a]"; IFS=: read a b <<< "x:y:"; echo "[$a] [$b]"; IFS=": " read a b <<< "x : y : "; echo "[$b]"; read a <<< " x  "; echo "[$a]"; IFS=: read a b <<< "x:y:z:"; echo "[$b]"; IFS=: read a b <<< "x:y\\:"; echo "[$b]"; IFS=: read a b <<< "x:"; echo "[$b]"; IFS=: read a b <<< "x::"; echo "[$b]"'
+# printf -v with an element of an array
+same 'printf -v "a[2]" hi; printf -v "a[1+2]" "%03d" 5; declare -p a; i=4; printf -v "a[i]" x; echo ${a[4]}; declare -A m; printf -v "m[a b]" v; declare -p m; declare -ai n; printf -v "n[1]" 2+3; echo ${n[1]}'
+same 'printf -v 1x a; echo $?; printf -v "a[" v; echo $?; printf -v "" v; echo $?; printf -v "a b" v; echo $?; readonly -a z=(1); printf -v "z[0]" v; echo $? ${z[0]}'
+# mapfile -C
+same 'mapfile -C "echo cb" -c 1 a <<< $'"'x\ny z'"'; echo ${#a[@]}; seq 5 > s; mapfile -t -c 2 -C "echo cb" a < s; mapfile -t -C "echo" -c 1 -O 3 a <<< "a'"'"'b"; f() { echo "$#:$1:$2:${#b[@]}"; }; mapfile -t -C f -c 1 b < s; mapfile -C "echo never" b < s; echo $?'
+same 'mapfile -c 0 a <<< x; echo $?; mapfile -c x a <<< x; echo $?; mapfile -c 1 a <<< x; echo $?'
+# let --, pushd +0, umask
+same 'let -- 1; echo $?; let -- -1; echo $?; let --; echo $?; let -- a=3 b=a+1; echo $a $b'
+same 'cd /; pushd +0; echo $?; pushd -0; pushd /tmp; pushd +0; pushd -0; echo $?; popd +5; echo $?'
+same 'umask u=r,; echo $?; umask u=rw,,g=r; echo $?; umask ,; echo $?; umask u=rwx,g=; umask'
+# options and arguments that aren't valid
+same 'shopt -z; echo $?; shopt -s extdebugx; echo $?; hash -z; echo $?; hash -p; echo $?; hash -t; echo $?; hash -d; echo $?; fc -z; echo $?; ulimit -p 5; echo $?; ulimit -n 99999999999999999999; echo $?; ulimit -Hn soft; echo $?'
+same 'dirs +5; echo $?; dirs -z; echo $?; pushd -z; echo $?; pushd -- /nosuch; echo $?; popd; echo $?; wait -p; echo $?; wait -z; echo $?; wait -p 1x; echo $?; wait x; echo $?; suspend -z; echo $?'
+same 'read -t x a; echo $?; read -u 77 a; echo $?; read -n; echo $?; read -a 1x <<< a; echo $?; declare -n r=1x; echo $?; export -f nosuch; echo $?; umask x; echo $?'
+same 'umask -- 027; umask; hash -- ls; echo $?; type -- cd; shopt -- extglob | tr -s " "; wait --; echo $?; ulimit -- 77; ulimit -f; pushd -- / > /dev/null; cd -- /tmp; dirs'
+# less used ways of using them
+same 'shopt -so pipefail; shopt -s -o | tr -s " " | grep pipefail; shopt -p -o pipefail; shopt -u -o | grep -c pipefail'
+same 'hash -p /bin/ls a; hash -p /bin/cat a; hash -t a; hash -lt a; pushd / > /dev/null; pushd /tmp > /dev/null; dirs -v +1 | tr -s " "; i=0; while ((i++ < 40)); do hash -p /bin/ls x$i; done; hash -l | wc -l'
+same 'shopt -s varredir_close; { echo a; } {fd}> out; echo b 2>/dev/null >&$fd; echo $?; cat out; exec {fd}> out; echo $((fd > 9))'
+same 'shopt -s globstar; mkdir -p d/e/f; touch d/x d/e/y d/e/f/z; echo **/**; echo **/**/z; echo d/**/**/y; for i in {1..40}; do touch d/n$i; done; set -- d/n*; echo $#; shopt -s extglob; echo d/@(x|e\)) d/\x*'
+same 'set -- ab -a; OPTIND=2; getopts a o; echo $o $OPTIND; set -- -ab; getopts ab o; set -- -a; getopts ab o; echo $? $o'
+same 'LC_ALL=C.UTF-8; read -n 2 a <<< "éèà"; echo $a; IFS=: ; export IFS; read a b <<< x:y; echo $a $b'
+same 'unset n; declare -n n=v; v=1; declare +n n; n=2; echo $v; export zz; export -p | grep zz; x=$(printf "%5000s" x); mapfile -t a <<< "$x"; echo ${#a[0]}'
+# names next to an operator in expressions and expansions
+same 'a=5; echo $((a++))$((--a))$((a*a))$((a<<1)); b=(1 2 3); echo $((b[1]+b[2]))$((++b[1])); declare -A m; echo $((m[k]+=2)) ${m[k]}; echo ${a%5}${a:+y}${#b[@]}${b[1]:-z} ${!a*} $a$a'

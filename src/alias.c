@@ -113,29 +113,29 @@ void alias_delete()
     aliases_cap = 0;
 }
 
-void alias_print(int fd)
+void alias_print(void)
 {
     for (size_t i = 0; i < aliases_count; ++i) {
-        alias_print_one(fd, aliases[i].alias);
+        (void)alias_print_one(aliases[i].alias);
     }
 }
 
-bool alias_print_one(int fd, Str name)
+bool alias_print_one(Str name)
 {
     Str value = alias_check(name);
     if (!value.value) {
         return false;
     }
     // alias name='value', with ' written as '\'' like bash
-    tty_dprint(fd, "alias %s='", name.value);
+    tty_print("alias %s='", name.value);
     for (const char* c = value.value; *c; ++c) {
         if (*c == '\'') {
-            tty_dprint(fd, "'\\''");
+            tty_print("'\\''");
         }
         else {
-            tty_dprint(fd, "%c", *c);
+            tty_print("%c", *c);
         }
     }
-    tty_dprint(fd, "'\n");
+    tty_print("'\n");
     return true;
 }

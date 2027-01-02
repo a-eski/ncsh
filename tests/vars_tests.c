@@ -33,18 +33,31 @@ static bool str_is(Str* s, const char* expected)
     return s && s->value && !strcmp(s->value, expected);
 }
 
-// a name in an expression, like in $((--name)), isn't followed by a null terminator: nothing may read one
-void vars_key_without_terminator_test()
+void vars_str_test()
 {
     VARS_TEST_SETUP;
-    char* key = malloc(6);
-    memcpy(key, "OPTIND", 6);
-    shell.getopts_pos = 2;
-    eassert(vars_set_str(&shell, (Str){.value = key, .length = 7}, Str_Lit("1")));
-    eassert(!shell.getopts_pos);
-    memcpy(key, "then__", 6);
-    eassert(vars_set_str(&shell, (Str){.value = key, .length = 7}, Str_Lit("1")));
-    free(key);
+    Str name = Str_Lit("NCSH_VARS_STR_TEST");
+    eassert(!vars_str(shell.vars, name).value);
+    setenv(name.value, "environment", 1);
+    eassert(estrcmp(vars_str(shell.vars, name), Str_Lit("environment")));
+    eassert(vars_set_str(&shell, name, Str_Lit("shell"))); // the shell's variable first
+    eassert(estrcmp(vars_str(shell.vars, name), Str_Lit("shell")));
+    eassert(!strcmp(getenv(name.value), "shell")); // exported, like all that are in the environment
+    eassert(vars_array(&shell, name, true) && !vars_str(shell.vars, name).value);
+    unsetenv(name.value);
+    VARS_TEST_TEARDOWN;
+}
+
+void vars_long_name_exported_test()
+{
+    VARS_TEST_SETUP;
+    char name[400];
+    memset(name, 'n', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    setenv(name, "old", 1);
+    eassert(vars_set_str(&shell, Str_Get(name), Str_Lit("new")));
+    eassert(!strcmp(getenv(name), "new"));
+    unsetenv(name);
     VARS_TEST_TEARDOWN;
 }
 
@@ -311,7 +324,8 @@ void vars_tests()
     etest_run(array_from_scalar_test);
     etest_run(assoc_insertion_order_test);
     etest_run(assoc_many_keys_test);
-    etest_run(vars_key_without_terminator_test);
+    etest_run(vars_str_test);
+    etest_run(vars_long_name_exported_test);
     etest_run(assoc_from_scalar_and_array_test);
 
     etest_finish();

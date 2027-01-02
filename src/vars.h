@@ -7,11 +7,12 @@
 #include "types.h"
 
 /* Ownership
- * A value (the text, Array or Assoc) is on the heap and belongs to exactly one place: a variable, an array element, or a
- * Var taken out with var_take. It's freed when it's replaced. Setting copies, so callers can pass temporary memory.
+ * A value (the text, Array or Assoc) is on the heap and belongs to exactly one place: a variable, an array element, or
+ * a Var taken out with var_take. It's freed when it's replaced. Setting copies, so callers can pass temporary memory.
  *
  * What the functions here return is borrowed: valid until that variable changes. Expanding a word or evaluating
- * arithmetic can change any variable (${x:=y}, $((x=1))), so use a value before doing that, or copy it to scratch first.
+ * arithmetic can change any variable (${x:=y}, $((x=1))), so use a value before doing that, or copy it to scratch
+ * first.
  */
 
 void vars_new(Shell* restrict shell);
@@ -27,7 +28,8 @@ void vars_free(Shell* restrict shell);
 void var_clear(Var* restrict var);
 
 /* var_take
- * Move the value out of the variable, which becomes V_EMPTY. The caller owns the value: give it to var_put or var_clear.
+ * Move the value out of the variable, which becomes V_EMPTY. The caller owns the value: give it to var_put or
+ * var_clear.
  */
 [[nodiscard]]
 Var var_take(Var* restrict var);
@@ -74,8 +76,16 @@ void vars_export(Shell* restrict shell, Str key, bool exported);
 [[nodiscard]]
 Var* vars_get(Vars* restrict vars, Str key);
 
+/* vars_str
+ * The value of a variable the shell itself uses, like IFS or PS3: the shell's variable, or the environment's.
+ * Returns: {0} when it isn't set, or is an array. Borrowed, valid until the variable or the environment changes.
+ */
+[[nodiscard]]
+Str vars_str(Vars* restrict vars, Str key);
+
 /* vars_slot
- * Returns: the variable named key, also when it has no value (unset, or readonly without one). NULL when it isn't in the table.
+ * Returns: the variable named key, also when it has no value (unset, or readonly without one). NULL when it isn't in
+ * the table.
  */
 [[nodiscard]]
 Var* vars_slot(Vars* restrict vars, Str key);
@@ -93,6 +103,7 @@ Var* vars_add_or_get(Vars* restrict vars, Str key);
  * Variables that are in the environment (like PATH) are updated there too, so commands see the new value.
  * Returns: false when it's readonly (the error was printed).
  */
+[[nodiscard]]
 bool vars_set_str(Shell* restrict shell, Str key, Str value);
 
 /* vars_append_str

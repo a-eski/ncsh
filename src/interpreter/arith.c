@@ -15,6 +15,7 @@
 #include "../ttyio/ttyio.h"
 #include "../vars.h"
 #include "arith.h"
+#include "scan.h"
 
 #define ARITH_MAX_DEPTH 64 // nested parentheses and variables whose values are expressions
 
@@ -63,18 +64,6 @@ static void arith_ws(Arith* restrict a)
     }
 }
 
-[[nodiscard]]
-static inline bool arith_is_name_start(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-[[nodiscard]]
-static inline bool arith_is_name_char(char c)
-{
-    return arith_is_name_start(c) || (c >= '0' && c <= '9');
-}
-
 /* arith_at
  * Whether op is next (after whitespace), and isn't the start of a longer operator: not_followed_by lists the
  * characters that can't come after it (< is not << or <=).
@@ -119,7 +108,7 @@ static void arith_subscript_name(Arith* restrict a, const char* restrict name, s
     if (a->pos >= a->len || a->s[a->pos] != '[') {
         return;
     }
-    if (vars_assoc_get(a->sh->vars, (Str){.value = (char*)name, .length = name_len + 1})) {
+    if (vars_assoc_get(a->sh->vars, estrndup(name, name_len, a->scratch))) {
         // an associative array: the key is the text up to ], not an expression
         size_t start = ++a->pos;
         int depth = 0;
@@ -163,7 +152,7 @@ static void arith_subscript(Arith* restrict a, bool* restrict has_sub, int64_t* 
 static int64_t arith_var_get_sub(Arith* restrict a, const char* restrict name, size_t name_len, bool has_sub,
                                  int64_t idx)
 {
-    Str key = {.value = (char*)name, .length = name_len + 1};
+    Str key = estrndup(name, name_len, a->scratch);
     Var* var = vars_get(a->sh->vars, key);
     const char* value = NULL;
     size_t value_len = 0;
@@ -238,7 +227,7 @@ static void arith_var_set_sub(Arith* restrict a, const char* restrict name, size
     }
     char num[32];
     int n = snprintf(num, sizeof(num), "%lld", (long long)value);
-    Str key = {.value = (char*)name, .length = name_len + 1};
+    Str key = estrndup(name, name_len, a->scratch);
     Str v = {.value = num, .length = (size_t)n + 1};
     if (vars_assoc_get(a->sh->vars, key)) {
         Assoc* m = vars_assoc(a->sh, key, false);
@@ -279,7 +268,7 @@ static int64_t arith_number(Arith* restrict a)
 {
     const char* s = a->s;
     size_t start = a->pos;
-    while (a->pos < a->len && (arith_is_name_char(s[a->pos]) || s[a->pos] == '#' || s[a->pos] == '@')) {
+    while (a->pos < a->len && (scan_is_name_char(s[a->pos]) || s[a->pos] == '#' || s[a->pos] == '@')) {
         ++a->pos;
     }
     size_t n = a->pos - start;
@@ -378,9 +367,9 @@ static int64_t arith_primary(Arith* restrict a)
         return arith_number(a);
     }
 
-    if (arith_is_name_start(c)) {
+    if (scan_is_name_start(c)) {
         size_t start = a->pos;
-        while (a->pos < a->len && arith_is_name_char(a->s[a->pos])) {
+        while (a->pos < a->len && scan_is_name_char(a->s[a->pos])) {
             ++a->pos;
         }
         const char* name = a->s + start;
@@ -415,9 +404,9 @@ static int64_t arith_unary(Arith* restrict a)
             a->last_op = a->pos;
             a->pos += 2;
             arith_ws(a);
-            if (a->pos < a->len && arith_is_name_start(a->s[a->pos])) {
+            if (a->pos < a->len && scan_is_name_start(a->s[a->pos])) {
                 size_t start = a->pos;
-                while (a->pos < a->len && arith_is_name_char(a->s[a->pos])) {
+                while (a->pos < a->len && scan_is_name_char(a->s[a->pos])) {
                     ++a->pos;
                 }
                 size_t name_len = a->pos - start;
@@ -683,9 +672,9 @@ static int64_t arith_assign(Arith* restrict a)
     // NAME op= ... : look ahead for a name followed by an assignment operator
     arith_ws(a);
     size_t save = a->pos;
-    if (a->pos < a->len && arith_is_name_start(a->s[a->pos])) {
+    if (a->pos < a->len && scan_is_name_start(a->s[a->pos])) {
         size_t start = a->pos;
-        while (a->pos < a->len && arith_is_name_char(a->s[a->pos])) {
+        while (a->pos < a->len && scan_is_name_char(a->s[a->pos])) {
             ++a->pos;
         }
         const char* name = a->s + start;

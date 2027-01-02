@@ -233,7 +233,8 @@ static void join_newline(Join* restrict j)
     }
     static const char* continues[] = {"then", "do", "else", "elif", "if", "while", "until", "{", "!"};
     char last = j->out[j->n - 1];
-    bool space = j->pattern || j->after_pattern || strchr("|&;(", last) || (j->depth && j->parens[j->depth - 1] == 'a') ||
+    bool space = j->pattern || j->after_pattern || strchr("|&;(", last) ||
+                 (j->depth && j->parens[j->depth - 1] == 'a') ||
                  (j->n > 2 && last == ')' && j->out[j->n - 2] == '('); // f()
     for (size_t i = 0; !space && i < sizeof(continues) / sizeof(continues[0]); ++i) {
         space = join_word_is(j, continues[i]);
@@ -372,8 +373,8 @@ static char* history_join_lines(const char* restrict text, bool* restrict joinab
 }
 
 /* history_save
- * Add the command that was read to the history file. Called before it runs (see before_run), so that it's saved when the
- * terminal is closed, or exec replaces the shell, while it runs.
+ * Add the command that was read to the history file. Called before it runs (see before_run), so that it's saved when
+ * the terminal is closed, or exec replaces the shell, while it runs.
  */
 static void history_save(Shell* restrict shell, Arena scratch)
 {
@@ -387,7 +388,8 @@ static void history_save(Shell* restrict shell, Arena scratch)
 
 /* rc_translate_line
  * Lines in the older ncshrc format become shell commands: PATH+=DIR adds DIR to PATH, ALIAS NAME=VALUE defines an
- * alias. PATH+=":DIR" is how shells write it, and stays as it is. Returns: the line to run (allocated in scratch), or the line itself.
+ * alias. PATH+=":DIR" is how shells write it, and stays as it is. Returns: the line to run (allocated in scratch), or
+ * the line itself.
  */
 [[nodiscard]]
 static Str rc_translate_line(const char* restrict line, size_t len, Arena* restrict scratch)
@@ -552,14 +554,15 @@ static void params_init(Shell* restrict shell, const Options* restrict options)
 }
 
 /* variable_init
- * Set a variable of the shell when it starts: an integer that can't be changed for the ids, in the environment for SHLVL.
+ * Set a variable of the shell when it starts: an integer that can't be changed for the ids, in the environment for
+ * SHLVL.
  */
 static void variable_init(Shell* restrict shell, Str name, long value, bool constant)
 {
     char number[32];
     int n = snprintf(number, sizeof(number), "%ld", value);
     (void)vars_unset(shell, name); // from the environment
-    vars_set_str(shell, name, (Str){.value = number, .length = (size_t)n + 1});
+    (void)vars_set_str(shell, name, (Str){.value = number, .length = (size_t)n + 1});
     Var* var = vars_get(shell->vars, name);
     var->attrs.integer = constant;
     var->readonly = constant;
@@ -579,7 +582,7 @@ static void shell_init(Shell* restrict shell, const Options* restrict options)
     if (!getenv("HOSTNAME")) {
         char host[256] = {0};
         if (!gethostname(host, sizeof(host) - 1)) {
-            vars_set_str(shell, Str_Lit("HOSTNAME"), Str_Get(host));
+            (void)vars_set_str(shell, Str_Lit("HOSTNAME"), Str_Get(host));
         }
     }
 
@@ -625,7 +628,8 @@ static bool init(Shell* restrict shell, const Options* restrict options, char** 
     shell->interactive = true;
     shell->pid = getpid();
     shell->start_time = (long)time(NULL);
-    shell->name = options->params_count || options->command || options->file ? Str_Get((char*)options->name) : Str_Lit("ncsh");
+    shell->name =
+        options->params_count || options->command || options->file ? Str_Get((char*)options->name) : Str_Lit("ncsh");
     env_new(shell, envp, &shell->arena);
     vars_new(shell);
     params_init(shell, options);
@@ -734,7 +738,8 @@ static void startup_time()
  */
 static void noninteractive_usage(FILE* restrict out)
 {
-    fputs("usage: ncsh                      start an interactive shell (when stdin is a terminal)\n"
+    tty_fprint(out,
+          "usage: ncsh                      start an interactive shell (when stdin is a terminal)\n"
           "       ncsh -c COMMANDS [NAME [ARGS...]]   run COMMANDS\n"
           "       ncsh FILE [ARGS...]       run the script FILE\n"
           "       ncsh [-s [ARGS...]] < FILE          run the script read from stdin\n"
@@ -742,8 +747,7 @@ static void noninteractive_usage(FILE* restrict out)
           "options: -i             interactive, also with something to run: read ncshrc\n"
           "         -l, --login    login shell: read /etc/profile and ~/.profile\n"
           "         --norc, --noprofile   don't read them\n"
-          "         -aefuxC, -o NAME      like set, + turns an option off\n",
-          out);
+          "         -aefuxC, -o NAME      like set, + turns an option off\n");
 }
 
 /* noninteractive_read_all
@@ -857,13 +861,15 @@ static bool options_letters(int argc, char** restrict argv, int* restrict i, Opt
             options->login = true;
         }
         else if (*c == 'o' && *i + 1 < argc) {
-            if (!builtins_set_option(shell, argv[++*i], on)) {
-                fprintf(stderr, "ncsh: %s: invalid option name\n", argv[*i]);
+            Str option = Str_Get(argv[*i + 1]);
+            ++*i;
+            if (!builtins_set_option(shell, option, on)) {
+                tty_fprint(stderr, "ncsh: %s: invalid option name\n", option.value);
                 return false;
             }
         }
         else if (!builtins_set_letter(shell, *c, on)) {
-            fprintf(stderr, "ncsh: %c%c: invalid option\n", arg[0], *c);
+            tty_fprint(stderr, "ncsh: %c%c: invalid option\n", arg[0], *c);
             noninteractive_usage(stderr);
             return false;
         }
@@ -887,7 +893,7 @@ static int options_parse(int argc, char** restrict argv, Options* restrict optio
             break;
         }
         if (!strcmp(arg, "--version")) {
-            puts(NCSH " version: " NCSH_VERSION);
+            tty_print(NCSH " version: " NCSH_VERSION "\n");
             return EXIT_SUCCESS;
         }
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
@@ -911,7 +917,7 @@ static int options_parse(int argc, char** restrict argv, Options* restrict optio
     // $0 and the positional parameters: ncsh -c CMD NAME ARGS..., ncsh FILE ARGS..., ncsh - ARGS..., ncsh -s ARGS...
     if (has_command) {
         if (i >= argc) {
-            fputs("ncsh: -c: option requires an argument\n", stderr);
+            tty_fprint(stderr, "ncsh: -c: option requires an argument\n");
             noninteractive_usage(stderr);
             return 2;
         }
@@ -1205,7 +1211,7 @@ int main(int argc, char** argv, char** envp)
     tty_init_caps(); // tty_fprintln and the other output functions use the terminal capabilities
     bool at_prompt = options.interactive && !options.command && !options.file && isatty(STDIN_FILENO);
     rv = at_prompt ? interactive_run(&shell, &options, envp) : source_run(&shell, &options, envp);
-    if (terminal_pgrp > 0) { // the shell that started this one can be one without job control, that doesn't take it back
+    if (terminal_pgrp > 0) { // the shell that started this one may have no job control: it doesn't take it back
         (void)tcsetpgrp(STDIN_FILENO, terminal_pgrp);
     }
     tty_deinit_caps();

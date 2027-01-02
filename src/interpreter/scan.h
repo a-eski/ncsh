@@ -8,6 +8,37 @@
 
 #include <stddef.h>
 
+#include "../eskilib/str.h"
+
+/* Names
+ * Of variables and functions: letters, digits and _, not a digit first.
+ */
+[[nodiscard]]
+static inline bool scan_is_name_start(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+[[nodiscard]]
+static inline bool scan_is_name_char(char c)
+{
+    return scan_is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+[[nodiscard]]
+static inline bool scan_is_name(Str s)
+{
+    if (s.length < 2 || !scan_is_name_start(s.value[0])) {
+        return false;
+    }
+    for (size_t i = 1; i + 1 < s.length; ++i) {
+        if (!scan_is_name_char(s.value[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* All of these take text and its length, and the index of the opening character. They return the index of the closing
  * character, or len when it's missing.
  */

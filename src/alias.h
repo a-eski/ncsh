@@ -39,7 +39,7 @@ void alias_set(Str name, Str value);
 /* alias_print_one
  * Print alias name='value'. Returns: false when there's no such alias.
  */
-bool alias_print_one(int fd, Str name);
+bool alias_print_one(Str name);
 
 /* alias_delete
  * Delete all aliases.
@@ -49,4 +49,4 @@ void alias_delete();
 /* alias_print
  * Print all the aliases, alias name='value' like bash.
  */
-void alias_print(int fd);
+void alias_print(void);

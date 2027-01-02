@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "parse.h"
+#include "scan.h"
 #include "stack.h"
 
 /* Parser
@@ -240,18 +241,6 @@ static void nvec_push(Node_Vec* restrict vec, Node* n, Arena* restrict a)
     vec->v[vec->count++] = n;
 }
 
-[[nodiscard]]
-static inline bool p_is_name_start(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-[[nodiscard]]
-static inline bool p_is_name_char(char c)
-{
-    return p_is_name_start(c) || (c >= '0' && c <= '9');
-}
-
 /* p_is_assignment
  * NAME=value, NAME+=value, NAME[sub]=value, NAME=(...): the name has no quotes, so the = comes before any of them.
  */
@@ -259,11 +248,11 @@ static inline bool p_is_name_char(char c)
 static bool p_is_assignment(Str s)
 {
     size_t len = s.length ? s.length - 1 : 0;
-    if (!len || !p_is_name_start(s.value[0])) {
+    if (!len || !scan_is_name_start(s.value[0])) {
         return false;
     }
     size_t i = 1;
-    while (i < len && p_is_name_char(s.value[i])) {
+    while (i < len && scan_is_name_char(s.value[i])) {
         ++i;
     }
     if (i < len && s.value[i] == '[') {
@@ -285,20 +274,6 @@ static bool p_is_assignment(Str s)
         ++i;
     }
     return i < len && s.value[i] == '=';
-}
-
-[[nodiscard]]
-static bool p_is_name(Str s)
-{
-    if (s.length < 2 || !p_is_name_start(s.value[0])) {
-        return false;
-    }
-    for (size_t i = 1; i + 1 < s.length; ++i) {
-        if (!p_is_name_char(s.value[i])) {
-            return false;
-        }
-    }
-    return true;
 }
 
 /* p_at_list_end
@@ -593,7 +568,7 @@ static Node* parse_for(Parser* restrict p, enum Node_Type type)
         return p->err ? NULL : n;
     }
 
-    if (p_end(p) || !p_is_word(p_peek(p)) || !p_is_name(p_text(p))) {
+    if (p_end(p) || !p_is_word(p_peek(p)) || !scan_is_name(p_text(p))) {
         p_error(p, type == N_FOR ? "a variable name after for" : "a variable name after select");
         return NULL;
     }

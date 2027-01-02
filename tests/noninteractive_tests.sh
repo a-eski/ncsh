@@ -263,6 +263,61 @@ check_stderr "z message" "only available in interactive mode" "$NCSH" -c 'z'
 check "history needs interactive mode" "" 1 "$NCSH" -c 'history'
 check "prompt without options" "1" 0 "$NCSH" -c "prompt | grep -c \"please pass in at least one option\""
 
+# output that can't be written: a message, status 1, and nothing of it in the next command's output
+for builtin in "type ls" umask "ulimit -n" "kill -l" "command -v ls" "export -p" alias "set -o"; do
+    check "$builtin to a full disk" "1 next" 0 "$NCSH" -c "alias a=b; $builtin > /dev/full; echo \$? next"
+    check_stderr "$builtin to a full disk, message" "write error: No space left on device" "$NCSH" -c "alias a=b; $builtin > /dev/full"
+done
+check_stderr "write error names the builtin" "ncsh: umask: write error: Bad file descriptor" "$NCSH" -c 'umask >&-'
+check_stderr "printf write error" "ncsh: printf: write error: No space left on device" "$NCSH" -c 'printf hi > /dev/full'
+check "one message for eval" "1" 0 bash -c '"$0" -c "eval type ls > /dev/full" 2>&1 | grep -c "write error"' "$NCSH"
+
+# errors of the builtins name what's wrong
+while IFS='|' read -r code message; do
+    check_stderr "message: $code" "$message" "$NCSH" -c "$code"
+done <<'EOF'
+readonly r=1; for r in 2; do :; done|r: readonly variable
+readonly r=1; printf -v r x|r: readonly variable
+readonly r=1; r=2 env|r: readonly variable
+printf -v 'a[' x|printf: `a\[': not a valid identifier
+read 1x <<< a|read: `1x': not a valid identifier
+mapfile -c 0 a <<< x|mapfile: 0: invalid callback quantum
+mapfile -C|mapfile: -C: option requires an argument
+umask u=r,|umask: `,': invalid symbolic mode character
+umask 999|umask: 999: octal number out of range
+ulimit -n x|ulimit: x: invalid number
+ulimit -j|ulimit: -j: invalid option
+hash nosuch|hash: nosuch: not found
+hash -t nosuch|hash: nosuch: not found
+shopt -s nosuch|shopt: nosuch: invalid shell option name
+shopt -so nosuch|shopt: nosuch: invalid option name
+shopt -su extglob|cannot set and unset
+pushd|pushd: no other directory
+popd|popd: directory stack empty
+dirs +3|dirs: +3: directory stack index out of range
+getopts a|getopts: usage
+getopts a o -b|illegal option -- b
+getopts a: o -a|option requires an argument -- a
+let|let: expression expected
+wait -p|wait: -p: option requires an argument
+wait x|wait: `x': not a pid or valid job spec
+wait 1|wait: pid 1 is not a child of this shell
+fc -z|fc: -z: invalid option
+suspend|suspend: cannot suspend
+logout|logout: not login shell
+builtin nosuch|builtin: nosuch: not a shell builtin
+EOF
+
+# variables of the environment that the shell itself uses
+check_stderr "PS4 from the environment" "^> echo a" env PS4='> ' "$NCSH" -xc 'echo a'
+check "PROMPT_DIRTRIM from the environment" ".../doc" 0 env PROMPT_DIRTRIM=1 "$NCSH" -c 'cd /usr/share/doc; p="\w"; echo ${p@P}'
+check "IFS isn't taken from the environment of a prefix" "a:b" 0 "$NCSH" -c 'x=a:b; IFS=: true; echo $x'
+
+# functions in the environment, from bash and from ncsh
+check "function from bash" "hi there" 0 bash -c 'greet() { echo "hi $1"; }; export -f greet; "$0" -c "greet there"' "$NCSH"
+check "function from ncsh" "hi there" 0 "$NCSH" -c "greet() { echo \"hi \$1\"; }; export -f greet; $NCSH -c 'greet there'"
+check "nothing but a definition runs" "safe" 0 env 'BASH_FUNC_f%%=() { :; }; echo unsafe' "$NCSH" -c 'echo safe'
+
 # nested deeper than the stack allows: an error, not a crash
 nested() { printf "%0.s$1" {1..60000}; printf '%s' "$2"; printf "%0.s$3" {1..60000}; printf '%s\n' "$4"; }
 for shape in '{ |:;| }|' '[[ ( |a| )| ]]' 'if |:;|then :; fi;|' '( |:| )|'; do

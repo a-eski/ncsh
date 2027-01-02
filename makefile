@@ -187,6 +187,8 @@ check:
 	make test_arith
 	make test_exec
 	make test_jobs
+	make test_scan
+	make test_more
 	make test_vars
 	make test_env
 	make test_conf
@@ -426,6 +428,16 @@ test_exec:
 	./bin/exec_tests
 
 # Run job table tests
+.PHONY: test_scan
+test_scan:
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/interpreter/scan.c ./tests/interpreter/scan_tests.c -o ./bin/scan_tests
+	./bin/scan_tests
+
+.PHONY: test_more
+test_more:
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/more_tests.c -o ./bin/more_tests
+	./bin/more_tests
+
 .PHONY: test_jobs
 test_jobs:
 	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) $(interp_sources) ./tests/interpreter/jobs_tests.c -o ./bin/jobs_tests
@@ -439,6 +451,8 @@ test_vars:
 tex:
 	make test_exec
 	make test_jobs
+	make test_scan
+	make test_more
 	make test_vars
 
 # Run environment tests

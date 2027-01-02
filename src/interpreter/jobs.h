@@ -54,7 +54,8 @@ Job* jobs_find_pid(Processes* restrict pcs, pid_t pid);
 Job* jobs_find_spec(Processes* restrict pcs, const char* restrict spec, const char* restrict builtin);
 
 /* jobs_update
- * A wait status for pid: marks the process done, stopped or running again. Returns: the job, NULL when pid isn't in one.
+ * A wait status for pid: marks the process done, stopped or running again. Returns: the job, NULL when pid isn't in
+ * one.
  */
 Job* jobs_update(Processes* restrict pcs, pid_t pid, int status);
 

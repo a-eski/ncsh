@@ -158,11 +158,11 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
     shopt_init(&shell, false);
     shell.shopt[SHOPT_EXTGLOB] = lex_extglob = true;
     // some variables and an alias for the input to refer to
-    vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
-    vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));
-    vars_set_str(&shell, Str_Lit("SELF"), Str_Lit("SELF=5")); // $((SELF)) changes the text it evaluates
-    vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
-    vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
+    (void)vars_set_str(&shell, Str_Lit("VAR"), Str_Lit("value"));
+    (void)vars_set_str(&shell, Str_Lit("NUM"), Str_Lit("42"));
+    (void)vars_set_str(&shell, Str_Lit("SELF"), Str_Lit("SELF=5")); // $((SELF)) changes the text it evaluates
+    (void)vars_set_str(&shell, Str_Lit("EMPTY"), Str_Lit(""));
+    (void)vars_set_str(&shell, Str_Lit("SPACES"), Str_Lit(" a  b "));
     Array* arr = vars_array(&shell, Str_Lit("ARR"), true); // ${ARR[@]}, ${!ARR[@]}, ${ARR[3]} ...
     array_set(arr, 0, Str_Lit("zero"));
     array_set(arr, 3, Str_Lit("t h"));

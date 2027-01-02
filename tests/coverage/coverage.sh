@@ -18,7 +18,7 @@ python3 tests/interactive_tests.py ./bin/ncsh | tail -1
 echo "== unit"
 objs=$(ls obj/*.o | grep -v '/main\.o$')
 # (not the z tests: they need z.c built with -DZ_TEST, or they'd use the real z database)
-for t in interpreter/lex interpreter/parse interpreter/script interpreter/arith interpreter/exec interpreter/jobs vars alias conf env \
+for t in interpreter/lex interpreter/parse interpreter/script interpreter/arith interpreter/exec interpreter/jobs interpreter/scan interpreter/more vars alias conf env \
          io/ac io/hashset eskilib/str arena; do
     name=$(basename "$t")
     # shellcheck disable=SC2086

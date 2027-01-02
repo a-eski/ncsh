@@ -192,14 +192,8 @@ typedef struct {
 [[nodiscard]]
 static inline bool scan_ends_word(char c)
 {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' ||
-           c == '<' || c == '>';
-}
-
-[[nodiscard]]
-static inline bool scan_is_name_char(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '(' ||
+           c == ')' || c == '<' || c == '>';
 }
 
 /* scan_word_end
@@ -230,8 +224,8 @@ static size_t scan_word_end(const char* restrict s, size_t len, size_t i)
 }
 
 /* scan_is_delimiter
- * Whether the line at start is the here-document's delimiter, which can be quoted: <<'EOF'. In $( ) the ) can come right
- * after it. Returns: the index after the delimiter, 0 when it isn't.
+ * Whether the line at start is the here-document's delimiter, which can be quoted: <<'EOF'. In $( ) the ) can come
+ * right after it. Returns: the index after the delimiter, 0 when it isn't.
  */
 [[nodiscard]]
 static size_t scan_is_delimiter(Scan* restrict sc, size_t start, size_t line_end, size_t d, size_t d_end)
@@ -342,7 +336,8 @@ static bool scan_word(Scan* restrict sc, const char* restrict w, size_t n)
     }
 
     // a command still comes after these, and after NAME=value
-    static const char* const before_command[] = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "time"};
+    static const char* const before_command[] = {"if",    "then", "elif", "else", "while",
+                                                 "until", "do",   "{",    "!",    "time"};
     for (size_t k = 0; k < sizeof(before_command) / sizeof(before_command[0]); ++k) {
         if (scan_word_is(w, n, before_command[k])) {
             return true;

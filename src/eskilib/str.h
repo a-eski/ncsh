@@ -32,6 +32,11 @@
         .value = (str), .length = (strlen(str) + 1)                                                                    \
     }
 
+/* Str_Init
+ * Str_Lit for the initializer of a static table of strings.
+ */
+#define Str_Init(str) {.length = sizeof(str), .value = (str)}
+
 typedef struct {
     size_t length;
     char* value;
@@ -208,6 +213,39 @@ enodiscard static inline Str* estrdup(Str* v, Arena* restrict a)
     assert(rv->value[rv->length - 1] == '\0');
 
     return rv;
+}
+
+/* estrndup
+ * A null-terminated copy in the arena of n characters. For a part of a string: a Str always has its null terminator.
+ */
+enodiscard static inline Str estrndup(const char* restrict v, size_t n, Arena* restrict a)
+{
+    char* copy = arena_malloc(a, n + 1, char);
+    if (n) {
+        memcpy(copy, v, n);
+    }
+    return (Str){.value = copy, .length = n + 1};
+}
+
+/* estrown
+ * A copy on the heap, the caller frees its value.
+ */
+enodiscard static inline Str estrown(Str v)
+{
+    size_t n = v.length ? v.length - 1 : 0;
+    char* copy = heap_malloc(n + 1, char);
+    if (n) {
+        memcpy(copy, v.value, n);
+    }
+    return (Str){.value = copy, .length = n + 1};
+}
+
+/* estrorder
+ * For qsort of an array of Str: the order of strcmp.
+ */
+enodiscard static inline int estrorder(const void* v, const void* v2)
+{
+    return strcmp(((const Str*)v)->value, ((const Str*)v2)->value);
 }
 
 static inline void estrset(Str* restrict out, Str* restrict in, Arena* restrict a)
