@@ -32,6 +32,24 @@ void scan_names_test()
     eassert(!scan_is_name_start('1') && scan_is_name_char('1'));
 }
 
+static size_t eq(const char* text)
+{
+    return scan_assignment_eq(text, strlen(text));
+}
+
+void scan_assignment_test()
+{
+    eassert(eq("a=1") == 1 && eq("a_1+=x") == 4 && eq("a=") == 1);
+    eassert(eq("a[1]=x") == 4 && eq("a[b[0]]+=x") == 8 && eq("a[]=x") == 3);
+    eassert(eq("") == 0 && eq("a") == 1 && eq("=x") == 2 && eq("1a=x") == 4);
+    eassert(eq("a+") == 2 && eq("a+x=1") == 5 && eq("a-b=1") == 5);
+    eassert(eq("a[1=x") == 5 && eq("a[b[0]=x") == 8 && eq("a[1]") == 4 && eq("a[1]x=y") == 7);
+    eassert(scan_is_assignment(Str_Lit("a=1")) && !scan_is_assignment(Str_Lit("a")));
+    eassert(!scan_is_assignment(Str_Lit("")) && !scan_is_assignment(Str_Empty));
+    eassert(ends_at(scan_subscript_end, "a[b[1]]=2", 1, "]=2"));
+    eassert(ends_at(scan_subscript_end, "a[b[1]", 1, NULL));
+}
+
 void scan_quotes_test()
 {
     eassert(ends_at(scan_single_quote_end, "'a\\' b'", 0, "' b'"));
@@ -126,6 +144,7 @@ int main()
     etest_start();
 
     etest_run(scan_names_test);
+    etest_run(scan_assignment_test);
     etest_run(scan_quotes_test);
     etest_run(scan_double_quote_test);
     etest_run(scan_brace_test);

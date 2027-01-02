@@ -100,3 +100,23 @@ size_t scan_substitution_end(const char* restrict s, size_t len, size_t i);
  */
 [[nodiscard]]
 size_t scan_list_end(const char* restrict s, size_t len, size_t i);
+
+/* scan_subscript_end
+ * At the [ of NAME[sub]: counts brackets, also quoted ones.
+ */
+[[nodiscard]]
+size_t scan_subscript_end(const char* restrict s, size_t len, size_t i);
+
+/* scan_assignment_eq
+ * NAME=, NAME+=, NAME[sub]= and NAME[sub]+=: the name has no quotes, so the = comes before any of them.
+ * Returns: the index of the =, len when s doesn't start like an assignment.
+ */
+[[nodiscard]]
+size_t scan_assignment_eq(const char* restrict s, size_t len);
+
+[[nodiscard]]
+static inline bool scan_is_assignment(Str s)
+{
+    size_t len = s.length ? s.length - 1 : 0;
+    return scan_assignment_eq(s.value, len) < len;
+}

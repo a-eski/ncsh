@@ -241,41 +241,6 @@ static void nvec_push(Node_Vec* restrict vec, Node* n, Arena* restrict a)
     vec->v[vec->count++] = n;
 }
 
-/* p_is_assignment
- * NAME=value, NAME+=value, NAME[sub]=value, NAME=(...): the name has no quotes, so the = comes before any of them.
- */
-[[nodiscard]]
-static bool p_is_assignment(Str s)
-{
-    size_t len = s.length ? s.length - 1 : 0;
-    if (!len || !scan_is_name_start(s.value[0])) {
-        return false;
-    }
-    size_t i = 1;
-    while (i < len && scan_is_name_char(s.value[i])) {
-        ++i;
-    }
-    if (i < len && s.value[i] == '[') {
-        int depth = 0;
-        for (++i; i < len; ++i) {
-            if (s.value[i] == '[') {
-                ++depth;
-            }
-            else if (s.value[i] == ']' && !depth--) {
-                break;
-            }
-        }
-        if (i >= len) {
-            return false;
-        }
-        ++i;
-    }
-    if (i < len && s.value[i] == '+') {
-        ++i;
-    }
-    return i < len && s.value[i] == '=';
-}
-
 /* p_at_list_end
  * Where a list stops: the end, ), ;;, or a reserved word that closes or continues a compound command.
  */
@@ -410,7 +375,7 @@ static Node* parse_simple(Parser* restrict p)
             break;
         }
         Str s = p_text(p);
-        if (!words.count && p_is_assignment(s)) {
+        if (!words.count && scan_is_assignment(s)) {
             vec_push(&assigns, s, p->s);
         }
         else {

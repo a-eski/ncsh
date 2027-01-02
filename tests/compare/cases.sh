@@ -863,3 +863,5 @@ same 'command -x ls; echo $?; command -- echo a; command -pv -- cd; command -pVx
 # numbers of mapfile that aren't valid
 same 'for o in n O s u c; do mapfile -$o x a <<< 1; echo $?; mapfile -$o -1 a <<< 1; echo $?; mapfile -$o "" a <<< 1; echo $?; done; mapfile -u 77 a; echo $?; echo ${#a[@]}'
 same 'f=1; unset -n f; echo "$? $f"; declare -n r=f; unset -n r; echo "$? $f [$r]"; declare -n q=f; readonly q; unset -n q; echo "$? $f"; unset -n nosuch; echo $?; unset -n -f f; echo $?'
+# a subscript with brackets in it
+same 'b=(1 2); declare "a[b[0]]=7" "a[b[1]]+=8"; declare -p a; f() { local "c[b[0]]=x"; echo ${!c[@]}; }; f; export "d]=1"; echo $?; declare "d[1=2"; echo $?'

@@ -444,7 +444,7 @@ typedef struct {
 } Assign;
 
 /* assign_parse
- * Split an assignment word (p_is_assignment checked its form).
+ * Split an assignment word (scan_is_assignment checked its form).
  */
 static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
 {
@@ -456,16 +456,8 @@ static void assign_parse(Str raw, Assign* restrict a, Arena* restrict scratch)
     }
     a->name = estrndup(raw.value, i, scratch);
     if (i < len && raw.value[i] == '[') {
-        size_t start = ++i;
-        int depth = 0;
-        for (; i < len; ++i) {
-            if (raw.value[i] == '[') {
-                ++depth;
-            }
-            else if (raw.value[i] == ']' && !depth--) {
-                break;
-            }
-        }
+        size_t start = i + 1;
+        i = scan_subscript_end(raw.value, len, i);
         a->sub = estrndup(raw.value + start, i - start, scratch);
         a->has_sub = true;
         ++i;
@@ -2735,34 +2727,6 @@ static int exec_builtin_kill(Exec* restrict ex, Str* restrict argv, size_t argc)
 
 
 
-/* exec_is_assignment_word
- * NAME=..., NAME+=..., NAME[sub]=...: an argument of local, declare, export and readonly that's an assignment.
- */
-[[nodiscard]]
-static bool exec_is_assignment_word(Str w)
-{
-    size_t len = w.length ? w.length - 1 : 0;
-    const char* s = w.value;
-    if (!len || !scan_is_name_start(s[0])) {
-        return false;
-    }
-    size_t i = 1;
-    while (i < len && scan_is_name_char(s[i])) {
-        ++i;
-    }
-    if (i < len && s[i] == '[') {
-        const char* close = strchr(s + i, ']');
-        if (!close) {
-            return false;
-        }
-        i = (size_t)(close - s) + 1;
-    }
-    if (i < len && s[i] == '+') {
-        ++i;
-    }
-    return i < len && s[i] == '=';
-}
-
 [[nodiscard]]
 static bool exec_is_declaration(Str name)
 {
@@ -3007,7 +2971,7 @@ static int exec_builtin_declare(Exec* restrict ex, Str* restrict argv, size_t ar
     int status = EXIT_SUCCESS;
     for (; i < argc; ++i) {
         Str arg = argv[i];
-        bool assign = exec_is_assignment_word(arg);
+        bool assign = scan_is_assignment(arg);
         Str name = arg;
         if (assign) {
             Assign parsed;
@@ -4058,7 +4022,7 @@ static int exec_simple(Exec* restrict ex, Node* restrict n, Arena scratch, bool 
     if (n->cmd.count && exec_is_declaration(n->cmd.words[0])) {
         // local a=(x y), export P="$a b": assignment arguments are expanded by the builtin, as assignments
         for (size_t i = 0; i < n->cmd.count; ++i) {
-            if (i && exec_is_assignment_word(n->cmd.words[i])) {
+            if (i && scan_is_assignment(n->cmd.words[i])) {
                 exec_fields_push(&f, n->cmd.words[i], &scratch);
             }
             else if (!exec_expand_words(sh, &n->cmd.words[i], 1, &f, &scratch)) {
