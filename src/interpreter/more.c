@@ -288,7 +288,7 @@ static int more_ulimit(Str* restrict argv, size_t argc)
                 continue;
             }
             wanted[count].limit = k;
-            wanted[count].value = (Str){0};
+            wanted[count].value = Str_Empty;
             if (!c[1] && i + 1 < argc && argv[i + 1].value[0] != '-') {
                 wanted[count].value = argv[++i];
                 ++count;
@@ -310,7 +310,7 @@ static int more_ulimit(Str* restrict argv, size_t argc)
         while (limits[wanted[0].limit].letter != 'f') {
             ++wanted[0].limit;
         }
-        wanted[0].value = i < argc ? argv[i] : (Str){0};
+        wanted[0].value = i < argc ? argv[i] : Str_Empty;
         count = 1;
     }
     for (size_t k = 0; k < count && !status; ++k) {
@@ -618,7 +618,7 @@ static int more_hash(Str* restrict argv, size_t argc, Shell* restrict shell, Are
             case 'd': forget = true; break;
             case 't': show = true; break;
             case 'p':
-                path = c[1] ? Str_Get((char*)c + 1) : i + 1 < argc ? argv[++i] : (Str){0};
+                path = c[1] ? Str_Get((char*)c + 1) : i + 1 < argc ? argv[++i] : Str_Empty;
                 if (!path.value) {
                     tty_fprintln(stderr, "ncsh: hash: -p: option requires an argument");
                     return 2;
@@ -931,7 +931,7 @@ static const Str more_names[] = {
 
 Str more_name(size_t i)
 {
-    return i < sizeof(more_names) / sizeof(more_names[0]) ? more_names[i] : (Str){0};
+    return i < sizeof(more_names) / sizeof(more_names[0]) ? more_names[i] : Str_Empty;
 }
 
 /* more_index

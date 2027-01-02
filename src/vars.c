@@ -178,10 +178,10 @@ Str vars_str(Vars* restrict vars, Str key)
 {
     Var* var = vars_get(vars, key);
     if (var) {
-        return var->type == V_STR ? var->val.s : (Str){0};
+        return var->type == V_STR ? var->val.s : Str_Empty;
     }
     const char* env = vars_env_get(vars, key);
-    return env ? Str_Get((char*)env) : (Str){0};
+    return env ? Str_Get((char*)env) : Str_Empty;
 }
 
 Var* vars_add_or_get(Vars* restrict vars, Str key)
@@ -332,14 +332,14 @@ bool vars_append_str(Shell* restrict shell, Str key, Str value, bool from_env)
     }
     if (var->type == V_ARRAY || var->type == V_ASSOC) {
         Str* old = var->type == V_ARRAY ? array_get(var->val.a, 0) : assoc_get(var->val.m, Str_Lit("0"));
-        Str joined = str_concat(old ? *old : (Str){0}, value);
+        Str joined = str_concat(old ? *old : Str_Empty, value);
         (void)vars_set_str(shell, key, joined);
         free(joined.value);
         return true;
     }
     if (var->type == V_EMPTY) {
         const char* env = from_env ? vars_env_get(shell->vars, key) : NULL;
-        Str joined = str_concat(env ? Str_Get((char*)env) : (Str){0}, value);
+        Str joined = str_concat(env ? Str_Get((char*)env) : Str_Empty, value);
         var_replace(var, (Var){.type = V_STR, .capacity = joined.length, .val.s = joined});
     }
     else {

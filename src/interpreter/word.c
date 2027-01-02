@@ -2184,7 +2184,7 @@ static void fields_push(Fields* restrict out, Str s, Arena* restrict scratch)
         out->cap = new_cap;
     }
     out->strs[out->count++] = s;
-    out->strs[out->count] = (Str){0};
+    out->strs[out->count] = Str_Empty;
 }
 
 /* field_end

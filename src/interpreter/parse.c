@@ -218,7 +218,7 @@ static void vec_push(Str_Vec* restrict vec, Str s, Arena* restrict a)
         vec->cap = capacity;
     }
     vec->v[vec->count++] = s;
-    vec->v[vec->count] = (Str){0};
+    vec->v[vec->count] = Str_Empty;
 }
 
 typedef struct {

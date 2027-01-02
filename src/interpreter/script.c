@@ -21,7 +21,7 @@ Script script_init(Str source)
 
 Script script_init_fd(int fd)
 {
-    Script script = script_init((Str){0});
+    Script script = script_init(Str_Empty);
     script.fd = fd;
     return script;
 }
@@ -30,7 +30,7 @@ void script_free(Script* restrict script)
 {
     if (script->fd >= 0) {
         free(script->source.value);
-        script->source = (Str){0};
+        script->source = Str_Empty;
     }
 }
 

@@ -228,7 +228,7 @@ static void trap_forget(Shell* restrict sh, int index)
     if (sh->traps[index].length > 1) {
         free(sh->traps[index].value);
     }
-    sh->traps[index] = (Str){0};
+    sh->traps[index] = Str_Empty;
 }
 
 void exec_traps_child(Shell* restrict sh)
@@ -357,7 +357,7 @@ static void exec_fields_push(Fields* restrict f, Str s, Arena* restrict scratch)
         f->cap = capacity;
     }
     f->strs[f->count++] = s;
-    f->strs[f->count] = (Str){0};
+    f->strs[f->count] = Str_Empty;
 }
 
 /* exec_expansion_failed
@@ -582,7 +582,7 @@ static bool assign_expand_list(Shell* restrict sh, Str text, Expanded_Assign* re
                 continue;
             }
             assign_item_push(e, (Assign_Item){.type = ITEM_KEY, .key = pending_key, .value = *word}, scratch);
-            pending_key = (Str){0};
+            pending_key = Str_Empty;
             continue;
         }
         Fields f = {0};
@@ -2020,7 +2020,7 @@ static int exec_builtin_type(Exec* restrict ex, Str* restrict argv, size_t argc,
         for (size_t k = 0; k < sizeof(exec_reserved_words) / sizeof(exec_reserved_words[0]); ++k) {
             reserved |= estrcmp(name, exec_reserved_words[k]);
         }
-        Str alias = ex->sh->shopt[SHOPT_EXPAND_ALIASES] ? alias_check(name) : (Str){0};
+        Str alias = ex->sh->shopt[SHOPT_EXPAND_ALIASES] ? alias_check(name) : Str_Empty;
         Func* func = functions ? func_find(ex->sh, name) : NULL;
         bool builtin = exec_is_own_builtin(name) || builtins_is(name);
         const char* kinds[] = {alias.length ? "alias" : NULL, reserved ? "keyword" : NULL, func ? "function" : NULL,
@@ -3833,7 +3833,7 @@ static int exec_call(Exec* restrict ex, Func* restrict func, Str* restrict argv,
     frames_push(sh, func->name.value, true);
     size_t getopts_pos = sh->getopts_pos;
     Str trap_err = sh->traps[TRAP_ERR]; // it doesn't run for commands in functions, like in bash without errtrace
-    sh->traps[TRAP_ERR] = (Str){0};
+    sh->traps[TRAP_ERR] = Str_Empty;
     int status = exec_node(ex, func->body, scratch);
     if (!sh->traps[TRAP_ERR].value) {
         sh->traps[TRAP_ERR] = trap_err;
@@ -3877,7 +3877,7 @@ static int exec_external(Exec* restrict ex, Str* restrict argv, size_t argc, Str
         Var* var = vars_slot(ex->sh->vars, names[i]);
         if (var && var->readonly) { // the program runs without it
             tty_fprintln(stderr, "ncsh: %s: readonly variable", names[i].value);
-            names[i] = (Str){0};
+            names[i] = Str_Empty;
             continue;
         }
         own_path |= estrcmp(names[i], Str_Lit("PATH"));

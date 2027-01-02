@@ -1090,7 +1090,7 @@ static void builtins_set_print_options(Shell* restrict shell, bool as_commands)
 
 Str builtins_option_name(size_t i)
 {
-    return i < sizeof(set_options) / sizeof(set_options[0]) ? set_options[i].name : (Str){0};
+    return i < sizeof(set_options) / sizeof(set_options[0]) ? set_options[i].name : Str_Empty;
 }
 
 bool builtins_get_option(Shell* restrict shell, Str name, bool* restrict on)
