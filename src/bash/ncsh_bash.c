@@ -259,7 +259,7 @@ static int nb_z(int argc, char** argv, char** envp)
 static void nb_ac_add_on_history_load(const char* in, int n)
 {
     assert(n > 0);
-    ac_add((char*)in, (size_t)n, ac_tree, &shell.arena);
+    ac_add(Str((char*)in, (size_t)n), ac_tree, &shell.arena);
 }
 
 /* ghost text: the most used history entry starting with what has been typed so far */
@@ -269,8 +269,7 @@ static char* nb_hints(const char* buf, const char** ansi1, const char** ansi2)
         return NULL;
     }
 
-    if (!ac_first((char*)buf, current_hint, ac_tree, shell.scratch) || !current_hint[0]) {
-        current_hint[0] = '\0';
+    if (!ac_first(buf, current_hint, ac_tree)) {
         return NULL;
     }
 
@@ -441,17 +440,17 @@ static size_t nb_field_add(char* restrict request, size_t pos, const char* restr
     return pos + len + 1;
 }
 
-static void nb_complete_variables(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+static void nb_complete_variables(Str start, Candidates* restrict c, Arena* restrict a)
 {
-    char* request = arena_malloc(a, len + 8, char);
+    char* request = arena_malloc(a, start.length + 8, char);
     size_t n = nb_field_add(request, 0, "v", 1);
-    n = nb_field_add(request, n, start, len);
+    n = nb_field_add(request, n, start.value, start.length - 1);
     char* answer;
     size_t size = nb_server_ask(request, n, &answer);
     for (size_t i = size ? strlen(answer) + 1 : 0; i < size && answer[i]; i += strlen(answer + i) + 1) {
         // names of ncsh.bash only when asked for
-        if (strncmp(answer + i, "__ncsh_bash_", 12) || len >= 3) {
-            complete_candidate_add(c, answer + i, strlen(answer + i), false, a);
+        if (strncmp(answer + i, "__ncsh_bash_", 12) || start.length > 3) {
+            complete_candidate_add(c, (Candidate){.value = estrndup(answer + i, strlen(answer + i), a)}, a);
         }
     }
     free(answer);
@@ -462,16 +461,16 @@ static void nb_complete_variables(const char* start, size_t len, Candidates* res
  * Returns: false when files are to be completed instead.
  */
 [[nodiscard]]
-static bool nb_complete_from_bash(const char* line, size_t len, const Command_Line* restrict command,
-                                  Candidates* restrict c, Arena* restrict a)
+static bool nb_complete_from_bash(Str line, const Command_Line* restrict command, Candidates* restrict c,
+                                  Arena* restrict a)
 {
     if (server.pid <= 0) {
         return false;
     }
 
-    size_t max = 64 + 2 * (len + 1);
+    size_t max = 64 + 2 * line.length;
     for (size_t i = 0; i < command->count; ++i) {
-        max += strlen(command->words[i]) + 1;
+        max += command->words[i].length;
     }
     char* request = arena_malloc(a, max, char);
     char count[24];
@@ -479,10 +478,10 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
     size_t n = nb_field_add(request, 0, "c", 1);
     n = nb_field_add(request, n, count, (size_t)count_len);
     for (size_t i = 0; i < command->count; ++i) {
-        n = nb_field_add(request, n, command->words[i], strlen(command->words[i]));
+        n = nb_field_add(request, n, command->words[i].value, command->words[i].length - 1);
     }
-    n = nb_field_add(request, n, line + command->text_start, len - command->text_start);
-    n = nb_field_add(request, n, line + command->start, len - command->start);
+    n = nb_field_add(request, n, line.value + command->text_start, line.length - 1 - command->text_start);
+    n = nb_field_add(request, n, line.value + command->start, line.length - 1 - command->start);
 
     char* answer;
     size_t size = nb_server_ask(request, n, &answer);
@@ -494,15 +493,12 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
     bool filenames = strchr(answer, 'f');
     bool no_space = strchr(answer, 'n');
     bool files = strchr(answer, 'd');
-    if (strchr(answer, 'l') && strlen(loaded_commands) + strlen(command->words[0]) + 2 < sizeof(loaded_commands)) {
+    if (strchr(answer, 'l') && strlen(loaded_commands) + command->words[0].length + 1 < sizeof(loaded_commands)) {
         strcat(loaded_commands, "\x1e");
-        strcat(loaded_commands, command->words[0]);
+        strcat(loaded_commands, command->words[0].value);
     }
 
     for (size_t i = strlen(answer) + 1; i < size && answer[i]; i += strlen(answer + i) + 1) {
-        if (c->count >= COMPLETE_MAX) {
-            break;
-        }
         const char* value = answer + i;
         size_t value_len = strlen(value);
         bool is_dir = false;
@@ -519,7 +515,9 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
             }
         }
         bool has_space = !filenames && value[value_len - 1] == ' ';
-        c->items[c->count++] = (Candidate){.value = copy, .is_dir = is_dir || no_space || has_space, .as_is = !filenames};
+        Candidate candidate = {
+            .value = Str_Get(copy), .is_dir = is_dir || no_space || has_space, .as_is = !filenames};
+        complete_candidate_add(c, candidate, a);
     }
     free(answer);
     return !files;
@@ -530,7 +528,7 @@ static bool nb_complete_from_bash(const char* line, size_t len, const Command_Li
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 /* functions, aliases, builtins and keywords, passed from bash in NCSH_BASH_CMDS */
-static void nb_complete_commands(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
+static void nb_complete_commands(Str word, Candidates* restrict c, Arena* restrict a)
 {
     char* cmds = getenv("NCSH_BASH_CMDS");
     if (cmds) {
@@ -538,8 +536,9 @@ static void nb_complete_commands(const char* word, size_t word_len, Candidates* 
             char* end = strchr(line, '\n');
             size_t len = end ? (size_t)(end - line) : strlen(line);
             // skip helper functions like _git or __ncsh_bash_read unless explicitly asked for
-            if (len >= word_len && !strncmp(line, word, word_len) && (line[0] != '_' || word[0] == '_')) {
-                complete_candidate_add(c, line, len, false, a);
+            if (len >= word.length - 1 && !strncmp(line, word.value, word.length - 1) &&
+                (line[0] != '_' || word.value[0] == '_')) {
+                complete_candidate_add(c, (Candidate){.value = estrndup(line, len, a)}, a);
             }
             if (!end) {
                 break;

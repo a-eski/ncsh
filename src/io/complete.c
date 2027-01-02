@@ -8,152 +8,120 @@
 #define _POSIX_C_SOURCE 200809L
 #endif /* ifndef _POSIX_C_SOURCE */
 
+#include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
-#include <linux/limits.h>
-#include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include "../arena.h"
-#include "../defines.h"
 #include "../eskilib/str.h"
 #include "bestline.h"
 #include "complete.h"
 
 #define COMPLETE_WORD_BREAKS "@><=;|&(:" // bash's, without the quotes and blanks
+#define COMPLETE_ESCAPED " \t\n'\"\\$`&;|()<>*?[]!{}#"
+#define COMPLETE_ESCAPED_IN_QUOTES "\"$`\\" // the characters a backslash is special before in double quotes
 
 /* Candidates */
 
+void complete_candidate_add(Candidates* restrict c, Candidate candidate, Arena* restrict a)
+{
+    assert(c); assert(a); assert(candidate.value.value); assert(candidate.value.length);
+    if (!candidate.value.value || !candidate.value.length) {
+        return;
+    }
+
+    if (c->count == c->capacity) {
+        size_t capacity = c->capacity ? c->capacity * 2 : 64;
+        Candidate* grown = arena_malloc(a, capacity, Candidate);
+        if (c->count) {
+            memcpy(grown, c->items, c->count * sizeof(Candidate));
+        }
+        c->items = grown;
+        c->capacity = capacity;
+    }
+    c->items[c->count++] = candidate;
+}
+
+/* complete_dir_open
+ * Open the directory part of a path, the one before its last /, with ~ expanded.
+ * Returns: NULL when it can't be opened
+ */
 [[nodiscard]]
-static bool complete_needs_escape(char c)
+static DIR* complete_dir_open(const char* path, size_t dir_len, Arena scratch)
 {
-    return c && strchr(" \t\n'\"\\$`&;|()<>*?[]!{}#", c);
+    if (!dir_len) {
+        return opendir(".");
+    }
+
+    Str_Buffer dir = {.arena = &scratch};
+    if (path[0] == '~' && path[1] == '/') {
+        const char* home = getenv("HOME");
+        if (!home) {
+            return NULL;
+        }
+        sbuf_add(&dir, home, strlen(home));
+        ++path;
+        --dir_len;
+    }
+    sbuf_add(&dir, path, dir_len);
+    return opendir(dir.value);
 }
 
-void complete_candidate_add(Candidates* restrict c, const char* value, size_t len, bool is_dir, Arena* restrict a)
+[[nodiscard]]
+static bool complete_entry_is_dir(DIR* restrict dir, const struct dirent* restrict entry)
 {
-    if (c->count >= COMPLETE_MAX) {
-        return;
-    }
-    c->items[c->count++] = (Candidate){.value = estrndup(value, len, a).value, .is_dir = is_dir, .as_is = false};
-}
-
-static int complete_candidate_cmp(const void* a, const void* b)
-{
-    return strcmp(((const Candidate*)a)->value, ((const Candidate*)b)->value);
-}
-
-/* commands: executables in PATH */
-static void complete_programs(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
-{
-    char* path = getenv("PATH");
-    if (!path) {
-        return;
-    }
-    char* paths = estrnew(path, a)->value;
-    char full[PATH_MAX];
-    for (char* dir = strtok(paths, ":"); dir; dir = strtok(NULL, ":")) {
-        DIR* d = opendir(dir);
-        if (!d) {
-            continue;
-        }
-        struct dirent* ent;
-        while ((ent = readdir(d)) && c->count < COMPLETE_MAX) {
-            if (ent->d_name[0] == '.' || strncmp(ent->d_name, word, word_len)) {
-                continue;
-            }
-            int n = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-            struct stat sb;
-            if (n > 0 && (size_t)n < sizeof(full) && !stat(full, &sb) && S_ISREG(sb.st_mode) && !access(full, X_OK)) {
-                complete_candidate_add(c, ent->d_name, strlen(ent->d_name), false, a);
-            }
-        }
-        closedir(d);
-    }
-}
-
-/* paths: entries of the directory part of word starting with the rest of word */
-static void complete_paths(const char* word, size_t word_len, Candidates* restrict c, Arena* restrict a)
-{
-    const char* slash = strrchr(word, '/');
-    size_t dir_part_len = slash ? (size_t)(slash - word) + 1 : 0;
-    const char* base = word + dir_part_len;
-    size_t base_len = word_len - dir_part_len;
-
-    // directory to list, with ~ expanded
-    char dir[PATH_MAX];
-    if (!dir_part_len) {
-        memcpy(dir, ".", 2);
-    }
-    else if (word[0] == '~' && (word[1] == '/')) {
-        char* home = getenv("HOME");
-        int n = snprintf(dir, sizeof(dir), "%s%.*s", home ? home : "", (int)(dir_part_len - 1), word + 1);
-        if (n < 0 || (size_t)n >= sizeof(dir)) {
-            return;
-        }
-    }
-    else {
-        if (dir_part_len >= sizeof(dir)) {
-            return;
-        }
-        memcpy(dir, word, dir_part_len);
-        dir[dir_part_len] = '\0';
-    }
-
-    DIR* d = opendir(dir);
-    if (!d) {
-        return;
-    }
-
-    char full[PATH_MAX];
-    char display[PATH_MAX];
-    struct dirent* ent;
-    while ((ent = readdir(d)) && c->count < COMPLETE_MAX) {
-        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
-            continue;
-        }
-        if (ent->d_name[0] == '.' && base[0] != '.') {
-            continue;
-        }
-        if (strncmp(ent->d_name, base, base_len)) {
-            continue;
-        }
-
-        bool is_dir = false;
 #ifdef _DIRENT_HAVE_D_TYPE
-        if (ent->d_type == DT_DIR) {
-            is_dir = true;
-        }
-        else if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN)
-#endif /* ifdef _DIRENT_HAVE_D_TYPE */
-        {
-            struct stat sb;
-            int n = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-            is_dir = n > 0 && (size_t)n < sizeof(full) && !stat(full, &sb) && S_ISDIR(sb.st_mode);
-        }
-
-        int n = snprintf(display, sizeof(display), "%.*s%s%s", (int)dir_part_len, word, ent->d_name, is_dir ? "/" : "");
-        if (n > 0 && (size_t)n < sizeof(display)) {
-            complete_candidate_add(c, display, (size_t)n, is_dir, a);
-        }
+    if (entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN) {
+        return entry->d_type == DT_DIR;
     }
-    closedir(d);
+#endif /* ifdef _DIRENT_HAVE_D_TYPE */
+    struct stat sb;
+    return !fstatat(dirfd(dir), entry->d_name, &sb, 0) && S_ISDIR(sb.st_mode);
 }
 
-/* append s to out, backslash escaping characters special to bash */
-static size_t complete_escape(char* restrict out, size_t out_len, size_t pos, const char* s)
+/* complete_paths
+ * Add the entries of the directory part of word that start with the rest of word. Hidden ones only when the rest starts
+ * with a dot.
+ */
+static void complete_paths(Str word, bool dirs_only, Candidates* restrict c, Arena* restrict a)
 {
-    for (; *s && pos + 2 < out_len; ++s) {
-        if (complete_needs_escape(*s)) {
-            out[pos++] = '\\';
-        }
-        out[pos++] = *s;
+    const char* slash = strrchr(word.value, '/');
+    size_t dir_len = slash ? (size_t)(slash - word.value) + 1 : 0;
+    const char* base = word.value + dir_len;
+    size_t base_len = word.length - 1 - dir_len;
+
+    DIR* dir = complete_dir_open(word.value, dir_len, *a);
+    if (!dir) {
+        return;
     }
-    out[pos] = '\0';
-    return pos;
+
+    struct dirent* entry;
+    while ((entry = readdir(dir))) {
+        const char* name = entry->d_name;
+        if (strncmp(name, base, base_len) || (name[0] == '.' && !base_len) || !strcmp(name, ".") ||
+            !strcmp(name, "..")) {
+            continue;
+        }
+        bool is_dir = complete_entry_is_dir(dir, entry);
+        if (dirs_only && !is_dir) {
+            continue;
+        }
+
+        size_t name_len = strlen(name);
+        Str value = {.length = dir_len + name_len + is_dir + 1};
+        value.value = arena_malloc(a, value.length, char);
+        memcpy(value.value, word.value, dir_len);
+        memcpy(value.value + dir_len, name, name_len);
+        if (is_dir) {
+            value.value[value.length - 2] = '/';
+        }
+        complete_candidate_add(c, (Candidate){.value = value, .is_dir = is_dir}, a);
+    }
+    closedir(dir);
 }
 
 /* The command being typed */
@@ -249,13 +217,13 @@ static size_t complete_command_start(const char* line, size_t len)
 }
 
 /* complete_word_end
- * Find the end of the word that starts at i: at a space, or at one of the characters in breaks (NULL without any). Quotes, escaped
- * characters and $( ) are part of the word.
+ * Find the end of the word that starts at i: at a space, or at one of the characters in breaks (NULL without any).
+ * Quotes, escaped characters and $( ) are part of the word.
  * quote: set to the quote that's still open at the end of the line and quote_start to where it is.
  */
 [[nodiscard]]
 static size_t complete_word_end(const char* line, size_t i, size_t len, const char* breaks, char* restrict quote,
-                          size_t* restrict quote_start)
+                                size_t* restrict quote_start)
 {
     size_t parens = 0;
     *quote = 0;
@@ -312,9 +280,11 @@ static size_t complete_word_end(const char* line, size_t i, size_t len, const ch
 [[nodiscard]]
 static bool complete_is_command_prefix(const char* word, size_t len)
 {
-    static const char* const prefixes[] = {"if", "then", "elif", "else", "while", "until", "do", "!", "time", "{"};
+    static const Str prefixes[] = {Str_Init("if"),    Str_Init("then"),  Str_Init("elif"), Str_Init("else"),
+                                   Str_Init("while"), Str_Init("until"), Str_Init("do"),   Str_Init("!"),
+                                   Str_Init("time"),  Str_Init("{")};
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-        if (strlen(prefixes[i]) == len && !memcmp(prefixes[i], word, len)) {
+        if (prefixes[i].length - 1 == len && !memcmp(prefixes[i].value, word, len)) {
             return true;
         }
     }
@@ -339,8 +309,12 @@ static bool complete_is_command_prefix(const char* word, size_t len)
     return n < len && word[n] == '=';
 }
 
-Command_Line complete_split_command(const char* line, size_t len, const char* breaks, Arena* restrict scratch)
+Command_Line complete_split_command(Str text, const char* breaks, Arena* restrict scratch)
 {
+    assert(text.value); assert(text.length); assert(scratch);
+
+    const char* line = text.value;
+    size_t len = text.length - 1;
     breaks = breaks && *breaks ? breaks : COMPLETE_WORD_BREAKS;
     Command_Line c = {.start = complete_command_start(line, len)};
     size_t quote_start = 0;
@@ -355,7 +329,7 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
         c.start = end;
     }
 
-    c.words = arena_malloc(scratch, len - c.start + 1, char*);
+    c.words = arena_malloc(scratch, len - c.start + 1, Str);
     c.quote = 0;
     c.text_start = len;
     size_t i = c.start;
@@ -376,7 +350,7 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
             i = complete_word_end(line, i, len, breaks, &c.quote, &quote_start);
             c.text_start = c.quote ? quote_start + 1 : start;
         }
-        c.words[c.count++] = estrndup(line + start, i - start, scratch).value;
+        c.words[c.count++] = estrndup(line + start, i - start, scratch);
         // readline has the @ of user@host in the text
         if (!c.quote && c.text_start && line[c.text_start - 1] == '@' && c.text_start > c.start) {
             --c.text_start;
@@ -384,7 +358,7 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
     }
     if (!c.count || (len > c.start && complete_is_space(line[len - 1]) && !c.quote &&
                      !(len >= 2 && line[len - 2] == '\\'))) {
-        c.words[c.count++] = "";
+        c.words[c.count++] = Str_Lit("");
         c.text_start = len;
     }
     return c;
@@ -392,76 +366,193 @@ Command_Line complete_split_command(const char* line, size_t len, const char* br
 
 /* Completing it */
 
+/* complete_is_escaped
+ * Whether the character at i has an odd number of backslashes before it.
+ */
+[[nodiscard]]
+static bool complete_is_escaped(const char* line, size_t i)
+{
+    size_t start = i;
+    while (start && line[start - 1] == '\\') {
+        --start;
+    }
+    return (i - start) % 2;
+}
+
 /* complete_variables
  * Complete $NAME or ${NAME at the cursor. text_start: set to where it starts.
  * Returns: false when there isn't one.
  */
 [[nodiscard]]
-static bool complete_variables(const char* line, size_t len, const Command_Line* restrict command,
-                               const Completion_Source* restrict source, size_t* restrict text_start,
-                               Candidates* restrict c, Arena* restrict a)
+static bool complete_variables(Str line, char quote, const Completion_Source* restrict source,
+                               size_t* restrict text_start, Candidates* restrict c, Arena* restrict a)
 {
-    size_t name = len;
-    while (name && (isalnum((unsigned char)line[name - 1]) || line[name - 1] == '_')) {
+    size_t name = line.length - 1;
+    while (name && (isalnum((unsigned char)line.value[name - 1]) || line.value[name - 1] == '_')) {
         --name;
     }
-    bool braces = name && line[name - 1] == '{';
-    size_t dollar = name - braces;
-    if (!dollar || line[dollar - 1] != '$' || (dollar >= 2 && line[dollar - 2] == '\\') || command->quote == '\'') {
+    bool braces = name && line.value[name - 1] == '{';
+    size_t after_dollar = name - braces;
+    if (!after_dollar || line.value[after_dollar - 1] != '$' || complete_is_escaped(line.value, after_dollar - 1) ||
+        quote == '\'') {
         return false;
     }
-    *text_start = dollar - 1;
+    *text_start = after_dollar - 1;
 
-    source->variables(line + name, len - name, c, a);
+    source->variables(Str_Get(line.value + name), c, a);
     for (size_t i = 0; i < c->count; ++i) {
-        size_t value_len = strlen(c->items[i].value) + 4;
-        char* value = arena_malloc(a, value_len, char);
-        snprintf(value, value_len, braces ? "${%s}" : "$%s", c->items[i].value);
-        c->items[i] = (Candidate){.value = value, .is_dir = braces || command->quote, .as_is = true};
+        Str_Buffer value = {.arena = a};
+        sbuf_add(&value, "${", 1 + braces);
+        sbuf_add(&value, c->items[i].value.value, c->items[i].value.length - 1);
+        sbuf_add(&value, "}", braces);
+        c->items[i] = (Candidate){.value = sbuf_str(&value), .is_dir = braces || quote, .as_is = true};
     }
     return true;
 }
 
-/* complete_line_add
- * Add the line with the text from text_start to pos replaced by the candidate. whole: it's not just the common start of
- * several, the quote it's in is closed and it's followed by a space.
+/* complete_text_unescape
+ * The text at the cursor as the shell reads it: without the backslashes.
+ * expansion: set to whether it has a variable or a command substitution, only the shell knows what those are.
  */
-static void complete_line_add(bestlineCompletions* lc, const char* buf, size_t text_start, size_t pos, char quote,
-                              const Candidate* restrict candidate, bool whole)
+[[nodiscard]]
+static Str complete_text_unescape(const char* text, char quote, bool* restrict expansion, Arena* restrict a)
 {
-    char line[NCSH_MAX_INPUT * 2];
-    size_t value_len = strlen(candidate->value);
-    if (text_start + value_len >= sizeof(line)) {
-        return;
+    *expansion = false;
+    Str_Buffer out = {.arena = a};
+    for (; *text; ++text) {
+        bool backslash = *text == '\\' && text[1] && quote != '\'';
+        if (backslash && (!quote || strchr(COMPLETE_ESCAPED_IN_QUOTES, text[1]))) {
+            ++text;
+        }
+        else if ((*text == '$' || *text == '`') && quote != '\'') {
+            *expansion = true;
+        }
+        sbuf_add(&out, text, 1);
     }
-    memcpy(line, buf, text_start);
-    size_t n = text_start;
-    if (candidate->as_is || quote) {
-        memcpy(line + n, candidate->value, value_len);
-        n += value_len;
+    return sbuf_str(&out);
+}
+
+/* complete_text_escape
+ * Add text to out, so that the shell reads it as it is in the quote.
+ */
+static void complete_text_escape(Str text, char quote, Str_Buffer* restrict out)
+{
+    const char* escaped = quote == '"' ? COMPLETE_ESCAPED_IN_QUOTES : quote ? "'" : COMPLETE_ESCAPED;
+    for (const char* rest = text.value; *rest;) {
+        size_t n = strcspn(rest, escaped);
+        sbuf_add(out, rest, n);
+        rest += n;
+        if (!*rest) {
+            break;
+        }
+        if (quote == '\'') {
+            sbuf_add(out, "'\\''", 4); // out of the quotes and in again
+        }
+        else {
+            sbuf_add(out, (char[]){'\\', *rest}, 2);
+        }
+        ++rest;
+    }
+}
+
+/* Completion
+ * The line, and the part of it that the candidates replace.
+ */
+typedef struct {
+    Str line; // up to the cursor
+    Str text; // what's replaced, without its backslashes
+    const char* after; // the line from the cursor on
+    size_t text_start;
+    char quote;
+} Completion;
+
+/* complete_replace
+ * The line with the candidate in it. whole: it's not just the common start of several, the quote it's in is closed and
+ * it's followed by a space.
+ */
+[[nodiscard]]
+static Str complete_replace(const Completion* restrict completion, const Candidate* restrict candidate, bool whole,
+                            Arena* restrict scratch)
+{
+    Str_Buffer line = {.arena = scratch};
+    sbuf_add(&line, completion->line.value, completion->text_start);
+    if (candidate->as_is) {
+        sbuf_add(&line, candidate->value.value, candidate->value.length - 1);
     }
     else {
-        n = complete_escape(line, sizeof(line), n, candidate->value);
+        complete_text_escape(candidate->value, completion->quote, &line);
     }
-    bool end = whole && !candidate->is_dir;
-    char close[] = {end ? quote : '\0', '\0'};
-    int written = snprintf(line + n, sizeof(line) - n, "%s%s%s", close, end ? " " : "", buf + pos);
-    if (written < 0 || (size_t)written >= sizeof(line) - n) {
-        return;
+    if (whole && !candidate->is_dir) {
+        sbuf_add(&line, &completion->quote, completion->quote ? 1 : 0);
+        sbuf_add(&line, " ", 1);
     }
-    if (!whole) {
-        bestlineSetCompletionCommon(lc, line);
-        return;
-    }
+    sbuf_add(&line, completion->after, strlen(completion->after));
+    return sbuf_str(&line);
+}
 
+static void complete_add(const Completion* restrict completion, const Candidate* restrict candidate,
+                         bestlineCompletions* restrict lc, Arena scratch)
+{
     // the list has the names without the directory they're all in
-    const char* label = candidate->value;
+    const char* label = candidate->value.value;
     for (const char* s = label; !candidate->as_is && *s; ++s) {
         if (*s == '/' && s[1]) {
             label = s + 1;
         }
     }
-    bestlineAddCompletionLabel(lc, line, label);
+    bestlineAddCompletionLabel(lc, complete_replace(completion, candidate, true, &scratch).value, label);
+}
+
+/* complete_add_common
+ * Add what all candidates start with, if that's more than the text there is. They're sorted: it's what the first and
+ * the last one start with.
+ */
+static void complete_add_common(const Completion* restrict completion, const Candidates* restrict c,
+                                bestlineCompletions* restrict lc, Arena scratch)
+{
+    Candidate common = c->items[0];
+    const char* first = common.value.value;
+    const char* last = c->items[c->count - 1].value.value;
+    size_t n = 0;
+    while (first[n] && first[n] == last[n]) {
+        ++n;
+    }
+    while (n && ((unsigned char)first[n] & 0xC0) == 0x80) { // not a part of a character
+        --n;
+    }
+    if (n <= completion->text.length - 1) {
+        return;
+    }
+
+    common.value = estrndup(first, n, &scratch);
+    bestlineSetCompletionCommon(lc, complete_replace(completion, &common, false, &scratch).value);
+}
+
+/* complete_sort
+ * Sort the candidates and remove the ones that can't be used: duplicates, and names with a newline. Escaped, the shell
+ * would remove it.
+ */
+static void complete_sort(Candidates* restrict c)
+{
+    size_t usable = 0;
+    for (size_t i = 0; i < c->count; ++i) {
+        if (!strchr(c->items[i].value.value, '\n')) {
+            c->items[usable++] = c->items[i];
+        }
+    }
+    c->count = usable;
+    if (!usable) {
+        return;
+    }
+
+    qsort(c->items, c->count, sizeof(Candidate), estrorder); // a Candidate starts with its Str
+    size_t unique = 1;
+    for (size_t i = 1; i < c->count; ++i) {
+        if (!estrcmp(c->items[i].value, c->items[unique - 1].value)) {
+            c->items[unique++] = c->items[i];
+        }
+    }
+    c->count = unique;
 }
 
 /* whether the command only takes directories, like cd */
@@ -469,121 +560,87 @@ static void complete_line_add(bestlineCompletions* lc, const char* buf, size_t t
 static bool complete_wants_dirs(const Completion_Source* restrict source, const Command_Line* restrict command)
 {
     for (const char* const* name = source->dir_commands; name && *name; ++name) {
-        if (command->count > 1 && !strcmp(command->words[0], *name)) {
+        if (command->count > 1 && !strcmp(command->words[0].value, *name)) {
             return true;
         }
     }
     return false;
 }
 
+/* complete_command
+ * Add the commands that start with the text, files when it's empty: that would be each command there is.
+ */
+static void complete_command(Str text, const Completion_Source* restrict source, Candidates* restrict c,
+                             Arena* restrict a)
+{
+    if (text.length == 1) {
+        complete_paths(text, false, c, a);
+        return;
+    }
+    source->commands(text, c, a);
+    complete_programs(text, c, a);
+}
+
+/* complete_argument
+ * Add the arguments that start with the text: what the shell knows about the command, or paths.
+ * before: the word before the text, expansion: the text has one.
+ */
+static void complete_argument(const Completion* restrict completion, const Command_Line* restrict command,
+                              const Completion_Source* restrict source, Str before, bool expansion,
+                              Candidates* restrict c, Arena* restrict a)
+{
+    char before_end = before.length > 1 ? before.value[before.length - 2] : '\0';
+    bool redirection = before_end == '>' || before_end == '<';
+    if (command->count > 1 && !redirection && source->arguments && source->arguments(completion->line, command, c, a)) {
+        return;
+    }
+    if (!c->count && !expansion) {
+        complete_paths(completion->text, !redirection && complete_wants_dirs(source, command), c, a);
+    }
+}
+
 void complete_line(const char* buf, size_t pos, const Completion_Source* restrict source,
                    bestlineCompletions* restrict lc, Arena scratch)
 {
+    assert(buf); assert(source); assert(source->commands); assert(source->variables); assert(lc);
+    if (!buf || !source || !lc) {
+        return;
+    }
+
     const char* breaks = source->word_breaks && *source->word_breaks ? source->word_breaks : COMPLETE_WORD_BREAKS;
-    size_t len = strlen(buf);
-    size_t cursor = pos > len ? len : pos;
+    size_t cursor = strnlen(buf, pos);
+    Str line = estrndup(buf, cursor, &scratch);
+    Command_Line command = complete_split_command(line, breaks, &scratch);
 
-    Command_Line command = complete_split_command(buf, cursor, breaks, &scratch);
-    size_t text_start = command.text_start;
+    bool expansion;
+    Completion completion = {.line = line, .after = buf + cursor, .quote = command.quote};
+    completion.text_start = command.text_start;
+    completion.text = complete_text_unescape(line.value + command.text_start, command.quote, &expansion, &scratch);
 
-    // the text without its backslashes
-    char word[PATH_MAX];
-    size_t word_len = 0;
-    bool expansion = false;
-    for (size_t i = text_start; i < cursor && word_len + 1 < sizeof(word); ++i) {
-        if (buf[i] == '\\' && !command.quote && i + 1 < cursor) {
-            ++i;
-        }
-        else if ((buf[i] == '$' || buf[i] == '`') && command.quote != '\'') {
-            expansion = true;
-        }
-        word[word_len++] = buf[i];
-    }
-    word[word_len] = '\0';
-
-    const char* before = command.count >= 2 ? command.words[command.count - 2] : "";
-    const char* last = command.words[command.count - 1];
-    bool break_word = complete_is_break(last[0], breaks);
-    if (break_word) {
-        before = last; // the cursor is right after it
-    }
-    char before_end = before[0] ? before[strlen(before) - 1] : '\0';
-    bool redirection = complete_is_break(before[0], breaks) && (before_end == '>' || before_end == '<');
-
-    Candidates* c = arena_malloc(&scratch, 1, Candidates);
-    if (complete_variables(buf, cursor, &command, source, &text_start, c, &scratch)) {
-        word_len = cursor - text_start;
-    }
-    else if (command.count == 1 && !break_word && !command.quote && !strchr(word, '/')) {
-        if (word_len) {
-            source->commands(word, word_len, c, &scratch);
-            complete_programs(word, word_len, c, &scratch);
-        }
-        else {
-            complete_paths(word, word_len, c, &scratch);
-        }
-    }
-    else if (command.count == 1 || redirection || !source->arguments ||
-             !source->arguments(buf, cursor, &command, c, &scratch)) {
-        if (!c->count && !expansion) {
-            complete_paths(word, word_len, c, &scratch);
-            if (complete_wants_dirs(source, &command) && !redirection) {
-                size_t dirs = 0;
-                for (size_t i = 0; i < c->count; ++i) {
-                    if (c->items[i].is_dir) {
-                        c->items[dirs++] = c->items[i];
-                    }
-                }
-                c->count = dirs;
-            }
-        }
+    // the word before the text: the last one when the cursor is right after a > or =
+    Str last = command.words[command.count - 1];
+    bool after_break = complete_is_break(last.value[0], breaks);
+    Str before = after_break ? last : command.count > 1 ? command.words[command.count - 2] : Str_Empty;
+    if (!after_break && before.length && !complete_is_break(before.value[0], breaks)) {
+        before = Str_Empty;
     }
 
-    // names with a newline: escaped, the shell would remove it
-    size_t usable = 0;
-    for (size_t i = 0; i < c->count; ++i) {
-        if (!strchr(c->items[i].value, '\n')) {
-            c->items[usable++] = c->items[i];
-        }
+    Candidates candidates = {0};
+    if (complete_variables(line, command.quote, source, &completion.text_start, &candidates, &scratch)) {
+        completion.text = Str_Get(line.value + completion.text_start);
     }
-    c->count = usable;
-    if (!c->count) {
-        return;
+    else if (command.count == 1 && !after_break && !command.quote && !strchr(completion.text.value, '/')) {
+        complete_command(completion.text, source, &candidates, &scratch);
     }
-
-    qsort(c->items, c->count, sizeof(Candidate), complete_candidate_cmp);
-    size_t unique = 1;
-    for (size_t i = 1; i < c->count; ++i) {
-        if (strcmp(c->items[i].value, c->items[unique - 1].value)) {
-            c->items[unique++] = c->items[i];
-        }
-    }
-    c->count = unique;
-
-    if (c->count == 1) {
-        complete_line_add(lc, buf, text_start, cursor, command.quote, &c->items[0], true);
-        return;
+    else {
+        complete_argument(&completion, &command, source, before, expansion, &candidates, &scratch);
     }
 
-    // what they all start with, if it adds anything
-    size_t common = strlen(c->items[0].value);
-    for (size_t i = 1; i < c->count; ++i) {
-        size_t j = 0;
-        while (j < common && c->items[i].value[j] == c->items[0].value[j]) {
-            ++j;
-        }
-        common = j;
+    complete_sort(&candidates);
+    if (candidates.count > 1) {
+        complete_add_common(&completion, &candidates, lc, scratch);
     }
-    while (common && ((unsigned char)c->items[0].value[common] & 0xC0) == 0x80) { // not a part of a character
-        --common;
-    }
-    if (common > word_len) {
-        Candidate prefix = c->items[0];
-        prefix.value = estrndup(prefix.value, common, &scratch).value;
-        complete_line_add(lc, buf, text_start, cursor, command.quote, &prefix, false);
-    }
-
-    for (size_t i = 0; i < c->count; ++i) {
-        complete_line_add(lc, buf, text_start, cursor, command.quote, &c->items[i], true);
+    for (size_t i = 0; i < candidates.count; ++i) {
+        complete_add(&completion, &candidates.items[i], lc, scratch);
     }
 }

@@ -69,42 +69,42 @@ static bool arena_init(Shell* restrict shell)
 
 static Shell* shell_; // for tab completion
 
-static void complete_name(const char* name, const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+static void complete_name(char* name, Str start, Candidates* restrict c, Arena* restrict a)
 {
-    if (!strncmp(name, start, len)) {
-        complete_candidate_add(c, name, strlen(name), false, a);
+    if (!strncmp(name, start.value, start.length - 1)) {
+        complete_candidate_add(c, (Candidate){.value = Str_Get(name)}, a);
     }
 }
 
-static void complete_commands(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+static void complete_commands(Str start, Candidates* restrict c, Arena* restrict a)
 {
     const char* name;
     for (size_t i = 0; (name = exec_name(shell_, i)); ++i) {
-        complete_name(name, start, len, c, a);
+        complete_name((char*)name, start, c, a);
     }
     for (size_t i = 0; (name = builtins_name(i)); ++i) {
         if (builtins_is(Str_Get((char*)name))) { // not disabled
-            complete_name(name, start, len, c, a);
+            complete_name((char*)name, start, c, a);
         }
     }
     for (size_t i = 0; (name = alias_name(i)); ++i) {
-        complete_name(name, start, len, c, a);
+        complete_name((char*)name, start, c, a);
     }
 }
 
 extern char** environ;
 
-static void complete_variable_names(const char* start, size_t len, Candidates* restrict c, Arena* restrict a)
+static void complete_variable_names(Str start, Candidates* restrict c, Arena* restrict a)
 {
     for (size_t i = 0; i < shell_->vars->table.count; ++i) {
         if (vars_at(shell_->vars, i)->type != V_EMPTY) {
-            complete_name(shell_->vars->table.keys[i].value, start, len, c, a);
+            complete_name(shell_->vars->table.keys[i].value, start, c, a);
         }
     }
     for (char** env = environ; *env; ++env) {
-        const char* end = strchr(*env, '=');
-        if (end && (size_t)(end - *env) >= len && !strncmp(*env, start, len)) {
-            complete_candidate_add(c, *env, (size_t)(end - *env), false, a);
+        size_t len = strcspn(*env, "=");
+        if (len >= start.length - 1 && (*env)[len] && !strncmp(*env, start.value, start.length - 1)) {
+            complete_candidate_add(c, (Candidate){.value = estrndup(*env, len, a)}, a);
         }
     }
 }
@@ -128,31 +128,21 @@ char *hints(const char *buf, const char **ansi1, const char **ansi2)
         return NULL;
     }
 
-    uint8_t ac_matches_count =
-        ac_first((char*)buf, input_->current_autocompletion, input_->autocompletions_tree, *input_->scratch);
-
-    if (!ac_matches_count) {
-        if (input_->current_autocompletion[0] == '\0') {
-            return NULL;
-        }
-        input_->current_autocompletion[0] = '\0';
-        input_->current_autocompletion_len = 0;
+    if (!ac_first(buf, input_->current_autocompletion, input_->autocompletions_tree)) {
         return NULL;
     }
 
-    if (input_->current_autocompletion) {
-        // "\033[2m"
-        *ansi1 = "\033[35m"; /* magenta foreground */
-        *ansi2 = "\033[39m"; /* reset foreground */
-        return input_->current_autocompletion;
-    }
-    return NULL;
+    // "\033[2m"
+    *ansi1 = "\033[35m"; /* magenta foreground */
+    *ansi2 = "\033[39m"; /* reset foreground */
+    return input_->current_autocompletion;
 }
 
 /* Load the history file again after lines were removed from it. It has all commands of this session. */
 static void history_reload()
 {
     bestlineHistoryFree(); // loading an empty file doesn't
+    input_->autocompletions_tree = ac_alloc(arena_); // removed lines aren't suggested, and the others are added again
     bestlineHistoryLoad(conf_->history_file.value);
 }
 
@@ -192,7 +182,7 @@ void history_add(const char* command)
 /* hooks into bestline history loading to populate trie used for autocompletions */
 void ac_add_when_history_expanded(const char *in, int n) {
     assert(n > 0);
-    ac_add((char *)in, (size_t)n, input_->autocompletions_tree, arena_);
+    ac_add(Str((char*)in, (size_t)n), input_->autocompletions_tree, arena_);
 }
 
 /* Join
@@ -1164,7 +1154,7 @@ static int interactive_run(Shell* restrict shell, const Options* restrict option
         }
         shell->history_skip = false;
         if (joinable) {
-            ac_add(history_text, strlen(history_text) + 1, shell->input.autocompletions_tree, &shell->arena);
+            ac_add(Str_Get(history_text), shell->input.autocompletions_tree, &shell->arena);
         }
         shell->input.pos = 0;
         free(shell->input.buffer);

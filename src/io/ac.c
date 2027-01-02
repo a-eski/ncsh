@@ -1,218 +1,206 @@
 /* Copyright ncsh (C) by Alex Eski 2025 */
-/* ac.h: manage autocompletions via a prefix trie for ncsh */
+/* ac.c: manage autocompletions via a prefix trie for ncsh */
 
 #include <assert.h>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "../defines.h" // used for NCSH_MAX_INPUT
 #include "../eskilib/str.h"
 #include "ac.h"
 
-static inline int char_to_index(char character);
-static inline char index_to_char(int index);
-
 Autocompletion_Node* ac_alloc(Arena* restrict arena)
 {
-    Autocompletion_Node* tree = arena_malloc(arena, 1, Autocompletion_Node);
-    tree->is_end_of_a_word = false;
-    return tree;
+    assert(arena);
+    return arena_malloc(arena, 1, Autocompletion_Node);
 }
 
-void ac_add(char* restrict string, size_t length, Autocompletion_Node* restrict tree, Arena* restrict arena)
+/* Adding */
+
+[[nodiscard]]
+static bool ac_has_control_characters(Str string)
 {
-    assert(string && length && tree && arena);
-    if (!string || !length || length > NCSH_MAX_INPUT) {
-        return;
-    }
-
-    for (size_t i = 0; i < length - 1; ++i) { // string.length - 1 because it includes null terminator
-        int index = char_to_index(string[i]);
-        if (index < 0 || index >= NCSH_LETTERS) {
-            continue;
+    for (size_t i = 0; i + 1 < string.length; ++i) {
+        unsigned char c = (unsigned char)string.value[i];
+        if (c < ' ' || c == 127) {
+            return true;
         }
-
-        if (!tree->nodes[index]) {
-            tree->nodes[index] = arena_malloc(arena, 1, Autocompletion_Node);
-            tree->nodes[index]->is_end_of_a_word = false;
-            tree->nodes[index]->weight = 1;
-            tree = tree->nodes[index];
-            continue;
-        }
-
-#ifdef  NCSH_AC_CHARACTER_WEIGHTING
-        ++tree->nodes[index]->weight;
-#endif  /* AC_CHARACTER_WEIGHTING */
-        tree = tree->nodes[index];
     }
-
-    ++tree->weight;
-    tree->is_end_of_a_word = true;
+    return false;
 }
 
-void ac_add_multiple(Str* restrict strings, int count, Autocompletion_Node* restrict tree, Arena* restrict arena)
+static void ac_weight_increase(Autocompletion_Node* restrict node)
 {
-    assert(strings && tree && arena);
-    if (count <= 0) {
-        return;
-    }
-
-    for (int i = 0; i < count; ++i) {
-        ac_add(strings[i].value, strings[i].length, tree, arena);
+    if (node->weight < UINT16_MAX) {
+        ++node->weight;
     }
 }
 
-/* ac_find
- * char* p: the prefix, Autocompletion_Node* restrict t: the trie
- * Walk the trie to find the prefix. Return null if prefix not found.
+/* ac_child_add
+ * Returns: the child of node for the letter, a new one when there wasn't one
  */
-Autocompletion_Node* ac_find(char* restrict p, Autocompletion_Node* restrict t)
+[[nodiscard]]
+static Autocompletion_Node* ac_child_add(Autocompletion_Node* restrict node, char letter, Arena* restrict arena)
 {
-    while (p && *p) {
-        if (!t)
-            return NULL;
-
-        // only printable ascii is in the trie (ac_add skips everything else), no match for anything else like utf-8
-        int index = char_to_index(*p);
-        if (index < 0 || index >= NCSH_LETTERS)
-            return NULL;
-
-        t = t->nodes[index];
-        ++p;
+    Autocompletion_Node** link = &node->children;
+    while (*link && (unsigned char)(*link)->letter < (unsigned char)letter) {
+        link = &(*link)->next;
     }
 
-    return t;
+    if (!*link || (*link)->letter != letter) {
+        Autocompletion_Node* child = arena_malloc(arena, 1, Autocompletion_Node);
+        *child = (Autocompletion_Node){.letter = letter, .weight = 1, .next = *link};
+        *link = child;
+        return child;
+    }
+
+#ifdef NCSH_AC_CHARACTER_WEIGHTING
+    ac_weight_increase(*link);
+#endif /* NCSH_AC_CHARACTER_WEIGHTING */
+    return *link;
 }
 
-// static slightly improved performance in benchmarks
-static size_t ac_str_pos;
-static uint8_t ac_match_pos;
-
-// not using static slightly improved performance in benchmarks
-char ac_buffer[NCSH_MAX_INPUT];
-size_t ac_buffer_len;
-
-void ac_match(Autocompletion* restrict matches, Autocompletion_Node* restrict tree, Arena* restrict scratch)
+/* ac_best_update
+ * A node changed: its weight, or what's in child, the one of its children that was changed.
+ */
+static void ac_best_update(Autocompletion_Node* restrict node, const Autocompletion_Node* restrict child)
 {
-    if (!tree || ac_match_pos + 1 >= NCSH_MAX_AUTOCOMPLETION_MATCHES) {
+    if (node->is_end_of_a_word && node->weight > node->best) {
+        node->best = node->weight;
+    }
+    if (child && child->best > node->best) {
+        node->best = child->best;
+    }
+}
+
+void ac_add(Str string, Autocompletion_Node* restrict tree, Arena* restrict arena)
+{
+    assert(string.value); assert(string.length); assert(tree); assert(arena);
+    if (!string.value || string.length < 2 || string.length > NCSH_MAX_INPUT || ac_has_control_characters(string)) {
         return;
     }
 
-    if (tree->is_end_of_a_word && *ac_buffer) {
-        matches[ac_match_pos].value = estrndup(ac_buffer, ac_buffer_len, scratch).value;
-        matches[ac_match_pos].weight = tree->weight;
-        ++ac_match_pos;
+    Autocompletion_Node* path[NCSH_MAX_INPUT]; // the nodes of the word, after the root
+    path[0] = tree;
+    size_t n = string.length - 1; // it includes the null terminator
+    for (size_t i = 0; i < n; ++i) {
+        path[i + 1] = ac_child_add(path[i], string.value[i], arena);
     }
 
-    for (size_t i = 0; i < NCSH_LETTERS; ++i) {
-        if (!tree->nodes[i]) {
-            continue;
-        }
+    ac_weight_increase(path[n]);
+    path[n]->is_end_of_a_word = true;
 
-        ac_buffer[ac_buffer_len] = index_to_char(i);
-        ++ac_buffer_len;
+    ac_best_update(path[n], NULL);
+    for (size_t i = n; i > 0; --i) {
+        ac_best_update(path[i - 1], path[i]);
+    }
+}
 
-        ac_match(matches, tree->nodes[i], scratch);
+void ac_add_multiple(const Str* restrict strings, size_t count, Autocompletion_Node* restrict tree,
+                     Arena* restrict arena)
+{
+    assert(strings); assert(tree); assert(arena);
 
-        if (ac_match_pos + 1 >= NCSH_MAX_AUTOCOMPLETION_MATCHES) {
+    for (size_t i = 0; i < count; ++i) {
+        ac_add(strings[i], tree, arena);
+    }
+}
+
+/* Searching */
+
+Autocompletion_Node* ac_child(const Autocompletion_Node* restrict node, char letter)
+{
+    assert(node);
+
+    Autocompletion_Node* child = node->children;
+    while (child && child->letter != letter) {
+        child = child->next;
+    }
+    return child;
+}
+
+Autocompletion_Node* ac_find(const char* restrict prefix, Autocompletion_Node* restrict tree)
+{
+    assert(prefix); assert(tree);
+
+    Autocompletion_Node* node = tree;
+    for (; *prefix && node; ++prefix) {
+        node = ac_child(node, *prefix);
+    }
+    return node;
+}
+
+typedef struct {
+    Autocompletion* matches;
+    size_t count;
+    char text[NCSH_MAX_INPUT]; // the letters from where the search started to the current node
+    size_t text_len;
+    Arena* arena;
+} Autocompletion_Search;
+
+static void ac_matches_add(const Autocompletion_Node* restrict node, Autocompletion_Search* restrict search)
+{
+    for (const Autocompletion_Node* child = node->children; child; child = child->next) {
+        if (search->count == NCSH_MAX_AUTOCOMPLETION_MATCHES) {
             return;
         }
 
-        if (matches[ac_match_pos].value) {
-            ++ac_match_pos;
+        search->text[search->text_len++] = child->letter;
+        if (child->is_end_of_a_word) {
+            search->matches[search->count++] = (Autocompletion){
+                .weight = child->weight, .value = estrndup(search->text, search->text_len, search->arena)};
         }
-
-        --ac_buffer_len;
+        ac_matches_add(child, search);
+        --search->text_len;
     }
 }
 
-uint8_t ac_matches(Autocompletion* restrict matches, Autocompletion_Node* restrict prefix, Arena* restrict scratch)
+size_t ac_get(const char* restrict search, Autocompletion* restrict matches, Autocompletion_Node* restrict tree,
+              Arena* restrict arena)
 {
-    ac_str_pos = 0;
-    ac_match_pos = 0;
-    ac_buffer[0] = '\0';
-    ac_buffer_len = 0;
+    assert(search); assert(matches); assert(tree); assert(arena);
 
-    ac_match(matches, prefix, scratch);
+    const Autocompletion_Node* prefix = ac_find(search, tree);
+    if (!prefix) {
+        return 0;
+    }
 
-    return ac_match_pos;
+    Autocompletion_Search state = {.matches = matches, .arena = arena};
+    ac_matches_add(prefix, &state);
+    return state.count;
 }
 
-uint8_t ac_get(char* restrict search, Autocompletion* restrict matches, Autocompletion_Node* restrict tree, Arena scratch)
+bool ac_first(const char* restrict search, char* restrict match, Autocompletion_Node* restrict tree)
 {
-    assert(search);
+    assert(search); assert(match); assert(tree);
 
-    Autocompletion_Node* prefix = ac_find(search, tree);
-    if (!prefix)
-        return 0;
+    match[0] = '\0';
+    const Autocompletion_Node* node = ac_find(search, tree);
+    if (!node) {
+        return false;
+    }
 
-    uint8_t match_count = ac_matches(matches, prefix, &scratch);
-    if (!match_count)
-        return 0;
+    uint16_t best = 0; // without the weight of search itself
+    for (const Autocompletion_Node* child = node->children; child; child = child->next) {
+        best = child->best > best ? child->best : best;
+    }
+    if (!best) {
+        return false;
+    }
 
-    return match_count;
-}
-
-uint8_t ac_first(char* restrict search, char* restrict match, Autocompletion_Node* restrict tree, Arena scratch)
-{
-    assert(search);
-
-    Autocompletion_Node* prefix = ac_find(search, tree);
-    if (!prefix)
-        return 0;
-
-    Autocompletion matches[NCSH_MAX_AUTOCOMPLETION_MATCHES] = {0};
-    uint8_t match_count = ac_matches(matches, prefix, &scratch);
-    if (!match_count)
-        return 0;
-
-    Autocompletion potential_match = matches[0];
-    for (uint8_t i = 1; i < match_count; ++i) {
-        if (matches[i].weight > potential_match.weight) {
-            potential_match = matches[i];
+    // best of a node is the weight of its own word or best of one of its children: follow it to the word
+    size_t n = 0;
+    do {
+        node = node->children;
+        while (node->best != best) {
+            node = node->next;
         }
+        match[n++] = node->letter;
+    } while (!node->is_end_of_a_word || node->weight != best);
+    match[n] = '\0';
+
+    if (((unsigned char)match[0] & 0xC0) == 0x80) { // the rest of a utf-8 character that search has the start of
+        match[0] = '\0';
+        return false;
     }
-
-    memcpy(match, potential_match.value, NCSH_MAX_INPUT);
-
-    return 1;
-}
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-static Autocompletion_Node* dumpdot_node_root;
-void ac_dump_dot(FILE *sink, Autocompletion_Node *root)
-{
-    size_t index = root - dumpdot_node_root;
-    for (size_t i = 0; i < NCSH_LETTERS; ++i) {
-        if (root->nodes[i] != NULL) {
-            size_t child_index = root->nodes[i] - dumpdot_node_root;
-            fprintf(sink, "    Node_%zu [label=\"%c\"]\n", child_index, index_to_char(i));
-            fprintf(sink, "    Node_%zu -> Node_%zu [label=\"%c\"]\n", index, child_index, index_to_char(i));
-            ac_dump_dot(sink, root->nodes[i]);
-        }
-    }
-}
-#pragma GCC diagnostic pop
-
-void ac_export_dot(Autocompletion_Node* restrict tree, char* restrict file_path)
-{
-    FILE* file = fopen(file_path, "w");
-    if (!file || ferror(file)) {
-        perror("Could not open file");
-        return;
-    }
-
-    dumpdot_node_root = tree;
-    printf("[INFO] Starting export of dot file to %s\n", file_path);
-
-    fprintf(file, "digraph Trie {\n");
-    ac_dump_dot(file, tree);
-    fprintf(file, "}\n");
-
-    printf("[INFO] Finished export of dot file to %s\n", file_path);
-
-    fclose(file);
+    return true;
 }

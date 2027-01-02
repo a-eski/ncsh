@@ -35,7 +35,7 @@ int LLVMFuzzerInitialize(int* argc, char*** argv)
     ac_tree = ac_alloc(&shell.arena);
     const char* history[] = {"git status", "git commit -m 'message'", "ls -la", "cd ~/projects", "echo \"$HOME\""};
     for (size_t i = 0; i < sizeof(history) / sizeof(history[0]); ++i) {
-        ac_add((char*)history[i], strlen(history[i]) + 1, ac_tree, &shell.arena);
+        ac_add(Str_Get((char*)history[i]), ac_tree, &shell.arena);
     }
     setenv("NCSH_BASH_CMDS", "fuzz_function\nfuzz_alias\ncd\necho", 1);
 

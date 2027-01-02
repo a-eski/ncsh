@@ -44,6 +44,7 @@
 #include "io/bestline.c"
 #include "io/ac.c"
 #include "io/complete.c"
+#include "io/complete_programs.c"
 #include "io/history.c"
 #include "io/prompt.c"
 

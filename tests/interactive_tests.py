@@ -538,12 +538,51 @@ def completion_tests():
         check("complete in a directory", tab("echo ~/only/ins", b"; echo x"), "/only/inside\nx\n")
         check("complete after a redirection", tab("echo to_file >unique_f", b"; cat unique_file"), "\nto_file\n")
         check("complete a directory for cd", tab("cd unique_", b"; pwd; cd"), "/unique_dir\n")
+        for name in "it's", 'say "$hi"':
+            open(os.path.join(home, name), "w").close()
+        check("complete a quote in quotes", tab("echo 'it"), "\nit's\n")
+        check("complete a $ in quotes", tab('echo "say'), '\nsay "$hi"\n')
         check("complete a variable", tab("echo $MY_SH"), "\nshell\n")
         check("complete an exported variable", tab("echo $MY_EX"), "\nexported\n")
         check("complete a variable in braces", tab("echo ${MY_SH", b"x"), "\nshellx\n")
         check("complete a variable in quotes", tab('echo "a $MY_SH', b'"'), "\na shell\n")
         check("complete nothing", tab("echo zzz_nothing"), "\nzzz_nothing\n")
         check("complete the middle of a line", tab("echo unique_f end" + "\x1b[D" * 4, b"X"), "\nunique_file X end\n")
+    finally:
+        sh.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def autocompletion_tests():
+    """The text shown after the cursor: the command of the history that's used most, end accepts it."""
+    home = tempfile.mkdtemp(prefix="ncsh-autocompletion-")
+    path = os.path.join(home, ".config", "ncsh", "ncsh_history")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(f"echo a{i:02}\n" for i in range(60))
+        f.write("echo most used\necho most used\nprintf 'café %s' latte\nprintf 'a\tb'\nprint_secret\n")
+        # as large as the file can be, all different
+        digits = "".join(f"{i * 7919 % 100003:05}" for i in range(100))
+        f.writelines(f"true {i:04} {digits[i % 50:]}\n" for i in range(950))
+    sh = Shell(home)
+
+    def accept(line):
+        sh.drain()
+        os.write(sh.fd, line.encode())
+        time.sleep(0.1)
+        os.write(sh.fd, END)
+        out = sh.send("", timeout=2)
+        return out[out.find("\n"):]
+
+    try:
+        check("the most used command is suggested", accept("echo "), "\nmost used\n")
+        check("a command with utf-8 is suggested", accept("printf 'c"), "\ncafé latte")
+        check("a command with a tab isn't suggested", accept("printf 'a"), absent=("ab",))
+        sh.key(3)  # the quote that's still open
+        sh.send("history rm print_secret")
+        sh.drain()
+        check("a removed command isn't suggested", accept("print_s"), "print_s", absent=("print_secret",))
+        check("the others still are", accept("echo m"), "\nmost used\n")
     finally:
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
@@ -912,8 +951,8 @@ def main():
         sh.close()
         shutil.rmtree(home, ignore_errors=True)
     with ThreadPoolExecutor(4) as pool:  # they spend their time waiting
-        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, list_tests, tab_tests,
-                                               terminal_tests, job_tests, login_tests,
+        for result in [pool.submit(t) for t in (history_tests, editor_tests, completion_tests, autocompletion_tests,
+                                               list_tests, tab_tests, terminal_tests, job_tests, login_tests,
                                                shell_tests)]:
             result.result()
     ctrl_c_tests()

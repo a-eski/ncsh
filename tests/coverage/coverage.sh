@@ -18,7 +18,7 @@ python3 tests/interactive_tests.py ./bin/ncsh | tail -1
 echo "== unit"
 objs=$(ls obj/*.o | grep -v '/main\.o$')
 for t in interpreter/lex interpreter/parse interpreter/script interpreter/arith interpreter/exec interpreter/jobs interpreter/scan interpreter/more vars alias conf env hash \
-         io/ac eskilib/str arena z/z; do
+         io/ac io/complete eskilib/str arena z/z; do
     name=$(basename "$t")
     # shellcheck disable=SC2086
     cc $COV -DTTY_USE_NEWLINE_FB "tests/${t}_tests.c" tests/coverage/globals.c $objs -o "bin/${name}_tests_cov"
