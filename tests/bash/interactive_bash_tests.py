@@ -430,12 +430,19 @@ def completion(sh, home):
     check("no processes are left", os.popen(f"pgrep -s {os.getsid(sh.pid)} -xc bash").read(), "2\n")
 
 
+def z_database(sh, _):
+    """NCSH_Z_MAX doesn't have to be exported."""
+    sh.output("NCSH_Z_MAX=2; set -u")
+    check("NCSH_Z_MAX", sh.output("z add /a; z add /b; z add /c; z count"), "currently: 2")
+    check("without NCSH_Z_MAX", sh.output("unset NCSH_Z_MAX; z add /d; z count"), "currently: 3")
+
+
 def main():
     warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: the child only calls exec
     tests = [(editor, ""), (history, "HISTCONTROL=ignorespace"), (prompt_status, ""), (int_trap, ""),
              (background_jobs, ""), (finished_jobs, ""), (waited_jobs, ""), (last_argument, ""),
              (finished_jobs, "PROMPT_COMMAND='/bin/true; /bin/sleep 0.05'"), (last_argument, "PROMPT_COMMAND='true pc'"),
-             (waited_jobs, "PROMPT_COMMAND='true'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""),
+             (waited_jobs, "PROMPT_COMMAND='true'"), (syntax_errors, ""), (completion, COMPLETIONS), (completion_list, ""), (tab, ""), (z_database, ""),
              (prompt_status, "PROMPT_COMMAND='true'")]
     only = sys.argv[2:]
     with ThreadPoolExecutor(len(tests)) as pool:  # they spend their time waiting

@@ -558,6 +558,8 @@ def terminal_tests():
         check("z updates PWD and OLDPWD", sh.send("cd from; z ../to; echo \"${PWD##*/} ${OLDPWD##*/}\"; cd .."), "to from")
         check("z fails like cd does", sh.send("z zzz_no_such_dir; echo \"status $?\""), "status 1")
         check("z status", sh.send("z from; echo \"status $?\"; cd .."), "status 0")
+        check("NCSH_Z_MAX", sh.send("NCSH_Z_MAX=3; z add /a; z add /b; z add /c; z add /d; z count"), "currently: 3")
+        check("NCSH_Z_MAX can change", sh.send("NCSH_Z_MAX=300; z add /e; z count"), "currently: 4")
         check("a builtin that can't write keeps the shell", sh.send("help > /dev/full; echo still $?"), "still 1")
 
         def typed_to(line, keys):

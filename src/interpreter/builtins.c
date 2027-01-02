@@ -234,7 +234,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
         // z rm/remove
         else if (estrcmp(*args, Str_Lit(Z_RM)) ||
                 estrcmp(*args, Str_Lit(Z_REMOVE))) {
-            if (z_remove(&args[1], z_db) != Z_SUCCESS) {
+            if (z_remove(&args[1], z_db, arena) != Z_SUCCESS) {
                 return EXIT_FAILURE_CONTINUE;
             }
 
@@ -1323,6 +1323,7 @@ bool builtins_run(Str* restrict argv, size_t argc, Shell* restrict shell, Arena*
         }
         char old[PATH_MAX];
         bool has_old = getcwd(old, sizeof(old)) != NULL;
+        z_max_set(vars_str(shell->vars, Str_Lit("NCSH_Z_MAX")), &shell->z_db);
         *status = builtins_z(&shell->z_db, argv, &shell->arena, scratch);
         if (has_old) {
             cwd_changed(old);

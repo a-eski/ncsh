@@ -41,8 +41,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size)
 
     z_add(&path, &db, &arena);
     z_add(&path, &db, &arena); // existing entry
-    z_remove(&path, &db);
-    z_remove(&path, &db); // missing entry
+    z_remove(&path, &db, &arena);
+    z_remove(&path, &db, &arena); // missing entry
 
     ARENA_TEST_TEARDOWN;
     return 0;

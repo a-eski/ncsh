@@ -105,6 +105,14 @@
 
 
 
+/********* z Settings *********/
+/* NCSH_Z_MAX: the number of directories the z database keeps, when the variable NCSH_Z_MAX isn't set in ncshrc. */
+#ifndef NCSH_Z_MAX
+#    define NCSH_Z_MAX 200
+#endif // !NCSH_Z_MAX
+
+
+
 /* NCSH_MAX_INPUT Macro constant
  * The max input for reading in a line. Relevant to ncsh_readline when processing user input.
  */

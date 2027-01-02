@@ -32,7 +32,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -171,18 +170,6 @@ static int nb_z(int argc, char** argv, char** envp)
         return NB_EXIT_ERROR;
     }
 
-    // serialize access to the z database between shells
-    char lock_file[PATH_MAX];
-    int lock_len = snprintf(lock_file, sizeof(lock_file), "%s/z.lock", shell.config.location.value);
-    int lock_fd = -1;
-    if (lock_len > 0 && (size_t)lock_len < sizeof(lock_file)) {
-        lock_fd = open(lock_file, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (lock_fd >= 0) {
-            while (flock(lock_fd, LOCK_EX) == -1 && errno == EINTR) {
-            }
-        }
-    }
-
     // a missing or empty database is normal for a new user, don't print z's messages about creating it on every call.
     // (path is built the same way as z_database_file_set)
     char db_file[PATH_MAX];
@@ -214,6 +201,9 @@ static int nb_z(int argc, char** argv, char** envp)
         return NB_EXIT_ERROR;
     }
 
+    char* max = getenv("NCSH_Z_MAX");
+    z_max_set(max ? Str_Get(max) : Str_Empty, &db);
+
     int rv = NB_EXIT_OK;
     Str arg0 = argc > 0 ? Str_Get(argv[0]) : Str_Empty;
 
@@ -229,7 +219,7 @@ static int nb_z(int argc, char** argv, char** envp)
     }
     else if (argc == 2 && (!strcmp(argv[0], "rm") || !strcmp(argv[0], "remove"))) {
         Str path = Str_Get(argv[1]);
-        rv = z_remove(&path, &db) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
+        rv = z_remove(&path, &db, &shell.arena) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
     }
     else if (argc <= 1) {
         char cwd[PATH_MAX] = {0};
@@ -254,13 +244,10 @@ static int nb_z(int argc, char** argv, char** envp)
         rv = NB_EXIT_ERROR;
     }
 
-    if (z_exit(&db) != Z_SUCCESS) {
+    if (z_exit(&db, shell.arena) != Z_SUCCESS) {
         rv = NB_EXIT_ERROR;
     }
 
-    if (lock_fd >= 0) {
-        close(lock_fd);
-    }
     close(result_fd);
     return rv;
 }

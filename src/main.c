@@ -677,7 +677,7 @@ static void cleanup(Shell* restrict shell)
         free(shell->input.buffer);
     }
     if (shell->z_db.database_file) {
-        z_exit(&shell->z_db);
+        z_exit(&shell->z_db, shell->arena);
     }
     vars_free(shell);
     env_free(shell);

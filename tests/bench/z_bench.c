@@ -36,6 +36,7 @@ static void z_bench_fill(z_Database* restrict db, Arena* restrict arena)
     static const char* const subs[] = {"", "/src", "/tests/acceptance", "/src/interpreter/generated", "/docs"};
 
     time_t now = time(NULL);
+    db->dirs = arena_malloc(arena, Z_BENCH_ENTRIES, z_Directory);
     for (size_t i = 0; i < Z_BENCH_ENTRIES; ++i) {
         char path[256];
         snprintf(path, sizeof(path), "%s/%s%zu%s", roots[i % 4], names[i % 7], i / 20, subs[i % 5]);
@@ -64,13 +65,13 @@ static void z_bench_file(z_Database* restrict db, Arena arena)
     double start = now_ns();
     for (int i = 0; i < runs; ++i) {
         db->dirty = true;
-        z_exit(db);
+        z_exit(db, arena);
     }
     printf("%-29s %10.0f ns\n", "exit", (now_ns() - start) / runs);
 
     start = now_ns();
     for (int i = 0; i < runs; ++i) {
-        z_exit(db);
+        z_exit(db, arena);
     }
     printf("%-29s %10.0f ns\n", "exit, nothing changed", (now_ns() - start) / runs);
 

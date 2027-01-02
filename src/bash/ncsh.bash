@@ -7,6 +7,7 @@
 #     NCSH_BASH_NO_READLINE=1  only add z, keep bash's own line editor.
 # At runtime:
 #     NCSH_TAB=accept          a single tab accepts ghost text like the right arrow, two complete.
+#     NCSH_Z_MAX=1000          the number of directories the z database keeps, 200 by default.
 #     NCSH_BASH_DISABLE=1      switch back to bash's own line editor (unset it to switch back to ncsh's).
 #
 # How it works: bash's line editor (readline) can't draw ghost text, so instead of letting bash read commands, a
@@ -19,12 +20,12 @@
 z() {
     case ${1-} in
         print|count|add|rm|remove)
-            command "$__ncsh_bash_bin" z "$@"
+            NCSH_Z_MAX=${NCSH_Z_MAX-} command "$__ncsh_bash_bin" z "$@"
             return
             ;;
     esac
     local __ncsh_bash_dir
-    __ncsh_bash_dir=$(command "$__ncsh_bash_bin" z "$@") || return
+    __ncsh_bash_dir=$(NCSH_Z_MAX=${NCSH_Z_MAX-} command "$__ncsh_bash_bin" z "$@") || return
     [[ -n $__ncsh_bash_dir ]] && CDPATH= builtin cd -- "$__ncsh_bash_dir"
 }
 

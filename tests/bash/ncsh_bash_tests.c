@@ -628,6 +628,27 @@ void z_add_rm_print_count_test(void)
     eassert(run_subcommand(nb_z, 2, (char*[]){"remove", added, NULL}, out, sizeof(out)) == NB_EXIT_EOF);
 }
 
+static size_t z_saved_count(void)
+{
+    z_Database db = {0};
+    return z_init(&shell.config.location, &db, &shell.arena) == Z_SUCCESS ? db.count : 0;
+}
+
+void z_max_test(void)
+{
+    char out[PATH_MAX];
+    size_t count = z_saved_count();
+    eassert(count);
+    char max[32];
+    snprintf(max, sizeof(max), "%zu", count + 1);
+    setenv("NCSH_Z_MAX", max, 1);
+    int first = run_subcommand(nb_z, 2, (char*[]){"add", "/max/1", NULL}, out, sizeof(out));
+    int second = run_subcommand(nb_z, 2, (char*[]){"add", "/max/2", NULL}, out, sizeof(out));
+    unsetenv("NCSH_Z_MAX");
+    eassert(first == NB_EXIT_OK && second == NB_EXIT_OK);
+    eassert(z_saved_count() == count + 1);
+}
+
 void z_bad_args_test(void)
 {
     char out[PATH_MAX];
@@ -779,6 +800,7 @@ int main(void)
     etest_run(z_no_match_test);
     etest_run(z_no_args_goes_home_test);
     etest_run(z_add_rm_print_count_test);
+    etest_run(z_max_test);
     etest_run(z_bad_args_test);
     etest_run(history_subcommand_test);
 

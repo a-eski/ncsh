@@ -1,7 +1,7 @@
 /* Copyright z (C) by Alex Eski 2024 */
 
 #ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE // realpath
+#define _DEFAULT_SOURCE // realpath, flock
 #endif                  /* ifndef _DEFAULT_SOURCE */
 
 #include <assert.h>
@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -114,23 +115,93 @@ static z_Directory* z_entry_find(Str path, z_Database* restrict db)
 static void z_entry_visit(z_Directory* restrict dir, z_Database* restrict db)
 {
     ++dir->rank;
+    ++dir->visits;
     dir->last_accessed = time(NULL);
     db->dirty = true;
 }
 
+/* z_frecency
+ * How often and how recently the directory was visited.
+ */
 [[nodiscard]]
-static enum z_Result z_entry_add(Str path, z_Database* restrict db, Arena* restrict arena)
+static double z_frecency(const z_Directory* restrict directory, time_t now)
 {
-    assert(path.value); assert(path.length > 1); assert(!path.value[path.length - 1]);
+    time_t duration = now - directory->last_accessed;
 
-    if (db->count >= Z_DATABASE_IN_MEMORY_LIMIT) {
-        return Z_HIT_MEMORY_LIMIT;
+    if (duration < Z_HOUR) {
+        return directory->rank * 4.0;
     }
+    else if (duration < Z_DAY) {
+        return directory->rank * 2.0;
+    }
+    else if (duration < Z_WEEK) {
+        return directory->rank * 0.5;
+    }
+    else {
+        return directory->rank * 0.25;
+    }
+}
 
-    db->dirs[db->count++] =
-        (z_Directory){.rank = 1, .last_accessed = time(NULL), .path = *estrdup(&path, arena)};
+[[nodiscard]]
+static z_Directory* z_entry_lowest(z_Database* restrict db)
+{
+    assert(db->count);
+
+    time_t now = time(NULL);
+    z_Directory* lowest = db->dirs;
+    double lowest_score = z_frecency(lowest, now);
+    for (size_t i = 1; i < db->count; ++i) {
+        double score = z_frecency(db->dirs + i, now);
+        if (score < lowest_score) {
+            lowest = db->dirs + i;
+            lowest_score = score;
+        }
+    }
+    return lowest;
+}
+
+static void z_entry_append(z_Directory entry, z_Database* restrict db, Arena* restrict arena)
+{
+    if (!db->capacity) {
+        db->capacity = 64;
+        db->dirs = arena_malloc(arena, db->capacity, z_Directory);
+    }
+    else if (db->count == db->capacity) {
+        db->dirs = arena_realloc(arena, db->capacity * 2, z_Directory, db->dirs, db->capacity);
+        db->capacity *= 2;
+    }
+    db->dirs[db->count++] = entry;
+}
+
+/* z_entry_add
+ * Add a copy of entry. It replaces the one with the lowest score when the database is full: only ever that one, a
+ * database that another shell with a larger NCSH_Z_MAX saved keeps its size.
+ */
+static void z_entry_add(z_Directory entry, z_Database* restrict db, Arena* restrict arena)
+{
+    assert(entry.path.value); assert(entry.path.length > 1); assert(!entry.path.value[entry.path.length - 1]);
+
+    entry.path = *estrdup(&entry.path, arena);
+    if (db->count >= (db->max ? db->max : NCSH_Z_MAX)) {
+        *z_entry_lowest(db) = entry;
+    }
+    else {
+        z_entry_append(entry, db, arena);
+    }
     db->dirty = true;
-    return Z_SUCCESS;
+}
+
+[[nodiscard]]
+static z_Directory z_entry_new(Str path)
+{
+    return (z_Directory){.rank = 1, .visits = 1, .last_accessed = time(NULL), .path = path};
+}
+
+static void z_entry_remove(z_Directory* restrict dir, z_Database* restrict db)
+{
+    size_t after = --db->count - (size_t)(dir - db->dirs);
+    memmove(dir, dir + 1, after * sizeof(*dir));
+    db->dirty = true;
 }
 
 /* Matching */
@@ -138,21 +209,7 @@ static enum z_Result z_entry_add(Str path, z_Database* restrict db, Arena* restr
 double z_score(z_Directory* restrict directory, int fzf_score, time_t now)
 {
     assert(directory); assert(fzf_score > 0);
-
-    time_t duration = now - directory->last_accessed;
-
-    if (duration < Z_HOUR) {
-        return (directory->rank * 4.0) + fzf_score;
-    }
-    else if (duration < Z_DAY) {
-        return (directory->rank * 2.0) + fzf_score;
-    }
-    else if (duration < Z_WEEK) {
-        return (directory->rank * 0.5) + fzf_score;
-    }
-    else {
-        return (directory->rank * 0.25) + fzf_score;
-    }
+    return z_frecency(directory, now) + fzf_score;
 }
 
 z_Directory* z_match_find(Str* restrict target, char* restrict cwd, size_t cwd_length, z_Database* restrict db,
@@ -283,13 +340,33 @@ static bool z_entry_read(z_Directory* restrict dir, FILE* restrict file, Arena* 
 #define Z_OPENING_DB_MESSAGE "z: z database file could not be found or opened"
 #define Z_CREATING_DB_FILE_MESSAGE "z: trying to create z database file."
 #define Z_CREATED_DB_FILE "z: created z database file."
-#define Z_NO_COUNT_HEADER                                                                                              \
-    "z: couldn't find number of entries header while trying to read z database file. File is corrupted."
+
+/* z_entries_read
+ * Returns: false when the file is corrupted. db has the entries before that.
+ */
+[[nodiscard]]
+static bool z_entries_read(z_Database* restrict db, FILE* restrict file, Arena* restrict arena)
+{
+    uint32_t count = 0;
+    size_t header_n = fread(&count, 1, sizeof(count), file);
+    if (!header_n && !ferror(file)) { // a new database, created by a shell that hasn't saved any directories yet
+        return true;
+    }
+    if (header_n != sizeof(count)) {
+        return false;
+    }
+
+    z_Directory entry;
+    while (db->count < count && db->count < Z_MAX_LIMIT && z_entry_read(&entry, file, arena)) {
+        z_entry_append(entry, db, arena);
+    }
+    return db->count == count;
+}
 
 static void z_database_file_create(const char* restrict database_file)
 {
     tty_fputs(Z_CREATING_DB_FILE_MESSAGE, stderr);
-    FILE* file = fopen(database_file, "wb");
+    FILE* file = fopen(database_file, "ab"); // not w: another shell could have saved its database by now
     if (!file) {
         tty_perror("z: error creating z database file");
         return;
@@ -315,25 +392,68 @@ static void z_read(z_Database* restrict db, Arena* restrict arena)
         return;
     }
 
-    uint32_t count = 0;
-    size_t header_n = fread(&count, 1, sizeof(count), file);
-    if (header_n != sizeof(count)) {
-        // an empty file is a new database, created above by a shell that hasn't saved any directories yet
-        if (header_n || ferror(file)) {
-            tty_fputs(Z_NO_COUNT_HEADER, stderr);
-        }
-        fclose(file);
-        return;
-    }
-
-    while (db->count < count && db->count < Z_DATABASE_IN_MEMORY_LIMIT &&
-           z_entry_read(db->dirs + db->count, file, arena)) {
-        ++db->count;
+    if (!z_entries_read(db, file, arena)) {
+        tty_fprintln(stderr, "z: z database file is corrupted, only %zu entries could be read.", db->count);
     }
     fclose(file);
+}
 
-    if (db->count != count) {
-        tty_fprintln(stderr, "z: z database file is corrupted, read %zu of %u entries.", db->count, count);
+/* Saving: the changes of this shell are merged with the file, which other shells save theirs to as well. */
+
+/* z_database_lock
+ * Open the database file, locked until it's closed. Saving replaces the file: if that happened while waiting for the
+ * lock, it's the lock of a file that isn't the database anymore.
+ * Returns: NULL when it can't be opened.
+ */
+[[nodiscard]]
+static FILE* z_database_lock(const char* restrict database_file)
+{
+    for (;;) {
+        FILE* file = fopen(database_file, "rb");
+        if (!file) {
+            return NULL;
+        }
+
+        int rv;
+        while ((rv = flock(fileno(file), LOCK_EX)) == -1 && errno == EINTR) {
+        }
+        struct stat opened;
+        struct stat current;
+        if (rv == -1 || fstat(fileno(file), &opened) == -1 || stat(database_file, &current) == -1 ||
+            (opened.st_ino == current.st_ino && opened.st_dev == current.st_dev)) {
+            return file; // also without a lock, not every file system has them
+        }
+        fclose(file);
+    }
+}
+
+/* z_merge
+ * Make the changes of db to saved, what's in the database file.
+ */
+static void z_merge(const z_Database* restrict db, z_Database* restrict saved, Arena* restrict arena)
+{
+    for (size_t i = 0; db->removed && i < db->removed->n; ++i) {
+        z_Directory* dir = z_entry_find(db->removed->strs[i], saved);
+        if (dir) {
+            z_entry_remove(dir, saved);
+        }
+    }
+
+    for (size_t i = 0; i < db->count; ++i) {
+        const z_Directory* changed = db->dirs + i;
+        if (changed->visits <= 0) { // one that isn't in saved was removed by another shell
+            continue;
+        }
+
+        z_Directory* dir = z_entry_find(changed->path, saved);
+        if (!dir) {
+            z_entry_add(*changed, saved, arena);
+            continue;
+        }
+        dir->rank += changed->visits;
+        if (dir->last_accessed < changed->last_accessed) {
+            dir->last_accessed = changed->last_accessed;
+        }
     }
 }
 
@@ -373,7 +493,18 @@ enum z_Result z_init(Str* restrict config_file, z_Database* restrict db, Arena* 
     return Z_SUCCESS;
 }
 
-enum z_Result z_exit(z_Database* restrict db)
+void z_max_set(Str value, z_Database* restrict db)
+{
+    assert(db);
+
+    int max = value.value && estrisnum(value) ? estrtonum(value).value.i : 0;
+    db->max = max > 0 ? (size_t)max : NCSH_Z_MAX;
+    if (db->max > Z_MAX_LIMIT) {
+        db->max = Z_MAX_LIMIT;
+    }
+}
+
+enum z_Result z_exit(z_Database* restrict db, Arena scratch)
 {
     assert(db);
     if (!db || !db->database_file) {
@@ -383,9 +514,27 @@ enum z_Result z_exit(z_Database* restrict db)
         return Z_SUCCESS;
     }
 
-    enum z_Result result = z_write(db);
-    db->dirty = result != Z_SUCCESS;
-    return result;
+    FILE* locked = z_database_lock(db->database_file);
+    z_Database saved = {.max = db->max, .database_file = db->database_file};
+    bool has_saved = locked && z_entries_read(&saved, locked, &scratch);
+    if (has_saved) {
+        z_merge(db, &saved, &scratch);
+    }
+
+    enum z_Result result = z_write(has_saved ? &saved : db); // without a file to merge with everything is saved
+    if (locked) {
+        fclose(locked);
+    }
+    if (result != Z_SUCCESS) {
+        return result;
+    }
+
+    for (size_t i = 0; i < db->count; ++i) {
+        db->dirs[i].visits = 0;
+    }
+    db->removed = NULL;
+    db->dirty = false;
+    return Z_SUCCESS;
 }
 
 /* z_database_add
@@ -416,7 +565,8 @@ enum z_Result z_database_add(Str* restrict path, char* restrict cwd, size_t cwd_
         z_entry_visit(dir, db);
         return Z_SUCCESS;
     }
-    return z_entry_add(absolute, db, arena);
+    z_entry_add(z_entry_new(absolute), db, arena);
+    return Z_SUCCESS;
 }
 
 enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* restrict db, Arena* restrict arena,
@@ -453,21 +603,23 @@ enum z_Result z_resolve(Str* restrict target, char* restrict cwd, z_Database* re
         return Z_SUCCESS;
     }
 
-    // try the match first, if that doesn't work try target
+    // an absolute path that exists is exactly what was asked for. Otherwise try the match first, if that doesn't work
+    // try target
     size_t cwd_length = strlen(cwd) + 1;
-    z_Directory* match = z_match_find(target, cwd, cwd_length, db, &scratch);
+    bool is_exact = target->value[0] == '/' && z_is_accessible_dir(target->value);
+    z_Directory* match = is_exact ? NULL : z_match_find(target, cwd, cwd_length, db, &scratch);
     if (match && z_is_accessible_dir(match->path.value)) {
         z_entry_visit(match, db);
         *output = match->path;
         return Z_SUCCESS;
     }
 
-    if (!z_is_accessible_dir(target->value)) {
+    if (!is_exact && !z_is_accessible_dir(target->value)) {
         tty_perror("z: couldn't change directory");
         return match ? Z_FAILURE : Z_MATCH_NOT_FOUND;
     }
 
-    (void)z_database_add(target, cwd, cwd_length, db, arena); // a full database doesn't keep z from changing directory
+    (void)z_database_add(target, cwd, cwd_length, db, arena); // a path that's too long to add doesn't keep z from changing directory
     *output = *target;
     return Z_SUCCESS;
 }
@@ -512,11 +664,12 @@ enum z_Result z_add(Str* restrict path, z_Database* restrict db, Arena* restrict
         return Z_SUCCESS;
     }
 
-    if (!absolute.value || z_entry_add(absolute, db, arena) != Z_SUCCESS) {
+    if (!absolute.value) {
         tty_writeln(Z_ERROR_ADDING_ENTRY_MESSAGE, sizeof(Z_ERROR_ADDING_ENTRY_MESSAGE) - 1);
         return Z_CANNOT_PROCESS;
     }
 
+    z_entry_add(z_entry_new(absolute), db, arena);
     tty_writeln(Z_ADDED_NEW_ENTRY_MESSAGE, sizeof(Z_ADDED_NEW_ENTRY_MESSAGE) - 1);
     return Z_SUCCESS;
 }
@@ -524,9 +677,9 @@ enum z_Result z_add(Str* restrict path, z_Database* restrict db, Arena* restrict
 #define Z_ENTRY_NOT_FOUND_MESSAGE "z: Entry could not be found in z database."
 #define Z_ENTRY_REMOVED_MESSAGE "z: Removed entry from z database."
 
-enum z_Result z_remove(Str* restrict path, z_Database* restrict db)
+enum z_Result z_remove(Str* restrict path, z_Database* restrict db, Arena* restrict arena)
 {
-    if (!path || !path->value || !db) {
+    if (!path || !path->value || !db || !arena) {
         tty_fputs("z: Null value passed to z rm/remove.", stderr);
         return Z_NULL_REFERENCE;
     }
@@ -546,9 +699,11 @@ enum z_Result z_remove(Str* restrict path, z_Database* restrict db)
         return Z_MATCH_NOT_FOUND;
     }
 
-    size_t after = --db->count - (size_t)(dir - db->dirs);
-    memmove(dir, dir + 1, after * sizeof(*dir));
-    db->dirty = true;
+    if (!db->removed) {
+        db->removed = sb_new(arena);
+    }
+    sb_add(&dir->path, db->removed, arena);
+    z_entry_remove(dir, db);
     tty_writeln(Z_ENTRY_REMOVED_MESSAGE, sizeof(Z_ENTRY_REMOVED_MESSAGE) - 1);
     return Z_SUCCESS;
 }
