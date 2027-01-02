@@ -2456,28 +2456,6 @@ static int exec_builtin_disown(Exec* restrict ex, Str* restrict argv, size_t arg
     return status;
 }
 
-/* shell_quote
- * v in single quotes, so that the shell reads it back as it is.
- */
-[[nodiscard]]
-static Str shell_quote(Str v, Arena* restrict scratch)
-{
-    char* out = arena_malloc(scratch, v.length * 4 + 2, char); // a ' is 4 characters
-    size_t n = 0;
-    out[n++] = '\'';
-    for (const char* c = v.value; *c; ++c) {
-        if (*c == '\'') {
-            memcpy(out + n, "'\\''", 4);
-            n += 4;
-        }
-        else {
-            out[n++] = *c;
-        }
-    }
-    out[n++] = '\'';
-    return (Str){.value = out, .length = n + 1};
-}
-
 /* trap_index
  * The trap a condition names: a signal (INT, SIGINT, 2), EXIT (or 0), or ERR. -1 when it isn't one.
  */
@@ -2505,7 +2483,7 @@ static void trap_print(Shell* restrict sh, int index, Arena scratch)
         return;
     }
     const char* name = index == TRAP_EXIT ? "EXIT" : index == TRAP_ERR ? "ERR" : signal_name(index);
-    tty_println("trap -- %s %s%s", shell_quote(cmd, &scratch).value,
+    tty_println("trap -- %s %s%s", estrquote(cmd, &scratch).value,
                 index == TRAP_EXIT || index == TRAP_ERR ? "" : "SIG", name ? name : "?");
 }
 
@@ -3205,7 +3183,7 @@ static int exec_builtin_mapfile(Exec* restrict ex, Str* restrict argv, size_t ar
                 int64_t index = origin + stored++;
                 if (callback && stored % quantum == 0) { // before the element is set, like bash
                     Arena memory = *scratch; // for each call
-                    Str quoted = shell_quote(value, &memory);
+                    Str quoted = estrquote(value, &memory);
                     size_t size = strlen(callback) + quoted.length + 32;
                     char* text = arena_malloc(&memory, size, char);
                     int text_len = snprintf(text, size, "%s %lld %s", callback, (long long)index, quoted.value);
@@ -3945,7 +3923,7 @@ static Str xtrace_word(Str word, Arena* restrict scratch)
     for (const char* c = word.value; *c && plain; ++c) {
         plain = scan_is_name_char(*c) || strchr("@%+=:,./-", *c);
     }
-    return plain ? word : shell_quote(word, scratch);
+    return plain ? word : estrquote(word, scratch);
 }
 
 /* xtrace

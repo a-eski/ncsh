@@ -63,29 +63,19 @@ void alias_delete()
     hash_free(&aliases);
 }
 
-void alias_print(void)
+void alias_print(Arena scratch)
 {
     for (size_t i = 0; i < aliases.count; ++i) {
-        (void)alias_print_one(aliases.keys[i]);
+        (void)alias_print_one(aliases.keys[i], scratch);
     }
 }
 
-bool alias_print_one(Str name)
+bool alias_print_one(Str name, Arena scratch)
 {
     Str value = alias_check(name);
     if (!value.value) {
         return false;
     }
-    // alias name='value', with ' written as '\'' like bash
-    tty_print("alias %s='", name.value);
-    for (const char* c = value.value; *c; ++c) {
-        if (*c == '\'') {
-            tty_print("'\\''");
-        }
-        else {
-            tty_print("%c", *c);
-        }
-    }
-    tty_print("'\n");
+    tty_print("alias %s=%s\n", name.value, estrquote(value, &scratch).value);
     return true;
 }

@@ -1113,6 +1113,19 @@ void estrnum_test()
     EXACTLY_TEARDOWN;
 }
 
+void estrquote_test()
+{
+    char* cases[][2] = {{"", "''"}, {"a b", "'a b'"}, {"it's", "'it'\\''s'"}, {"''", "''\\'''\\'''"}, {"$x\\", "'$x\\'"}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        EXACTLY(str, estrquote(Str_Get(cases[i][0]), &s));
+        eassert(is(str, cases[i][1]));
+        EXACTLY_TEARDOWN;
+    }
+    EXACTLY(str, estrquote(Str_Empty, &s));
+    eassert(is(str, "''"));
+    EXACTLY_TEARDOWN;
+}
+
 void sbuf_empty_test()
 {
     SCRATCH_ARENA_TEST_SETUP;
@@ -1316,6 +1329,7 @@ void str_tests()
     etest_run(estrsjoin_empty_parts_test);
     etest_run(estrisnum_not_numbers_test);
     etest_run(estrnum_test);
+    etest_run(estrquote_test);
     etest_run(sbuf_empty_test);
     etest_run(sbuf_add_test);
     etest_run(sbuf_grows_test);

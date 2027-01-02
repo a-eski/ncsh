@@ -406,25 +406,9 @@ static Str rc_translate_line(const char* restrict line, size_t len, Arena* restr
     if (!prefix) {
         return (Str){.value = (char*)line, .length = len + 1};
     }
-    // the rest in single quotes, a ' in it as '\''
-    size_t plen = strlen(prefix);
-    char* out = arena_malloc(scratch, plen + rest_len * 4 + 3, char);
-    size_t n = 0;
-    memcpy(out, prefix, plen);
-    n += plen;
-    out[n++] = '\'';
-    for (size_t i = 0; i < rest_len; ++i) {
-        if (rest[i] == '\'') {
-            memcpy(out + n, "'\\''", 4);
-            n += 4;
-        }
-        else {
-            out[n++] = rest[i];
-        }
-    }
-    out[n++] = '\'';
-    out[n] = 0;
-    return (Str){.value = out, .length = n + 1};
+    Str start = Str_Get((char*)prefix);
+    Str quoted = estrquote((Str){.value = (char*)rest, .length = rest_len + 1}, scratch);
+    return *estrcat(&start, &quoted, scratch);
 }
 
 /* startup_file_run

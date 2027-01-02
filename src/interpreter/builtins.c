@@ -299,7 +299,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
     Str* args = strs + 1;
     if (!args->value || (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT)) && !args[1].value) ||
         (estrcmp(*args, Str_Lit(NCSH_ALIAS_PRINT_)) && !args[1].value)) {
-        alias_print();
+        alias_print(*arena);
         return EXIT_SUCCESS;
     }
 
@@ -322,7 +322,7 @@ static int builtins_alias(Str* restrict strs, Arena* restrict arena)
     for (; args->value; ++args) {
         char* eq = strchr(args->value, '=');
         if (!eq) {
-            if (!alias_print_one(*args)) {
+            if (!alias_print_one(*args, *arena)) {
                 tty_fprintln(stderr, "ncsh: alias: %s: not found", args->value);
                 status = EXIT_FAILURE;
             }

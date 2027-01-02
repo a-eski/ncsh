@@ -1137,18 +1137,17 @@ static void quote_value(Wbuf* restrict out, Str value)
         wb_push_n(out, "\\'", 2, M_QUOTED);
         return;
     }
-    wb_push_n(out, "$'", 2, control ? M_QUOTED : M_NOP);
     if (!control) {
-        wb_push(out, '\'', M_QUOTED);
+        Str quoted = estrquote((Str){.value = value.value, .length = len + 1}, out->scratch);
+        wb_push_n(out, quoted.value, quoted.length - 1, M_QUOTED);
+        return;
     }
+    wb_push_n(out, "$'", 2, M_QUOTED);
     for (size_t i = 0; i < len; ++i) {
         char c = value.value[i];
         static const char escaped[] = "\a\b\t\n\v\f\r\033", names[] = "abtnvfrE";
         const char* escape = strchr(escaped, c);
-        if (!control) {
-            wb_push_n(out, c == '\'' ? "'\\''" : &c, c == '\'' ? 4 : 1, M_QUOTED);
-        }
-        else if (escape || c == '\'' || c == '\\') {
+        if (escape || c == '\'' || c == '\\') {
             wb_push(out, '\\', M_QUOTED);
             wb_push(out, escape ? names[escape - escaped] : c, M_QUOTED);
         }

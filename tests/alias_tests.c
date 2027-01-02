@@ -108,12 +108,12 @@ static char* captured(void (*fn)(void* arg), void* arg)
 
 static void print_one(void* name)
 {
-    (void)alias_print_one(*(Str*)name);
+    (void)alias_print_one(*(Str*)name, *ar);
 }
 
 static void print_all([[maybe_unused]] void* arg)
 {
-    alias_print();
+    alias_print(*ar);
 }
 
 void alias_set_replaces_test()
@@ -162,7 +162,7 @@ void alias_print_one_quotes_test()
     Str name = Str_Lit("q");
     eassert(!strcmp(captured(print_one, &name), "alias q='echo it'\\''s'\n"));
     Str missing = Str_Lit("nosuch");
-    eassert(!alias_print_one(missing));
+    eassert(!alias_print_one(missing, *ar));
 }
 
 void alias_print_all_test()

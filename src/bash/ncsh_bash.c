@@ -135,17 +135,9 @@ static int nb_init_script(int argc, char** argv)
         self[len] = '\0';
     }
 
-    // single quote the path for bash, ' becomes '\''
-    printf("__ncsh_bash_bin='");
-    for (char* c = self; *c; ++c) {
-        if (*c == '\'') {
-            fputs("'\\''", stdout);
-        }
-        else {
-            putchar(*c);
-        }
-    }
-    printf("'\n");
+    char quoted[PATH_MAX * 4 + 3]; // a ' is 4 characters
+    Arena scratch = {.start = quoted, .end = quoted + sizeof(quoted)};
+    printf("__ncsh_bash_bin=%s\n", estrquote(Str_Get(self), &scratch).value);
     for (const char* const* line = ncsh_bash_init_script; *line; ++line) {
         fputs(*line, stdout);
     }

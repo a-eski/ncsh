@@ -218,6 +218,33 @@ enodiscard static inline Str* estrdup(Str* v, Arena* restrict a)
     return rv;
 }
 
+/* estrquote
+ * v in single quotes, a ' in it as '\'': the shell reads it back as it is.
+ */
+enodiscard static inline Str estrquote(Str v, Arena* restrict a)
+{
+    size_t len = v.length ? v.length - 1 : 0;
+    size_t quotes = 0;
+    for (size_t i = 0; i < len; ++i) {
+        quotes += v.value[i] == '\'';
+    }
+    char* out = arena_malloc(a, len + quotes * 3 + 3, char);
+    size_t n = 0;
+    out[n++] = '\'';
+    for (size_t i = 0; i < len; ++i) {
+        if (v.value[i] == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        }
+        else {
+            out[n++] = v.value[i];
+        }
+    }
+    out[n++] = '\'';
+    out[n] = 0;
+    return (Str){.value = out, .length = n + 1};
+}
+
 /* estrown
  * A copy on the heap, the caller frees its value.
  */
