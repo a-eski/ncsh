@@ -258,9 +258,8 @@ def waited_jobs(sh, _):
     check("a trap interrupts wait",
           sh.output("trap 'echo usr' USR1; sleep 1 & (sleep 0.2; kill -USR1 $$) & wait; echo $?; trap - USR1"),
           "usr\n138\n")
-    for _ in range(20):  # the next jobs are number 1 when none of these are left
-        if "sleep" not in sh.output("sleep 0.3; jobs"):
-            break
+    # when the trap interrupts wait as the other job ends, bash can list that job as running forever
+    sh.output("disown -a")
     sh.drain()
     os.write(sh.fd, b"sleep 3 & wait\r")
     time.sleep(0.3)
