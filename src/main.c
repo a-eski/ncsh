@@ -254,9 +254,8 @@ static bool join_same_command(const char* restrict text, char* restrict line, Ar
     char* trees[2];
     const char* sources[] = {text, line};
     for (size_t i = 0; i < 2; ++i) {
-        Str source = Str_Get((char*)sources[i]);
         Lexemes lexemes = {0};
-        lex(*estrdup(&source, &scratch), &lexemes, &scratch);
+        lex(Str_Get((char*)sources[i]), &lexemes, &scratch);
         if (lexemes.too_long) {
             return false;
         }

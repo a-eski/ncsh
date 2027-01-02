@@ -19,8 +19,7 @@ bool lex_extglob = false;
 [[nodiscard]]
 static inline enum Token get_const_type(Str s)
 {
-    // estrisnum accepts a lone - or +
-    return estrisnum(s) && strpbrk(s.value, "0123456789") ? T_NUM : T_CONST;
+    return estrisnum(s) ? T_NUM : T_CONST;
 }
 
 
@@ -797,8 +796,6 @@ void lex(Str line, Lexemes* lexemes, Arena* restrict scratch)
         lexemes->too_long = true;
         return;
     }
-
-    estrtrim(&line);
 
     debug_lexer_input(line);
 

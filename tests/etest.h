@@ -12,7 +12,9 @@
 #define YELLOW_BRIGHT "\033[93m"
 
 #define eassert(condition)                                                                                             \
-    if (!(condition)) {                                                                                                \
+    if (condition) { /* not if (!(condition)): the compiler warns about = instead of == here */                        \
+    }                                                                                                                  \
+    else {                                                                                                             \
         printf("%s condition (%s) failed on line %d\n", __func__, #condition, __LINE__);                               \
         etest_failed_internal();                                                                                       \
         return;                                                                                                        \

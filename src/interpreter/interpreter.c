@@ -196,8 +196,7 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
     }
     if (value.value && nactive < 16) {
         Lexemes sub = {0};
-        Str copy = *estrdup(&value, st->scratch); // lex trims the text it's given: not the alias itself
-        lex(copy, &sub, st->scratch);
+        lex(value, &sub, st->scratch);
         Str* next_active = arena_malloc(st->scratch, nactive + 1, Str);
         if (nactive) {
             memcpy(next_active, active, nactive * sizeof(Str));

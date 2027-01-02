@@ -847,3 +847,12 @@ same 'LC_ALL=C.UTF-8; read -n 2 a <<< "éèà"; echo $a; IFS=: ; export IFS; rea
 same 'unset n; declare -n n=v; v=1; declare +n n; n=2; echo $v; export zz; export -p | grep zz; x=$(printf "%5000s" x); mapfile -t a <<< "$x"; echo ${#a[0]}'
 # names next to an operator in expressions and expansions
 same 'a=5; echo $((a++))$((--a))$((a*a))$((a<<1)); b=(1 2 3); echo $((b[1]+b[2]))$((++b[1])); declare -A m; echo $((m[k]+=2)) ${m[k]}; echo ${a%5}${a:+y}${#b[@]}${b[1]:-z} ${!a*} $a$a'
+# eval joins its arguments with blanks, all of them (the text was cut short), also the empty ones
+same 'eval echo a b c d e f g h i j k l m n o p; eval x=1 \; y=2 \; z=3 \; echo \$x \$y \$z; set -- {1..300}; eval echo "$@"; eval "echo '"'"'a" "" "b'"'"'"; eval "" echo one; eval "" ""; echo $?'
+same 'eval "for i in 1 2 3; do echo \$i;" done \; echo a \; echo b \; echo c \; echo d'
+# an escaped blank at the end of a line, a script and the text of eval
+same 'printf "[%s]" a\ 
+printf "[%s]" b\  c\ '
+same 'eval "printf [%s] a\\ "; x=a\ 
+echo "[$x]"   
+echo done   '

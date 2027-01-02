@@ -6,6 +6,27 @@
 #include "../../src/eskilib/str.h"
 #include "../lib/arena_test_helper.h"
 
+/* EXACTLY
+ * result = expr, which allocates in an Arena named s. It's evaluated in one with exactly as much memory as it asks for:
+ * the address sanitizer finds every write after that. In a large arena those go unnoticed.
+ */
+#define EXACTLY(result, expr)                                                                                          \
+    SCRATCH_ARENA_TEST_SETUP;                                                                                          \
+    (void)(expr);                                                                                                      \
+    size_t exact_size = (size_t)(s.start - scratch_memory);                                                            \
+    char* exact_memory = malloc(exact_size);                                                                           \
+    s = (Arena){.start = exact_memory, .end = exact_memory + exact_size};                                              \
+    auto result = (expr)
+
+#define EXACTLY_TEARDOWN                                                                                               \
+    free(exact_memory);                                                                                                \
+    SCRATCH_ARENA_TEST_TEARDOWN
+
+static bool is(Str str, const char* expected)
+{
+    return str.value && str.length == strlen(expected) + 1 && !strcmp(str.value, expected);
+}
+
 void estrcmp_no_length_test()
 {
     char* val = "";
@@ -270,7 +291,7 @@ void estrjoin_valid_values_returns_joined_str_test()
 
     eassert(result);
     eassert(!memcmp(result->value, "hello world", sizeof("hello world") - 1));
-    eassert(result->length = sizeof("hello world"));
+    eassert(result->length == sizeof("hello world"));
 
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
@@ -316,7 +337,7 @@ void estrcat_valid_values_returns_concatted_str_test()
 
     eassert(result);
     eassert(!memcmp(result->value, "hello, world", sizeof("hello, world") - 1));
-    eassert(result->length = sizeof("hello, world"));
+    eassert(result->length == sizeof("hello, world"));
 
     SCRATCH_ARENA_TEST_TEARDOWN;
 }
@@ -331,7 +352,7 @@ void estrcat_valid_mixed_values_returns_concatted_str_test()
 
     eassert(result);
     eassert(!memcmp(result->value, "hello, world", sizeof("hello, world") - 1));
-    eassert(result->length = sizeof("hello, world"));
+    eassert(result->length == sizeof("hello, world"));
 
     free(rv);
     SCRATCH_ARENA_TEST_TEARDOWN;
@@ -502,9 +523,9 @@ void sb_realloc_test()
     auto str = &Str_Lit("/alex");
     for (size_t i = 0; i < 15; ++i) {
         sb_add(str, sb, &s);
-        eassert(sb->n = i + 1);
+        eassert(sb->n == i + 1);
     }
-    eassert(sb->c = SB_START_N * 2);
+    eassert(sb->c == SB_START_N * 2);
 
     auto res = sb_to_str(sb, &s);
 
@@ -524,9 +545,9 @@ void sb_multiple_realloc_test()
     auto str = &Str_Lit("/alex");
     for (size_t i = 0; i < 25; ++i) {
         sb_add(str, sb, &s);
-        eassert(sb->n = i + 1);
+        eassert(sb->n == i + 1);
     }
-    eassert(sb->c = SB_START_N * 2 * 2);
+    eassert(sb->c == SB_START_N * 2 * 2);
 
     auto res = sb_to_str(sb, &s);
 
@@ -598,9 +619,9 @@ void sb_joined_realloc_test()
     auto str = &Str_Lit("alex");
     for (size_t i = 0; i < 15; ++i) {
         sb_add(str, sb, &s);
-        eassert(sb->n = i + 1);
+        eassert(sb->n == i + 1);
     }
-    eassert(sb->c = SB_START_N * 2);
+    eassert(sb->c == SB_START_N * 2);
 
     auto res = sb_to_joined_str(sb, '/', &s);
 
@@ -620,9 +641,9 @@ void sb_joined_multiple_realloc_test()
     auto str = &Str_Lit("alex");
     for (size_t i = 0; i < 25; ++i) {
         sb_add(str, sb, &s);
-        eassert(sb->n = i + 1);
+        eassert(sb->n == i + 1);
     }
-    eassert(sb->c = SB_START_N * 2 * 2);
+    eassert(sb->c == SB_START_N * 2 * 2);
 
     auto res = sb_to_joined_str(sb, '/', &s);
 
@@ -805,6 +826,279 @@ void estrtonum_hundred_thousands_neg_test()
     eassert(num.value.i == -123456);
 }
 
+void str_get_evaluates_once_test()
+{
+    char* words[] = {"a", "bbb"};
+    int i = 0;
+    Str str = Str_Get(words[i++]);
+    eassert(i == 1 && is(str, "a"));
+    eassert(is(*&Str_Get(words[1]), "bbb")); // callers take its address
+    eassert(is(Str_Get(""), ""));
+}
+
+void str_init_test()
+{
+    static const Str table[] = {Str_Init("one"), Str_Init("")};
+    eassert(is(table[0], "one") && is(table[1], ""));
+}
+
+void estrcmp_null_value_is_not_equal_test()
+{
+    Str null = {.value = NULL, .length = sizeof("hello")}; // the same length
+    eassert(!estrcmp(null, Str_Lit("hello")) && !estrcmp(Str_Lit("hello"), null));
+    eassert(!estrcmp_s(null, "hello", sizeof("hello")) && !estrcmp_s(Str_Lit("hello"), NULL, sizeof("hello")));
+    eassert(!estrcmp_a(NULL, 6, "hello", 6) && !estrcmp_a("hello", 6, NULL, 6));
+}
+
+void estrcmp_s_test()
+{
+    eassert(estrcmp_s(Str_Lit("hello"), "hello", sizeof("hello")));
+    eassert(estrcmp_s(Str_Lit(""), "", 1));
+    eassert(!estrcmp_s(Str_Lit("hello"), "help!", sizeof("help!")));
+    eassert(!estrcmp_s(Str_Lit("hello"), "hell", sizeof("hell")));
+    eassert(!estrcmp_s(Str_Empty, "", 0));
+}
+
+void estrsplit_exact_test()
+{
+    EXACTLY(strs, estrsplit(Str_Lit("a=b"), '=', &s));
+    eassert(strs && is(strs[0], "a") && is(strs[1], "b"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrsplit_edges_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    eassert(!estrsplit(Str_Lit("=value"), '=', &s));
+    eassert(!estrsplit(Str_Lit("value"), '=', &s));
+    eassert(!estrsplit(Str_Lit("="), '=', &s));
+    Str* strs = estrsplit(Str_Lit("A=b=c"), '=', &s); // at the first one
+    eassert(strs && is(strs[0], "A") && is(strs[1], "b=c"));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void estrjoin_exact_test()
+{
+    EXACTLY(str, estrjoin(&Str_Lit("hello"), &Str_Lit(""), '/', &s));
+    eassert(str && is(*str, "hello/"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrcat_exact_test()
+{
+    EXACTLY(str, estrcat(&Str_Lit("hello"), &Str_Lit(", world"), &s));
+    eassert(str && is(*str, "hello, world"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrtoarr_exact_test()
+{
+    Str strs[] = {Str_Lit("ls"), Str_Lit("-l")};
+    EXACTLY(array, estrtoarr(strs, 2, &s));
+    eassert(array[0] == strs[0].value && array[1] == strs[1].value && !array[2]);
+    EXACTLY_TEARDOWN;
+}
+
+void estrtoarr_none_test()
+{
+    EXACTLY(array, estrtoarr(NULL, 0, &s));
+    eassert(array && !array[0]);
+    EXACTLY_TEARDOWN;
+}
+
+void estrtrim_only_blanks_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    char* texts[] = {"", " ", "   ", "a ", " a b  "};
+    char* trimmed[] = {"", "", "", "a", " a b"};
+    for (size_t i = 0; i < 5; ++i) {
+        Str* str = estrdup(&Str_Get(texts[i]), &s);
+        estrtrim(str);
+        eassert(is(*str, trimmed[i]));
+    }
+    Str none = Str_Empty;
+    estrtrim(&none);
+    eassert(!none.value && !none.length);
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void estrnew_exact_test()
+{
+    EXACTLY(str, estrnew("hello", &s));
+    eassert(is(*str, "hello"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrdup_exact_test()
+{
+    char text[] = "hello";
+    EXACTLY(str, estrdup(&Str_Get(text), &s));
+    text[0] = 'j'; // it's a copy
+    eassert(is(*str, "hello"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrdup_empty_test()
+{
+    EXACTLY(str, estrdup(&Str_Empty, &s));
+    eassert(is(*str, ""));
+    EXACTLY_TEARDOWN;
+}
+
+void estrndup_exact_test()
+{
+    EXACTLY(str, estrndup("hello", 4, &s));
+    eassert(is(str, "hell"));
+    EXACTLY_TEARDOWN;
+}
+
+void estrndup_nothing_test()
+{
+    EXACTLY(str, estrndup(NULL, 0, &s));
+    eassert(is(str, ""));
+    EXACTLY_TEARDOWN;
+}
+
+void estrown_test()
+{
+    char text[] = "hello";
+    Str str = estrown(Str_Get(text));
+    text[0] = 'j';
+    eassert(is(str, "hello"));
+    free(str.value);
+    str = estrown(Str_Empty);
+    eassert(is(str, ""));
+    free(str.value);
+}
+
+void estrorder_test()
+{
+    Str strs[] = {Str_Lit("b"), Str_Lit("ab"), Str_Lit(""), Str_Lit("a"), Str_Lit("\xc3\xa9")};
+    qsort(strs, 5, sizeof(Str), estrorder);
+    eassert(is(strs[0], "") && is(strs[1], "a") && is(strs[2], "ab") && is(strs[3], "b") && is(strs[4], "\xc3\xa9"));
+}
+
+void estrset_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Str out = {0};
+    estrset(&out, &Str_Lit("hello"), &s);
+    eassert(is(out, "hello"));
+    estrset(&out, &Str_Empty, &s);
+    eassert(is(out, ""));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void sb_skips_empty_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Str_Builder* sb = sb_new(&s);
+    sb_add(&Str_Lit(""), sb, &s);
+    sb_add(&Str_Empty, sb, &s);
+    eassert(!sb->n && is(*sb_to_str(sb, &s), ""));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+// for the next ones: a builder with n parts, in its own memory
+static Str_Builder* sb_of(size_t n, Arena* arena)
+{
+    Str_Builder* sb = sb_new(arena);
+    for (size_t i = 0; i < n; ++i) {
+        sb_add(&Str_Lit("ab"), sb, arena);
+    }
+    return sb;
+}
+
+void sb_to_str_exact_test()
+{
+    ARENA_TEST_SETUP;
+    Str_Builder* sb = sb_of(3, &arena);
+    EXACTLY(str, sb_to_str(sb, &s));
+    eassert(is(*str, "ababab"));
+    EXACTLY_TEARDOWN;
+    ARENA_TEST_TEARDOWN;
+}
+
+// one byte was missing for every joiner
+void sb_joined_exact_test()
+{
+    ARENA_TEST_SETUP;
+    Str_Builder* sb = sb_of(5, &arena);
+    EXACTLY(str, sb_to_joined_str(sb, ':', &s));
+    eassert(is(*str, "ab:ab:ab:ab:ab"));
+    EXACTLY_TEARDOWN;
+    ARENA_TEST_TEARDOWN;
+}
+
+void estrsjoin_exact_test()
+{
+    Str strs[] = {Str_Lit("echo"), Str_Lit("a"), Str_Lit("b"), Str_Lit("c")};
+    EXACTLY(str, estrsjoin(strs, 4, ' ', &s));
+    eassert(str && is(*str, "echo a b c"));
+    EXACTLY_TEARDOWN;
+}
+
+// each one has its place, also when it's empty
+void estrsjoin_empty_parts_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    Str strs[] = {Str_Lit(""), Str_Lit("a"), Str_Lit(""), Str_Empty, Str_Lit("b"), Str_Lit("")};
+    eassert(is(*estrsjoin(strs, 6, '-', &s), "-a---b-"));
+    eassert(is(*estrsjoin(strs, 1, '-', &s), "") && is(*estrsjoin(strs + 1, 1, '-', &s), "a"));
+    eassert(is(*estrsjoin(strs, 2, '-', &s), "-a") && is(*estrsjoin(strs + 2, 2, '-', &s), "-"));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void estrisnum_not_numbers_test()
+{
+    eassert(!estrisnum(Str_Lit("-")) && !estrisnum(Str_Lit("")) && !estrisnum(Str_Empty));
+    eassert(!estrisnum(Str_Lit("a")) && !estrisnum(Str_Lit("1a")) && !estrisnum(Str_Lit("-a")));
+    eassert(!estrisnum(Str_Lit("+1")) && !estrisnum(Str_Lit("1.5")) && !estrisnum(Str_Lit("--1")));
+    eassert(!estrisnum(Str_Lit("1-")) && !estrisnum(Str_Lit("/")) && !estrisnum(Str_Lit(":")));
+    eassert(estrisnum(Str_Lit("0")) && estrisnum(Str_Lit("9")) && estrisnum(Str_Lit("-09")));
+}
+
+void numtostr_test()
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    eassert(is(*numtostr((Num){.type = N_INT, .value.i = INT_MIN}, &s), "-2147483648"));
+    eassert(is(*numtostr((Num){.type = N_DBL, .value.d = 1.5}, &s), "1.500000"));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
+void numtostr_long_double_test() // has 301 digits before the point
+{
+    EXACTLY(str, numtostr((Num){.type = N_DBL, .value.d = -1e300}, &s));
+    eassert(str->length == sizeof("-.000000") + 301 && str->length == strlen(str->value) + 1);
+    EXACTLY_TEARDOWN;
+}
+
+void num_compare_test()
+{
+    Num one = {.type = N_INT, .value.i = 1}, two = {.type = N_INT, .value.i = 2};
+    Num half = {.type = N_DBL, .value.d = 0.5}, more = {.type = N_DBL, .value.d = 0.75};
+    eassert(numeq(one, one) && !numeq(one, two) && numeq(half, half) && !numeq(half, more));
+    eassert(numlt(one, two) && !numlt(one, one) && numlt(half, more) && !numlt(half, half));
+    eassert(numle(one, one) && !numle(two, one) && numle(half, half) && !numle(more, half));
+    eassert(numgt(two, one) && !numgt(one, one) && numgt(more, half) && !numgt(half, half));
+    eassert(numge(one, one) && !numge(one, two) && numge(half, half) && !numge(half, more));
+    // of different types: never
+    eassert(!numeq(one, half) && !numlt(half, one) && !numle(half, one) && !numgt(one, half) && !numge(one, half));
+}
+
+static int powi(int base, int exp)
+{
+    return numpowi((Num){.type = N_INT, .value.i = base}, (Num){.type = N_INT, .value.i = exp});
+}
+
+void numpowi_test()
+{
+    eassert(powi(2, 10) == 1024 && powi(3, 5) == 243 && powi(-2, 3) == -8 && powi(7, 1) == 7);
+    eassert(powi(5, 0) == 1 && powi(5, -1) == 1 && powi(0, 0) == 1);
+    eassert(powi(2, 31) == INT_MIN && powi(2, 32) == 0); // wraps around
+    eassert(powi(1, INT_MAX) == 1);
+}
+
 void str_tests()
 {
     etest_start();
@@ -884,6 +1178,36 @@ void str_tests()
     etest_run(estrtonum_ten_thousands_neg_test);
     etest_run(estrtonum_hundred_thousands_pos_test);
     etest_run(estrtonum_hundred_thousands_neg_test);
+
+    etest_run(str_get_evaluates_once_test);
+    etest_run(str_init_test);
+    etest_run(estrcmp_null_value_is_not_equal_test);
+    etest_run(estrcmp_s_test);
+    etest_run(estrsplit_exact_test);
+    etest_run(estrsplit_edges_test);
+    etest_run(estrjoin_exact_test);
+    etest_run(estrcat_exact_test);
+    etest_run(estrtoarr_exact_test);
+    etest_run(estrtoarr_none_test);
+    etest_run(estrtrim_only_blanks_test);
+    etest_run(estrnew_exact_test);
+    etest_run(estrdup_exact_test);
+    etest_run(estrdup_empty_test);
+    etest_run(estrndup_exact_test);
+    etest_run(estrndup_nothing_test);
+    etest_run(estrown_test);
+    etest_run(estrorder_test);
+    etest_run(estrset_test);
+    etest_run(sb_skips_empty_test);
+    etest_run(sb_to_str_exact_test);
+    etest_run(sb_joined_exact_test);
+    etest_run(estrsjoin_exact_test);
+    etest_run(estrsjoin_empty_parts_test);
+    etest_run(estrisnum_not_numbers_test);
+    etest_run(numtostr_test);
+    etest_run(numtostr_long_double_test);
+    etest_run(num_compare_test);
+    etest_run(numpowi_test);
 
     etest_finish();
 }
