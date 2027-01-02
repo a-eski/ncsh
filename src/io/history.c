@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../ttyio/ttyio.h"
 #include "history.h"
 
 typedef struct {
@@ -26,23 +27,6 @@ typedef struct {
     size_t position;
     bool removed;
 } History_Line;
-
-[[nodiscard]]
-static bool history_write_all(int fd, const char* restrict buf, size_t len)
-{
-    while (len) {
-        ssize_t n = write(fd, buf, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        buf += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
 
 /* history_file_open
  * Open the file for appending and lock it until it's closed. history_file_replace puts a new file in its place: a lock
@@ -264,7 +248,7 @@ bool history_file_append(const char* restrict file, const char* restrict command
     memcpy(line + line_len, command, len);
     line_len += len;
     line[line_len++] = '\n';
-    bool rv = history_write_all(fd, line, line_len);
+    bool rv = tty_dwrite(fd, line, line_len) != EOF;
     free(line);
 
     if (regular && sb.st_mode & (S_IRWXG | S_IRWXO)) { // commands can have secrets in them

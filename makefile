@@ -446,7 +446,7 @@ ths:
 
 # Run history file tests
 test_history:
-	$(CC) $(STD) $(test_flags) ./src/io/history.c ./tests/io/history_tests.c -o ./bin/history_tests
+	$(CC) $(STD) $(test_flags) $(TTYIO_IN) ./src/io/history.c ./tests/io/history_tests.c -o ./bin/history_tests
 	./bin/history_tests
 thi:
 	make test_history

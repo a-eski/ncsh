@@ -98,23 +98,6 @@ static bool nb_init(char** envp)
     return true;
 }
 
-[[nodiscard]]
-static bool nb_write_all(int fd, const char* buf, size_t len)
-{
-    while (len) {
-        ssize_t n = write(fd, buf, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        buf += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* init                                                                                                             */
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -223,7 +206,8 @@ static int nb_z(int argc, char** argv, char** envp)
         Str output = {0};
         if (z_resolve(argc ? &arg0 : NULL, cwd, &db, &shell.arena, shell.scratch, &output) == Z_SUCCESS &&
             output.value) {
-            if (!nb_write_all(result_fd, output.value, strlen(output.value)) || !nb_write_all(result_fd, "\n", 1)) {
+            if (tty_dwrite(result_fd, output.value, strlen(output.value)) == EOF ||
+                tty_dwrite(result_fd, "\n", 1) == EOF) {
                 rv = NB_EXIT_ERROR;
             }
         }
@@ -358,7 +342,7 @@ static size_t nb_server_ask(const char* request, size_t len, char** restrict ans
     if (server.pid <= 0) {
         return 0;
     }
-    if (!nb_write_all(server.out, request, len)) {
+    if (tty_dwrite(server.out, request, len) == EOF) {
         nb_server_stop();
         return 0;
     }
@@ -567,7 +551,7 @@ static char* nb_prompt_prepare(const char* raw, int out_fd, Arena* restrict a)
     char* direct = arena_malloc(a, size, char); // printed before bestline takes over
     memcpy(prompt, raw, size);
     bestlinePromptSplit(prompt, direct);
-    (void)nb_write_all(out_fd, direct, strlen(direct));
+    (void)tty_dwrite(out_fd, direct, strlen(direct));
     return prompt;
 }
 
@@ -630,8 +614,8 @@ static bool nb_needs_more_input(const char* cmd)
 
     close(in[0]);
     close(err[1]);
-    (void)nb_write_all(in[1], cmd, len);
-    (void)nb_write_all(in[1], "\n", 1);
+    (void)tty_dwrite(in[1], cmd, len);
+    (void)tty_dwrite(in[1], "\n", 1);
     close(in[1]);
 
     char output[4096];
@@ -820,17 +804,17 @@ static int nb_readline(int argc, char** argv, char** envp)
         cmd[--cmd_len] = '\0';
     }
 
-    int rv = nb_write_all(STDOUT_FILENO, cmd, cmd_len) ? NB_EXIT_OK : NB_EXIT_ERROR;
+    int rv = tty_dwrite(STDOUT_FILENO, cmd, cmd_len) != EOF ? NB_EXIT_OK : NB_EXIT_ERROR;
     if (unfinished) { // see __ncsh_bash_read
-        (void)nb_write_all(STDOUT_FILENO, "\n\x1d", 2);
+        (void)tty_dwrite(STDOUT_FILENO, "\n\x1d", 2);
     }
     if (loaded_commands[0]) { // see __ncsh_bash_read
-        (void)nb_write_all(STDOUT_FILENO, "\n", 1);
-        (void)nb_write_all(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));
+        (void)tty_dwrite(STDOUT_FILENO, "\n", 1);
+        (void)tty_dwrite(STDOUT_FILENO, loaded_commands, strlen(loaded_commands));
     }
     if (typed.start < typed.end) {
-        (void)nb_write_all(STDOUT_FILENO, "\n\x1f", 2);
-        (void)nb_write_all(STDOUT_FILENO, typed.keys + typed.start, typed.end - typed.start);
+        (void)tty_dwrite(STDOUT_FILENO, "\n\x1f", 2);
+        (void)tty_dwrite(STDOUT_FILENO, typed.keys + typed.start, typed.end - typed.start);
     }
     // with history expansion on, bash may rewrite lines containing !, it adds the expanded line with history add
     char* histexpand = getenv("NCSH_BASH_HISTEXPAND");
