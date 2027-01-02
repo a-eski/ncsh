@@ -1644,7 +1644,8 @@ static void param_pattern(Param_Exp* restrict x, char op)
     const char* b = x->b;
     size_t n = x->n;
     size_t p = x->p;
-    Transform t = {.op = op, .pattern = "", .utf8 = locale_utf8(ctx->sh), .flags = glob_flags(ctx->sh, false, op == '/'),
+    Transform t = {.op = op, .pattern = "", .utf8 = locale_utf8(ctx->sh),
+                   .flags = glob_flags(ctx->sh, false, op == '/'),
                    .ampersand = ctx->sh->shopt[SHOPT_PATSUB_REPLACEMENT]};
     if (op != '/' && p < n && b[p] == op) {
         t.doubled = true;

@@ -116,7 +116,7 @@ enum eresult conf_history_file_set(Shell* restrict shell)
 }
 
 /* conf_file_load
- * Make sure the rc file exists: an empty one is created when there's none. It's a script, main.c runs it once the
+ * Make sure the rc file exists: an empty one is created when there's none. It's a script, startup.c runs it once the
  * shell is set up.
  * Returns: enum eresult, E_SUCCESS when it exists or was created.
  */

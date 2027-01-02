@@ -70,4 +70,9 @@
 #include "hash.c"
 #include "vars.c"
 
+#include "io/history_join.c"
+#include "io/line_callbacks.c"
+#include "options.c"
+#include "startup.c"
+#include "noninteractive.c"
 #include "main.c"

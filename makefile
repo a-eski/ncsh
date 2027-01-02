@@ -21,7 +21,7 @@ endif
 
 fuzz_flags = $(debug_flags) -fsanitize=fuzzer -DNDEBUG -O3 -DNCSH_FUZZ_NO_EXEC
 
-objects = obj/main.o obj/bestline.o obj/arena.o obj/exec.o obj/exec_declare.o obj/exec_jobs.o obj/exec_read.o obj/exec_trap.o obj/cond.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/brace.o obj/arith.o obj/parse.o obj/prompt.o obj/hash.o obj/history.o obj/complete.o obj/complete_programs.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
+objects = obj/main.o obj/options.o obj/startup.o obj/noninteractive.o obj/line_callbacks.o obj/history_join.o obj/bestline.o obj/arena.o obj/exec.o obj/exec_declare.o obj/exec_jobs.o obj/exec_read.o obj/exec_trap.o obj/cond.o obj/fc.o obj/glob.o obj/more.o obj/ps1.o obj/shopt.o obj/jobs.o obj/test.o obj/printf.o obj/interpreter.o obj/script.o obj/word.o obj/brace.o obj/arith.o obj/parse.o obj/prompt.o obj/hash.o obj/history.o obj/complete.o obj/complete_programs.o obj/lex.o obj/scan.o obj/vars.o obj/builtins.o obj/ac.o obj/env.o obj/alias.o obj/conf.o obj/fzf.o obj/z.o obj/ttyio.o obj/tcaps.o obj/terminfo.o obj/unibilium.o obj/uninames.o obj/uniutil.o
 
 target = ./bin/ncsh
 
