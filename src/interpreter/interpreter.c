@@ -76,43 +76,6 @@ static bool alias_is_reserved_start(Str s)
     return false;
 }
 
-[[nodiscard]]
-static bool alias_is_word(enum Token tok)
-{
-    switch (tok) {
-    case T_O_PARAN:
-    case T_C_PARAN:
-    case T_SEMIC:
-    case T_PIPE:
-    case T_PIPE_AND:
-    case T_AMP:
-    case T_GT:
-    case T_LT:
-    case T_NEWLINE:
-    case T_AND_IF:
-    case T_OR_IF:
-    case T_DSEMI:
-    case T_SEMI_AND:
-    case T_DGREAT:
-    case T_DLESS:
-    case T_DLESSDASH:
-    case T_TLESS:
-    case T_GREATAND:
-    case T_LESSAND:
-    case T_ANDGREAT:
-    case T_ANDDGREAT:
-    case T_LESSGREAT:
-    case T_CLOBBER:
-    case T_IO_NUMBER:
-    case T_IO_NAME:
-    case T_ARITH:
-    case T_NONE:
-        return false;
-    default:
-        return true;
-    }
-}
-
 static void alias_expand_tokens(Alias_State* restrict st, Lexemes* restrict in, Str* active, size_t nactive,
                                 uint32_t line_override, bool use_override);
 
@@ -124,14 +87,14 @@ static void alias_token(Alias_State* restrict st, enum Token tok, Str s, uint32_
             st->case_pattern = false;
             st->cmd_pos = true;
         }
-        else if (alias_is_word(tok) && !strcmp(s.value, "esac")) {
+        else if (lex_is_word(tok) && !strcmp(s.value, "esac")) {
             st->case_pattern = false;
             st->cmd_pos = false;
             --st->case_depth;
         }
         return;
     }
-    if (!alias_is_word(tok)) {
+    if (!lex_is_word(tok)) {
         alias_push(st, tok, s, line);
         st->next_is_alias = false;
         switch (tok) {
@@ -235,7 +198,7 @@ static void interpreter_aliases(Lexemes* restrict lexemes, Arena* restrict scrat
 {
     bool any = false; // most lines have no aliases: nothing to copy
     for (size_t i = 0; i < lexemes->count && !any; ++i) {
-        any = alias_is_word((enum Token)lexemes->ops[i]) && alias_check(lexemes->strs[i]).value;
+        any = lex_is_word((enum Token)lexemes->ops[i]) && alias_check(lexemes->strs[i]).value;
     }
     if (!any) {
         return;
