@@ -258,6 +258,11 @@ check "printf \\u without digits" '\u' 0 "$NCSH" -c 'printf "\u"'
 check "version builtin" "ncsh $("$NCSH" --version | head -1 | sed "s/.*: //")" 0 "$NCSH" -c 'version | head -1'
 check "help builtin" "0" 0 "$NCSH" -c 'help > /dev/null; echo $?'
 check "pwd builtin" "$TMP" 0 "$NCSH" -c "cd $TMP; pwd"
+check "disable a builtin that changes the shell" $'[1]\n[]' 0 "$NCSH" -c \
+    'x=1; disable unset >/dev/null; unset x 2>/dev/null; echo "[$x]"; enable unset >/dev/null; unset x; echo "[$x]"'
+check "disable set and shift" $'127 127\n2' 0 "$NCSH" -c \
+    'set -- 1 2; disable set >/dev/null; disable shift >/dev/null; set -- 3 2>/dev/null; a=$?; shift 2>/dev/null; echo $a $?; echo $#'
+check "disable alias" 127 0 "$NCSH" -c 'disable alias >/dev/null; alias a=b 2>/dev/null; echo $?'
 check "disable and enable a builtin" "disabled-echo" 0 "$NCSH" -c 'disable echo >/dev/null; echo disabled-echo; enable echo >/dev/null'
 check "enable lists builtins" "1" 0 "$NCSH" -c 'enable | grep -cx exit'
 check "z needs interactive mode" "" 1 "$NCSH" -c 'z'
