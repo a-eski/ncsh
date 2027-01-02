@@ -43,7 +43,7 @@ size_t prompt_short_directory_get(char* restrict cwd, char* restrict output)
 
     if (last_slash_pos == 0) { // 1 slash at beginning of cwd
         memcpy(output, cwd, i);
-        return i;
+        return i + 1;
     }
 
     memcpy(output, cwd + last_slash_pos - 1, i - last_slash_pos + 1); // has 2 slashes

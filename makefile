@@ -177,6 +177,7 @@ check:
 	make test_alias
 	make test_ac
 	make test_complete
+	make test_prompt
 	make test_hash
 	make test_history
 	make test_lex
@@ -248,6 +249,12 @@ test_ac:
 	 ./bin/ac_tests
 tac:
 	make test_ac
+
+# Run prompt tests
+.PHONY: test_prompt
+test_prompt:
+	$(CC) $(STD) $(test_flags) ./src/arena.c ./src/io/prompt.c ./tests/io/prompt_tests.c -o ./bin/prompt_tests
+	./bin/prompt_tests
 
 # Run tab completion tests
 .PHONY: test_complete
