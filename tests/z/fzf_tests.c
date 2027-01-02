@@ -829,6 +829,20 @@ TEST(PosIntegration, complexTerm)
     pos_wrapper(".lua$ 'previewer !'term", input, expected);
 }
 
+TEST(ScoreIntegration, onlySpaces)
+{
+    SCRATCH_ARENA_TEST_SETUP;
+    char text[] = {' ', ' '}; // what's before it can't be read
+    char suffix[] = "foo$";
+    char equal[] = "^foo$";
+    fzf_slab_t* slab = fzf_make_default_slab(&scratch_arena);
+    fzf_pattern_t* suffix_pattern = fzf_parse_pattern(suffix, strlen(suffix), &scratch_arena);
+    fzf_pattern_t* equal_pattern = fzf_parse_pattern(equal, strlen(equal), &scratch_arena);
+    ASSERT_EQ(0, fzf_get_score(text, sizeof(text), suffix_pattern, slab, &scratch_arena));
+    ASSERT_EQ(0, fzf_get_score(text, sizeof(text), equal_pattern, slab, &scratch_arena));
+    SCRATCH_ARENA_TEST_TEARDOWN;
+}
+
 int fzf_tests(int argc, char** argv)
 {
     exam_init(argc, argv);

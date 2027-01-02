@@ -215,7 +215,6 @@ static int nb_z(int argc, char** argv, char** envp)
     }
 
     int rv = NB_EXIT_OK;
-    bool modified = false;
     Str arg0 = argc > 0 ? Str_Get(argv[0]) : Str_Empty;
 
     if (argc == 1 && !strcmp(argv[0], "print")) {
@@ -227,12 +226,10 @@ static int nb_z(int argc, char** argv, char** envp)
     else if (argc == 2 && !strcmp(argv[0], "add")) {
         Str path = Str_Get(argv[1]);
         rv = z_add(&path, &db, &shell.arena) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
-        modified = rv == NB_EXIT_OK;
     }
     else if (argc == 2 && (!strcmp(argv[0], "rm") || !strcmp(argv[0], "remove"))) {
         Str path = Str_Get(argv[1]);
         rv = z_remove(&path, &db) == Z_SUCCESS ? NB_EXIT_OK : NB_EXIT_EOF;
-        modified = rv == NB_EXIT_OK;
     }
     else if (argc <= 1) {
         char cwd[PATH_MAX] = {0};
@@ -244,7 +241,6 @@ static int nb_z(int argc, char** argv, char** envp)
         Str output = {0};
         if (z_resolve(argc ? &arg0 : NULL, cwd, &db, &shell.arena, shell.scratch, &output) == Z_SUCCESS &&
             output.value) {
-            modified = true;
             if (!nb_write_all(result_fd, output.value, strlen(output.value)) || !nb_write_all(result_fd, "\n", 1)) {
                 rv = NB_EXIT_ERROR;
             }
@@ -258,7 +254,7 @@ static int nb_z(int argc, char** argv, char** envp)
         rv = NB_EXIT_ERROR;
     }
 
-    if (modified && z_exit(&db) != Z_SUCCESS) {
+    if (z_exit(&db) != Z_SUCCESS) {
         rv = NB_EXIT_ERROR;
     }
 

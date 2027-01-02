@@ -342,10 +342,18 @@ bp:
 
 # Run z tests
 test_z:
-	$(CC) $(STD) $(test_flags) -DZ_TEST $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/z/z_tests.c -o ./bin/z_tests
+	$(CC) $(STD) $(test_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/z/z_tests.c -o ./bin/z_tests
 	./bin/z_tests
 tz:
 	make test_z
+
+# Run z benchmarks: the time of each part of z with a full database
+.PHONY: bench_z
+bench_z:
+	$(CC) $(STD) $(release_flags) -DTTY_USE_NEWLINE_FB $(TTYIO_IN) ./src/arena.c ./src/z/fzf.c ./src/z/z.c ./tests/bench/z_bench.c -o ./bin/z_bench
+	./bin/z_bench
+bz:
+	make bench_z
 
 # Run z fuzzer
 fuzz_z:

@@ -193,8 +193,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
     assert(z_db); assert(strs && strs->value); assert(arena); assert(scratch);
 
     if (!strs[1].length) {
-        z(&Str_Empty, NULL, z_db, arena, *scratch);
-        return EXIT_SUCCESS;
+        return z(&Str_Empty, NULL, z_db, arena, *scratch) == Z_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     // skip first position since we know it is 'z'
@@ -220,8 +219,7 @@ static int builtins_z(z_Database* restrict z_db, Str* restrict strs, Arena* rest
             return EXIT_FAILURE;
         }
 
-        z(args, cwd, z_db, arena, *scratch);
-        return EXIT_SUCCESS;
+        return z(args, cwd, z_db, arena, *scratch) == Z_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (args && args[1].value && !args[2].value) {

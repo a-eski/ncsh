@@ -81,20 +81,6 @@ enum fzf_char_types {
 };
 typedef enum fzf_char_types char_types;
 
-int32_t index_byte(fzf_string_t* string, char b)
-{
-    if (!string || !string->data) {
-        return -1;
-    }
-
-    for (size_t i = 0; i < string->size; i++) {
-        if (string->data[i] == b) {
-            return (int32_t)i;
-        }
-    }
-    return -1;
-}
-
 size_t leading_whitespaces(fzf_string_t* str)
 {
     size_t whitespaces = 0;
@@ -110,8 +96,8 @@ size_t leading_whitespaces(fzf_string_t* str)
 size_t trailing_whitespaces(fzf_string_t* str)
 {
     size_t whitespaces = 0;
-    for (size_t i = str->size - 1; true; i--) {
-        if (!isspace((uint8_t)str->data[i])) {
+    for (size_t i = str->size; i > 0; i--) {
+        if (!isspace((uint8_t)str->data[i - 1])) {
             break;
         }
         whitespaces++;
@@ -349,33 +335,25 @@ int16_t bonus_at(fzf_string_t* input, size_t idx)
     return bonus_for(char_class_of(input->data[idx - 1]), char_class_of(input->data[idx]));
 }
 
+/* try_skip
+ * Most of the time of a search is spent here: both cases of a letter are looked for in one pass.
+ * Returns: the index of the first b in input, starting at from. -1 when there isn't one.
+ */
 int32_t try_skip(fzf_string_t* input, bool case_sensitive, byte b, int32_t from)
 {
-    assert(input && input->data);
-    str_slice_t slice = slice_str(input->data, (size_t)from, input->size);
-    fzf_string_t byte_array = {.data = slice.data, .size = slice.size};
-    int32_t idx = index_byte(&byte_array, b);
-    if (idx == 0) {
-        return from;
+    assert(input && input->data); assert(from >= 0 && (size_t)from <= input->size);
+    if (case_sensitive || b < 'a' || b > 'z') {
+        const char* found = memchr(input->data + from, b, input->size - (size_t)from);
+        return found ? (int32_t)(found - input->data) : -1;
     }
 
-    if (!case_sensitive && b >= 'a' && b <= 'z') {
-        if (idx > 0) {
-            assert(byte_array.data);
-            str_slice_t tmp = slice_str_right(byte_array.data, (size_t)idx);
-            byte_array.data = tmp.data;
-            byte_array.size = tmp.size;
-        }
-        int32_t uidx = index_byte(&byte_array, b - (byte)32);
-        if (uidx >= 0) {
-            idx = uidx;
+    byte upper = (byte)(b - 32);
+    for (size_t i = (size_t)from; i < input->size; i++) {
+        if (input->data[i] == b || input->data[i] == upper) {
+            return (int32_t)i;
         }
     }
-    if (idx < 0) {
-        return -1;
-    }
-
-    return from + idx;
+    return -1;
 }
 
 int32_t ascii_fuzzy_index(fzf_string_t* input, const char* pattern, size_t size, bool case_sensitive)
