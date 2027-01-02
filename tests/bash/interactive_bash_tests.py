@@ -200,13 +200,18 @@ def finished_jobs(sh, _):
         check(f"stopped: {line}", str(out.count("Stopped")), "1")
         sh.drain()
 
+    def killed_stopped(command):
+        # bash sometimes prints - for the only job, when it was stopped before
+        out = re.sub(r"^\[1\][-+] +Terminated +", "[1] Terminated ", sh.output("kill %1; sleep 0.2"))
+        check(f"kill of a stopped job: {command}", out.rstrip(), f"[1] Terminated {command}")
+
     stop(b"sleep 2.5")
     lines("/bin/true")
     stop(b"fg")
     lines("bg", "[1]+ sleep 2.5 &")
     lines("sleep 2.2", "[1]+  Done  sleep 2.5")
     stop(b"sleep 9")
-    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 9")
+    killed_stopped("sleep 9")
     stop(b"f() { /bin/sleep 9 | cat; }; f")  # in a function
     check("the end of it", str(sh.output("kill %1; sleep 0.2").count("Terminated ")), "1")
     # runs again without bg or fg. kill of a stopped job does that for a moment too, before the job ends
@@ -215,7 +220,7 @@ def finished_jobs(sh, _):
     time.sleep(0.4)
     sh.key(26)
     sh.output("kill -CONT %1")
-    lines("kill %1; sleep 0.2", "[1]+  Terminated  sleep 8")
+    killed_stopped("sleep 8")
     stop(b"sleep 9")
     sh.drain()
     os.write(sh.fd, b"fg\r")
